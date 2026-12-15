@@ -72,6 +72,11 @@ fn get_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     get(v, key).and_then(Value::as_str)
 }
 
+/// A call id as the pairing code sees it: a missing id is null.
+fn id_key<'a>(v: Option<&'a Value>, null: &'a Value) -> &'a Value {
+    v.unwrap_or(null)
+}
+
 /// `int(value)` with a fallback where Python would raise on a malformed stream field.
 fn py_int(v: Option<&Value>, default: i64) -> i64 {
     match v {
@@ -744,32 +749,38 @@ impl Responses {
 
     /// Each output goes after the run of calls and outputs its call belongs to.
     pub fn pair_calls(items: &mut Vec<Value>, text: &str) -> usize {
+        // Borrowed scan first: a paired transcript (the normal resume)
+        // is left untouched instead of deep-cloned item by item. The
+        // scan is open_calls, the same predicate the rebuild uses.
+        if Self::open_calls(items).is_empty() {
+            return 0;
+        }
         let have: HashSet<Value> = items
             .iter()
             .filter(|it| get_str(it, "type") == Some("function_call_output"))
             .filter_map(|it| get(it, "call_id").cloned())
             .collect();
-        let mut out: Vec<Value> = Vec::new();
+        let mut out: Vec<Value> = Vec::with_capacity(items.len());
         let mut pending: Vec<Value> = Vec::new();
         let mut added = 0;
-        for it in items.iter().map(Some).chain([None]) {
-            let kind = it.and_then(|v| get_str(v, "type"));
-            if !pending.is_empty()
-                && !matches!(kind, Some("function_call" | "function_call_output"))
-            {
+        for it in std::mem::take(items).into_iter().map(Some).chain([None]) {
+            let kind = it.as_ref().and_then(|v| get_str(v, "type"));
+            let in_run = matches!(kind, Some("function_call" | "function_call_output"));
+            let is_call = kind == Some("function_call");
+            if !pending.is_empty() && !in_run {
                 added += pending.len();
                 out.extend(pending.drain(..).map(
                     |c| json!({"type": "function_call_output", "call_id": c, "output": text}),
                 ));
             }
             if let Some(it) = it {
-                out.push(it.clone());
-                if kind == Some("function_call") {
-                    let call_id = get(it, "call_id").cloned().unwrap_or(Value::Null);
+                if is_call {
+                    let call_id = get(&it, "call_id").cloned().unwrap_or(Value::Null);
                     if !have.contains(&call_id) {
                         pending.push(call_id);
                     }
                 }
+                out.push(it);
             }
         }
         *items = out;
@@ -833,16 +844,18 @@ impl Responses {
     }
 
     pub fn open_calls(items: &[Value]) -> Vec<Value> {
-        let answered: HashSet<Value> = items
+        let null = Value::Null;
+        let answered: HashSet<&Value> = items
             .iter()
             .filter(|i| get_str(i, "type") == Some("function_call_output"))
-            .filter_map(|i| get(i, "call_id").cloned())
+            .filter_map(|i| get(i, "call_id"))
             .collect();
         items
             .iter()
             .filter(|i| get_str(i, "type") == Some("function_call"))
-            .map(|i| get(i, "call_id").cloned().unwrap_or(Value::Null))
+            .map(|i| id_key(get(i, "call_id"), &null))
             .filter(|c| !answered.contains(c))
+            .cloned()
             .collect()
     }
 
@@ -1487,6 +1500,9 @@ impl Chat {
     /// Missing tool messages go right after their assistant message, which must be followed by tool messages.
     pub fn pair_calls(items: &mut Vec<Value>, text: &str) -> usize {
         let missing: HashSet<Value> = Self::open_calls(items).into_iter().collect();
+        if missing.is_empty() {
+            return 0;
+        }
         let mut added = 0;
         let mut i = 0;
         while i < items.len() {
@@ -1549,20 +1565,23 @@ impl Chat {
     }
 
     pub fn open_calls(items: &[Value]) -> Vec<Value> {
-        let answered: HashSet<Value> = items
+        let null = Value::Null;
+        let answered: HashSet<&Value> = items
             .iter()
             .filter(|i| get_str(i, "role") == Some("tool"))
-            .filter_map(|i| get(i, "tool_call_id").cloned())
+            .filter_map(|i| get(i, "tool_call_id"))
             .collect();
         items
             .iter()
             .filter(|i| get_str(i, "role") == Some("assistant"))
-            .flat_map(|i| match get(i, "tool_calls") {
-                Some(Value::Array(calls)) => calls.clone(),
-                _ => Vec::new(),
+            .filter_map(|i| match get(i, "tool_calls") {
+                Some(Value::Array(calls)) => Some(calls),
+                _ => None,
             })
-            .map(|c| get(&c, "id").cloned().unwrap_or(Value::Null))
+            .flat_map(|calls| calls.iter())
+            .map(|c| id_key(get(c, "id"), &null))
             .filter(|id| !answered.contains(id))
+            .cloned()
             .collect()
     }
 
@@ -2222,6 +2241,9 @@ impl Anthropic {
     /// tool_result blocks come first, as they must.
     pub fn pair_calls(items: &mut Vec<Value>, text: &str) -> usize {
         let missing: HashSet<Value> = Self::open_calls(items).into_iter().collect();
+        if missing.is_empty() {
+            return 0;
+        }
         let mut added = 0;
         let mut i = 0;
         while i < items.len() {
@@ -2369,7 +2391,8 @@ impl Anthropic {
     }
 
     pub fn open_calls(items: &[Value]) -> Vec<Value> {
-        let answered: HashSet<Value> = items
+        let null = Value::Null;
+        let answered: HashSet<&Value> = items
             .iter()
             .filter(|i| get_str(i, "role") == Some("user"))
             .filter_map(|i| match get(i, "content") {
@@ -2378,7 +2401,7 @@ impl Anthropic {
             })
             .flat_map(|c| c.iter())
             .filter(|b| get_str(b, "type") == Some("tool_result"))
-            .map(|b| get(b, "tool_use_id").cloned().unwrap_or(Value::Null))
+            .map(|b| id_key(get(b, "tool_use_id"), &null))
             .collect();
         items
             .iter()
@@ -2389,8 +2412,9 @@ impl Anthropic {
             })
             .flat_map(|c| c.iter())
             .filter(|b| get_str(b, "type") == Some("tool_use"))
-            .map(|b| get(b, "id").cloned().unwrap_or(Value::Null))
+            .map(|b| id_key(get(b, "id"), &null))
             .filter(|id| !answered.contains(id))
+            .cloned()
             .collect()
     }
 
@@ -5435,6 +5459,83 @@ mod tests {
             json!({"role": "tool", "tool_call_id": "b", "content": "none"})
         );
         assert!(Chat::open_calls(&msgs).is_empty());
+    }
+
+    #[test]
+    fn pair_calls_fast_path_and_repair_match_the_old_semantics() {
+        // Paired transcripts are untouched; duplicates and missing/null
+        // ids repair exactly as the rebuilding implementation did, and a
+        // second repair is a no-op.
+        let paired = vec![
+            json!({"type": "function_call", "call_id": "a"}),
+            json!({"type": "function_call_output", "call_id": "a", "output": "ok"}),
+            json!({"type": "function_call"}),
+            json!({"type": "function_call_output", "call_id": null, "output": "ok"}),
+            json!("not an object"),
+        ];
+        let mut items = paired.clone();
+        assert_eq!(Responses::pair_calls(&mut items, "none"), 0);
+        assert_eq!(items, paired);
+
+        let mut items = vec![
+            json!({"type": "function_call", "call_id": "a"}),
+            json!({"type": "function_call", "call_id": "a"}),
+            json!({"type": "message", "role": "user", "content": []}),
+        ];
+        assert_eq!(Responses::pair_calls(&mut items, "none"), 2);
+        assert_eq!(items[2]["call_id"], json!("a"));
+        assert_eq!(items[3]["call_id"], json!("a"));
+        assert_eq!(items[4]["type"], json!("message"));
+        assert_eq!(Responses::pair_calls(&mut items, "none"), 0);
+
+        let mut items = vec![
+            json!({"type": "function_call"}),
+            json!({"type": "function_call_output", "output": "ok"}),
+        ];
+        assert_eq!(Responses::pair_calls(&mut items, "none"), 1);
+        assert_eq!(items[2]["call_id"], Value::Null);
+        assert_eq!(Responses::pair_calls(&mut items, "none"), 0);
+
+        let paired = vec![
+            json!({"role": "assistant", "tool_calls": [{"id": "a"}, {}]}),
+            json!({"role": "tool", "tool_call_id": "a", "content": "ok"}),
+            json!({"role": "tool", "tool_call_id": null, "content": "ok"}),
+        ];
+        let mut items = paired.clone();
+        assert_eq!(Chat::pair_calls(&mut items, "none"), 0);
+        assert_eq!(items, paired);
+        assert_eq!(Copilot::pair_calls(&mut items, "none"), 0);
+        assert_eq!(items, paired);
+
+        let mut items = vec![
+            json!({"role": "assistant", "tool_calls": [{"id": "a"}, {"id": "a"}, {}]}),
+            json!({"role": "tool", "content": "ok"}),
+        ];
+        assert_eq!(Chat::pair_calls(&mut items, "none"), 3);
+        assert_eq!(items[1]["tool_call_id"], json!("a"));
+        assert_eq!(items[2]["tool_call_id"], json!("a"));
+        assert_eq!(items[3]["tool_call_id"], Value::Null);
+        assert_eq!(Chat::pair_calls(&mut items, "none"), 0);
+
+        let paired = vec![
+            json!({"role": "assistant", "content": [
+                {"type": "tool_use", "id": "a"}, {"type": "tool_use"}]}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "a"},
+                {"type": "tool_result"}]}),
+        ];
+        let mut items = paired.clone();
+        assert_eq!(Anthropic::pair_calls(&mut items, "none"), 0);
+        assert_eq!(items, paired);
+
+        let mut items = vec![
+            json!({"role": "assistant", "content": [
+                {"type": "tool_use", "id": "a"}, {"type": "tool_use", "id": "a"}]}),
+            json!({"role": "user", "content": "next"}),
+        ];
+        assert_eq!(Anthropic::pair_calls(&mut items, "none"), 2);
+        assert_eq!(items[1]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(Anthropic::pair_calls(&mut items, "none"), 0);
     }
 
     #[test]

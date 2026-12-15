@@ -558,6 +558,47 @@ fn now() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// transcript.json's items, parsed typed: no root Value and no clone of
+/// the items array. Other root fields are skipped without materializing;
+/// a duplicate "items" key keeps the last, as a Value parse did, and
+/// non-array items yield None (the caller falls back to last_good).
+struct TranscriptItems(Option<Vec<Value>>);
+
+impl<'de> serde::Deserialize<'de> for TranscriptItems {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ItemsVisitor;
+        impl<'de> serde::de::Visitor<'de> for ItemsVisitor {
+            type Value = TranscriptItems;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a transcript object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<TranscriptItems, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut items = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "items" {
+                        items = match map.next_value::<Value>()? {
+                            Value::Array(array) => Some(array),
+                            _ => None,
+                        };
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(TranscriptItems(items))
+            }
+        }
+        deserializer.deserialize_map(ItemsVisitor)
+    }
+}
+
 fn sha_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -2283,9 +2324,13 @@ impl Agent {
         let p = self.h.join("transcript.json");
         if p.exists() {
             let raw = std::fs::read(&p).unwrap_or_default();
-            let items = serde_json::from_slice::<Value>(&raw)
+            // The sha stays synchronous: sync() and
+            // load_transcript_if_edited() compare it to detect edits by
+            // another process, so deferring it would blind that check
+            // until the next save.
+            let items = serde_json::from_slice::<TranscriptItems>(&raw)
                 .ok()
-                .and_then(|d| d.get("items").and_then(Value::as_array).cloned());
+                .and_then(|t| t.0);
             match items {
                 Some(items) => {
                     self.items = items;
@@ -4978,6 +5023,108 @@ mod tests {
     fn meta(h: &Path) -> Value {
         serde_json::from_str(&std::fs::read_to_string(h.join(".state").join("meta.json")).unwrap())
             .unwrap()
+    }
+
+    #[test]
+    fn start_repairs_unpaired_calls_and_load_state_shapes() {
+        // Unpaired call: repair inserts the error result, journals
+        // tool_result_repair, and notes it, exactly as before.
+        let (h, _work) = session("repair", json!({}));
+        std::fs::create_dir_all(h.join(".state")).unwrap();
+        std::fs::write(
+            h.join(".state").join("meta.json"),
+            json!({"turn": 1}).to_string(),
+        )
+        .unwrap();
+        let items = json!([
+            {"type": "message", "role": "user", "content": []},
+            {"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{}"},
+            {"type": "function_call", "call_id": "c2", "name": "bash", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+            {"type": "message", "role": "assistant", "content": []},
+        ]);
+        std::fs::write(
+            h.join("transcript.json"),
+            json!({"items": items, "extra": true}).to_string(),
+        )
+        .unwrap();
+        let mut agent = agent_at(&h);
+        assert!(agent.start().unwrap());
+        assert_eq!(agent.items.len(), 6);
+        assert_eq!(agent.items[4]["type"], json!("function_call_output"));
+        assert_eq!(agent.items[4]["call_id"], json!("c2"));
+        assert_eq!(agent.items[4]["output"], json!(NO_RESULT));
+        assert!(agent
+            .notes
+            .iter()
+            .any(|n| n.contains("1 tool call(s) had no result")));
+        let journal = std::fs::read_to_string(h.join("log").join("journal.jsonl")).unwrap();
+        assert!(journal.contains("\"tool_result_repair\""), "{journal}");
+        assert!(journal.contains("\"added\": 1"), "{journal}");
+        assert_eq!(transcript(&h).len(), 6);
+
+        // Paired: start leaves the transcript bytes and journal alone.
+        let (h, _work) = session("paired", json!({}));
+        std::fs::create_dir_all(h.join(".state")).unwrap();
+        std::fs::write(
+            h.join(".state").join("meta.json"),
+            json!({"turn": 1}).to_string(),
+        )
+        .unwrap();
+        let raw = json!({"items": [
+            {"type": "function_call", "call_id": "c1"},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+        ]})
+        .to_string();
+        std::fs::write(h.join("transcript.json"), &raw).unwrap();
+        let mut agent = agent_at(&h);
+        assert!(agent.start().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(h.join("transcript.json")).unwrap(),
+            raw
+        );
+        assert!(!agent.notes.iter().any(|n| n.contains("had no result")));
+        let journal =
+            std::fs::read_to_string(h.join("log").join("journal.jsonl")).unwrap_or_default();
+        assert!(!journal.contains("tool_result_repair"), "{journal}");
+
+        // load_state shapes: extra root fields, duplicate items keys (last
+        // wins, as a Value parse), and last-good fallback for a root
+        // array, non-array items, and invalid JSON.
+        for (raw, expected, sha) in [
+            (
+                r#"{"items": [{"a": 1}], "x": [1, 2]}"#,
+                json!([{"a": 1}]),
+                true,
+            ),
+            (
+                r#"{"items": [{"a": 1}], "items": [{"b": 2}]}"#,
+                json!([{"b": 2}]),
+                true,
+            ),
+            (r#"[{"a": 1}]"#, json!([{"good": 1}]), false),
+            (r#"{"items": {"a": 1}}"#, json!([{"good": 1}]), false),
+            (r#"{"items": ["#, json!([{"good": 1}]), false),
+        ] {
+            let (h, _work) = session("loadstate", json!({}));
+            std::fs::create_dir_all(h.join(".state")).unwrap();
+            std::fs::write(
+                h.join(".state").join("meta.json"),
+                json!({"turn": 1}).to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                h.join(".state").join("transcript.last_good.json"),
+                json!({"items": [{"good": 1}]}).to_string(),
+            )
+            .unwrap();
+            std::fs::write(h.join("transcript.json"), raw).unwrap();
+            let mut agent = agent_at(&h);
+            assert!(agent.load_state(), "{raw}");
+            assert_eq!(Value::Array(agent.items.clone()), expected, "{raw}");
+            assert_eq!(!agent.transcript_sha.is_empty(), sha, "{raw}");
+            assert_eq!(agent.saved_len, agent.items.len(), "{raw}");
+        }
     }
 
     #[test]
