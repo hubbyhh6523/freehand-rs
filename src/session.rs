@@ -2263,6 +2263,209 @@ pub fn info(d: &Path) -> Map<String, Value> {
     data
 }
 
+/// Count a transcript's items without materializing them: the same
+/// typed parse `load_state` uses, with each item skipped as `IgnoredAny`,
+/// so duplicate "items" keys, non-array items and invalid JSON agree
+/// with it exactly. Returns the count (None when load_state would fall
+/// back to last_good) and the sha256 of the bytes read.
+pub(crate) fn transcript_scan(path: &Path) -> (Option<usize>, String) {
+    transcript_scan_bytes(&std::fs::read(path).unwrap_or_default())
+}
+
+pub(crate) fn transcript_scan_bytes(raw: &[u8]) -> (Option<usize>, String) {
+    let count = serde_json::from_slice::<ItemsCount>(raw)
+        .ok()
+        .and_then(|c| c.0);
+    (count, crate::agent::sha_hex(raw))
+}
+
+struct ItemsCount(Option<usize>);
+
+impl<'de> serde::Deserialize<'de> for ItemsCount {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Root;
+        impl<'de> serde::de::Visitor<'de> for Root {
+            type Value = ItemsCount;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a transcript object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<ItemsCount, A::Error> {
+                let mut items = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "items" {
+                        items = map.next_value::<ItemsValue>()?.0;
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(ItemsCount(items))
+            }
+        }
+        d.deserialize_map(Root)
+    }
+}
+
+struct ItemsValue(Option<usize>);
+
+impl<'de> serde::Deserialize<'de> for ItemsValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Value;
+        impl<'de> serde::de::Visitor<'de> for Value {
+            type Value = ItemsValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an items array")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<ItemsValue, A::Error> {
+                let mut n = 0;
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    n += 1;
+                }
+                Ok(ItemsValue(Some(n)))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<ItemsValue, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(ItemsValue(None))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<ItemsValue, E> {
+                Ok(ItemsValue(None))
+            }
+            fn visit_string<E: serde::de::Error>(self, _: String) -> Result<ItemsValue, E> {
+                Ok(ItemsValue(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<ItemsValue, E> {
+                Ok(ItemsValue(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<ItemsValue, E> {
+                Ok(ItemsValue(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<ItemsValue, E> {
+                Ok(ItemsValue(None))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<ItemsValue, E> {
+                Ok(ItemsValue(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<ItemsValue, E> {
+                Ok(ItemsValue(None))
+            }
+        }
+        d.deserialize_any(Value)
+    }
+}
+
+/// Mark an agent's transcript deferred: count and hash it (from *raw*
+/// when the caller already read it, else from disk), remember the count
+/// as `saved_len`, and leave `items` empty. A corrupt transcript counts
+/// its last_good copy and keeps an empty `transcript_sha`, as load_state
+/// leaves it.
+pub(crate) fn defer_transcript(agent: &mut Agent, raw: Option<&[u8]>) {
+    let (count, sha) = match raw {
+        Some(raw) => transcript_scan_bytes(raw),
+        None => transcript_scan(&agent.h.join("transcript.json")),
+    };
+    agent.deferred = true;
+    agent.deferred_sha = sha.clone();
+    match count {
+        Some(n) => {
+            agent.transcript_sha = sha;
+            agent.saved_len = n;
+        }
+        None => {
+            agent.transcript_sha = String::new();
+            agent.saved_len = transcript_scan(&agent.state_dir.join("transcript.last_good.json"))
+                .0
+                .unwrap_or(0);
+        }
+    }
+}
+
+/// Materialize a web-opened agent's deferred transcript at first real
+/// use. Unchanged since open: load and repair exactly as the eager open
+/// did, only later. Changed by another Freehand process (its meta names
+/// the new sha): take it up as sync() does. Edited by hand: load it as
+/// load_transcript_if_edited would have, note and journal included —
+/// except the token estimate, which needs the never-loaded old items,
+/// and the open-time repair, whose items the edit replaced.
+pub(crate) fn ensure_items(agent: &mut Agent) {
+    if !agent.deferred {
+        return;
+    }
+    agent.deferred = false;
+    let raw = std::fs::read(agent.h.join("transcript.json")).unwrap_or_default();
+    let sha = crate::agent::sha_hex(&raw);
+    if sha == agent.deferred_sha {
+        agent.load_transcript_raw(&raw);
+        agent.repair_tool_pairs();
+        return;
+    }
+    let theirs = crate::agent::read_json(&agent.state_dir.join("meta.json"), Value::Null)
+        .get("transcript_sha")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if theirs.as_deref() == Some(sha.as_str()) {
+        agent.load_state();
+        agent.context_est = None;
+        return;
+    }
+    let before = agent.saved_len;
+    let parsed: Result<Vec<Value>, String> = (|| {
+        let data: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        let items = match data {
+            Value::Object(ref o) => o.get("items").cloned().unwrap_or(Value::Null),
+            other => other,
+        };
+        match items {
+            Value::Array(items) if items.iter().all(Value::is_object) => Ok(items),
+            _ => Err("expected {\"items\": [ {...}, ... ]}".to_string()),
+        }
+    })();
+    match parsed {
+        Ok(items) => {
+            let new_len = items.len();
+            let (_, _, images_after) = crate::agent::estimate_tokens(0, &[], &items);
+            agent.items = items;
+            agent.transcript_sha = sha;
+            agent.edited_pending = true;
+            agent.meta_inc("transcript_edits", 1);
+            agent.notes.push(format!(
+                "[harness] loaded your edited transcript.json ({before} -> {new_len} items)."
+            ));
+            agent.context_est = None;
+            let t0 = agent.meta.get("last_context_tokens").cloned();
+            let fields = json!({
+                "when": "between turns", "items_before": before, "items_after": new_len,
+                "tail": 0, "bytes_before": agent.saved_bytes, "bytes_after": raw.len(),
+                "tokens_before": t0.filter(|v| truthy(Some(v))).unwrap_or(Value::Null),
+                "tokens_after_est": Value::Null, "images_before": 0,
+                "images_after": images_after, "viewed": Value::Null
+            });
+            if let Value::Object(fields) = fields.clone() {
+                agent.journal("transcript_edit", fields);
+            }
+            agent.observe("transcript_edit", fields);
+        }
+        Err(exc) => {
+            agent.notes.push(format!(
+                "[harness] transcript.json was edited but could not be loaded ({exc}); the previous transcript is used."
+            ));
+            // The previous items were never loaded; last_good is the kept copy.
+            agent.load_transcript_raw(&raw);
+            agent.transcript_sha = sha;
+        }
+    }
+}
+
 /// Read transcript.json whether wrapped in {"items": [...]} or edited as a bare list.
 fn transcript_items(d: &Path) -> Vec<Map<String, Value>> {
     let Ok(text) = std::fs::read_to_string(d.join("transcript.json")) else {

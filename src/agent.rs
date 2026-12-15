@@ -599,7 +599,7 @@ impl<'de> serde::Deserialize<'de> for TranscriptItems {
     }
 }
 
-fn sha_hex(data: &[u8]) -> String {
+pub(crate) fn sha_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1654,6 +1654,10 @@ pub struct Agent {
     pub context_est: Option<i64>,
     pub notes: Vec<String>,
     pub state_loaded: bool,
+    /// Web open (P6): transcript counted and hashed but not parsed; `items`
+    /// stays empty and `saved_len` holds the count until `ensure_items`.
+    pub deferred: bool,
+    pub deferred_sha: String,
     pub steerable: bool,
     pub ws_off: bool,
     pub no_stream_options: bool,
@@ -1715,6 +1719,8 @@ impl Agent {
             context_est: None,
             notes: Vec::new(),
             state_loaded: false,
+            deferred: false,
+            deferred_sha: String::new(),
             steerable: false,
             ws_off: false,
             no_stream_options: false,
@@ -1777,7 +1783,7 @@ impl Agent {
         py_float(self.meta.get(key), 0.0)
     }
 
-    fn meta_inc(&mut self, key: &str, by: i64) {
+    pub(crate) fn meta_inc(&mut self, key: &str, by: i64) {
         let v = self.meta_i64(key) + by;
         self.meta.insert(key.into(), json!(v));
     }
@@ -2096,6 +2102,7 @@ impl Agent {
     }
 
     pub fn append_note(&mut self, text: &str) {
+        self.ensure_items();
         match self.provider {
             Provider::Responses => Responses::add_note(self, text),
             Provider::Chat => Chat::add_note(self, text),
@@ -2106,6 +2113,7 @@ impl Agent {
 
     pub fn flush_notes(&mut self) {
         if !self.notes.is_empty() {
+            self.ensure_items();
             let text = self.notes.join("\n");
             self.notes = Vec::new();
             self.append_note(&text);
@@ -2122,6 +2130,7 @@ impl Agent {
     }
 
     pub fn repair_tool_pairs(&mut self) -> usize {
+        self.ensure_items();
         let added = self.pair_calls(NO_RESULT);
         if added > 0 {
             self.notes.push(format!(
@@ -2191,6 +2200,7 @@ impl Agent {
     }
 
     pub fn save_transcript(&mut self, good: bool) {
+        self.ensure_items();
         self.meta
             .insert("transcript_edit_pending".into(), json!(self.edited_pending));
         let data = json!({"items": self.items});
@@ -2211,6 +2221,7 @@ impl Agent {
     }
 
     pub fn load_transcript_if_edited(&mut self, when: &str) {
+        self.ensure_items();
         let p = self.h.join("transcript.json");
         let Ok(raw) = std::fs::read(&p) else {
             return;
@@ -2293,9 +2304,17 @@ impl Agent {
         let Some(theirs) = theirs.filter(|t| !t.is_empty() && *t != self.transcript_sha) else {
             return false;
         };
-        match std::fs::read(self.h.join("transcript.json")) {
-            Ok(raw) if sha_hex(&raw) == theirs => {}
+        let raw = match std::fs::read(self.h.join("transcript.json")) {
+            Ok(raw) if sha_hex(&raw) == theirs => raw,
             _ => return false,
+        };
+        if self.deferred {
+            // Take up the other process's meta and count without parsing
+            // its items; they load (and repair) at first real use.
+            self.load_meta();
+            crate::session::defer_transcript(self, Some(&raw));
+            self.context_est = None;
+            return true;
         }
         self.load_state();
         self.context_est = None;
@@ -2311,7 +2330,7 @@ impl Agent {
         );
     }
 
-    pub fn load_state(&mut self) -> bool {
+    pub(crate) fn load_meta(&mut self) -> bool {
         let meta = read_json(&self.state_dir.join("meta.json"), Value::Null);
         let Value::Object(meta) = meta else {
             return false;
@@ -2321,37 +2340,62 @@ impl Agent {
         }
         self.meta.extend(meta);
         self.edited_pending = truthy(self.meta.get("transcript_edit_pending"));
+        true
+    }
+
+    pub fn load_state(&mut self) -> bool {
+        if !self.load_meta() {
+            return false;
+        }
+        self.deferred = false;
         let p = self.h.join("transcript.json");
         if p.exists() {
             let raw = std::fs::read(&p).unwrap_or_default();
-            // The sha stays synchronous: sync() and
-            // load_transcript_if_edited() compare it to detect edits by
-            // another process, so deferring it would blind that check
-            // until the next save.
-            let items = serde_json::from_slice::<TranscriptItems>(&raw)
-                .ok()
-                .and_then(|t| t.0);
-            match items {
-                Some(items) => {
-                    self.items = items;
-                    self.transcript_sha = sha_hex(&raw);
-                }
-                None => {
-                    let good = read_json(
-                        &self.state_dir.join("transcript.last_good.json"),
-                        json!({"items": []}),
-                    );
-                    self.items = good
-                        .get("items")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    self.transcript_sha = String::new();
-                }
-            }
-            self.saved_len = self.items.len();
+            self.load_transcript_raw(&raw);
         }
         true
+    }
+
+    /// Items from transcript bytes exactly as `load_state` reads them,
+    /// last_good fallback included; the sha stays synchronous so sync()
+    /// and load_transcript_if_edited() can detect another process's edit.
+    pub(crate) fn load_transcript_raw(&mut self, raw: &[u8]) {
+        let items = serde_json::from_slice::<TranscriptItems>(raw)
+            .ok()
+            .and_then(|t| t.0);
+        match items {
+            Some(items) => {
+                self.items = items;
+                self.transcript_sha = sha_hex(raw);
+            }
+            None => {
+                let good = read_json(
+                    &self.state_dir.join("transcript.last_good.json"),
+                    json!({"items": []}),
+                );
+                self.items = good
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                self.transcript_sha = String::new();
+            }
+        }
+        self.saved_len = self.items.len();
+    }
+
+    /// Item count without materializing a deferred transcript.
+    pub fn items_len(&self) -> usize {
+        if self.deferred {
+            self.saved_len
+        } else {
+            self.items.len()
+        }
+    }
+
+    /// Load and repair a deferred transcript (see session::ensure_items).
+    pub fn ensure_items(&mut self) {
+        crate::session::ensure_items(self);
     }
 
     // ---- model --------------------------------------------------------------------------------------------------- //
@@ -2393,6 +2437,7 @@ impl Agent {
     /// `agent._send_once`; the caller owns the throwaway agent (temporary directory, config and
     /// prompt.md written, `start()` called) exactly as Python does.
     pub async fn one_shot(&mut self, prompt: &str, text: &str) -> Result<OneShotReply, String> {
+        self.ensure_items();
         let (token, kind) = self.credentials(false).await.map_err(|e| e.to_string())?;
         self.check_cancel().map_err(|e| e.to_string())?;
         let saved_prompt = std::mem::replace(&mut self.prompt, prompt.to_string());
@@ -3227,6 +3272,7 @@ impl Agent {
     }
 
     pub async fn compact_context(&mut self, force: bool) -> AgentResult<bool> {
+        self.ensure_items();
         let Ok(opts) = compaction::settings(&self.cfg) else {
             return Ok(false);
         };
@@ -4291,8 +4337,7 @@ impl Agent {
         ));
     }
 
-    pub fn start(&mut self) -> Result<bool, String> {
-        let resumed = self.load_state();
+    fn start_common(&mut self) -> Result<(), String> {
         self.state_loaded = true;
         self.load_config();
         self.provider = providers::get_provider(self.cfg.get("provider").and_then(Value::as_str))?;
@@ -4302,8 +4347,26 @@ impl Agent {
             "src_hash".into(),
             json!(sha_hex(format!("{VERSION}\n{PROMPT_MD}").as_bytes())),
         );
+        Ok(())
+    }
+
+    pub fn start(&mut self) -> Result<bool, String> {
+        let resumed = self.load_state();
+        self.start_common()?;
         if resumed {
             self.repair_tool_pairs();
+        }
+        Ok(resumed)
+    }
+
+    /// Web open: meta/config/prompt only. The transcript is counted and
+    /// hashed (the baseline external-edit detection compares against) but
+    /// not parsed, and unpaired calls are not repaired, until first use.
+    pub fn start_lazy(&mut self) -> Result<bool, String> {
+        let resumed = self.load_meta();
+        self.start_common()?;
+        if resumed && self.h.join("transcript.json").exists() {
+            crate::session::defer_transcript(self, None);
         }
         Ok(resumed)
     }
@@ -4432,6 +4495,7 @@ impl Agent {
     }
 
     pub fn interrupted(&mut self) {
+        self.ensure_items();
         for call_id in self.provider_open_calls() {
             let item = self
                 .provider_tool_result(&call_id, "[interrupted by the user before this finished]");
@@ -4447,6 +4511,7 @@ impl Agent {
     }
 
     pub async fn run_turn(&mut self, interactive: bool) -> AgentResult<(String, String)> {
+        self.ensure_items();
         // Keep session-wide turn numbers while giving each run its own loop budget.
         let start_turn = self.meta_i64("turn");
         let mut empty_replies = 0i64;

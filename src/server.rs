@@ -1077,7 +1077,8 @@ impl Hub {
         } else {
             PathBuf::from(cwd)
         };
-        let controller = Arc::new(Controller::new(&dir, &cwd).map_err(|e| ApiError::new(500, e))?);
+        let controller =
+            Arc::new(Controller::new_lazy(&dir, &cwd).map_err(|e| ApiError::new(500, e))?);
         controllers.insert(sid.to_string(), Arc::clone(&controller));
         Ok(controller)
     }
@@ -2316,7 +2317,7 @@ impl Hub {
         let info = session::info(&dir);
         let session_cwd = py_str(info.get("cwd"));
         let controller = Arc::new(
-            Controller::new(&dir, &PathBuf::from(session_cwd))
+            Controller::new_lazy(&dir, &PathBuf::from(session_cwd))
                 .map_err(|e| unexpected(format!("RuntimeError: {e}")))?,
         );
         self.controllers
@@ -5290,5 +5291,310 @@ mod tests {
         // Shutdown is not offered by a foreground server.
         let (status, _) = fx.post("/api/shutdown", json!({}));
         assert_eq!(status, 404);
+    }
+    // ---- P6 transcript lazy loading: open defers parse+repair to first use ---- //
+
+    fn lazy_root(tag: &str) -> PathBuf {
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "freehand-lazy-test-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn lazy_home(tag: &str) -> (PathBuf, session::TestEnvGuard) {
+        let root = lazy_root(tag);
+        let guard = session::test_env_guard(&root.join("home"));
+        (root, guard)
+    }
+
+    fn lazy_session(tag: &str, items: Value, cfg: Value) -> PathBuf {
+        let root = lazy_root(tag);
+        let (h, work) = (root.join("session"), root.join("work"));
+        std::fs::create_dir_all(h.join(".state")).unwrap();
+        std::fs::create_dir_all(h.join("log")).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(h.join("prompt.md"), crate::agent::PROMPT_MD).unwrap();
+        std::fs::write(
+            h.join("session.json"),
+            json!({"id": "s", "cwd": work.to_string_lossy(), "title": "t"}).to_string(),
+        )
+        .unwrap();
+        let mut config = json!({"api_base": "http://127.0.0.1:9/v1", "model": "fake",
+            "workdir": work.to_string_lossy(), "api_key_env": null});
+        if let (Value::Object(c), Value::Object(extra)) = (&mut config, cfg) {
+            c.extend(extra);
+        }
+        std::fs::write(h.join("config.json"), config.to_string()).unwrap();
+        std::fs::write(
+            h.join("transcript.json"),
+            json!({"items": items}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(h.join(".state/meta.json"), json!({"turn": 1}).to_string()).unwrap();
+        h
+    }
+
+    fn lazy_agent(h: &Path) -> crate::agent::Agent {
+        let mut agent = crate::agent::Agent::new(h.to_path_buf());
+        agent.log_to_stderr = false;
+        agent.retry_delay_scale = 0.0;
+        agent
+    }
+
+    fn mock_say(
+        agent: &mut crate::agent::Agent,
+        text: &str,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<Value>>> {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (seen2, text) = (seen.clone(), text.to_string());
+        agent.send_override = Some(std::sync::Arc::new(move |agent, _t, _k| {
+            seen2.lock().unwrap().push(json!(agent.items));
+            Ok(json!({"status": "completed", "model": "fake",
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+                "output": [{"type": "message", "id": "m", "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}]}]}))
+        }));
+        seen
+    }
+
+    fn journal_text(h: &Path) -> String {
+        std::fs::read_to_string(h.join("log/journal.jsonl")).unwrap_or_default()
+    }
+
+    fn unpaired() -> Value {
+        json!([
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            {"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{}"},
+            {"type": "function_call", "call_id": "c2", "name": "bash", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "yo"}]},
+        ])
+    }
+
+    #[tokio::test]
+    async fn lazy_open_defers_repair_and_submit_matches_eager() {
+        let (_root, _guard) = lazy_home("lazy-repair");
+        // Web open: state counts the unrepaired items, nothing is parsed or
+        // repaired yet, the transcript bytes and journal are untouched.
+        let h = lazy_session("lazy-repair-web", unpaired(), json!({}));
+        let before = std::fs::read(h.join("transcript.json")).unwrap();
+        let ctl = crate::control::Controller::new_lazy(&h, &h).unwrap();
+        assert_eq!(ctl.state()["items"], json!(5));
+        assert!(!ctl.fresh());
+        assert_eq!(std::fs::read(h.join("transcript.json")).unwrap(), before);
+        assert!(!journal_text(&h).contains("tool_result_repair"));
+        ctl.set_closed();
+        std::thread::spawn(move || drop(ctl)).join().unwrap();
+        // First message: repair happens then, with the same journal record,
+        // note and items the eager open produced.
+        let mut seen_items = Vec::new();
+        for lazy in [false, true] {
+            let h = lazy_session(
+                if lazy {
+                    "lazy-repair-l"
+                } else {
+                    "lazy-repair-e"
+                },
+                unpaired(),
+                json!({}),
+            );
+            let mut agent = lazy_agent(&h);
+            if lazy {
+                assert!(agent.start_lazy().unwrap());
+                assert!(agent.deferred && agent.items.is_empty() && agent.items_len() == 5);
+                assert!(!journal_text(&h).contains("tool_result_repair"));
+            } else {
+                assert!(agent.start().unwrap());
+            }
+            let seen = mock_say(&mut agent, "done");
+            agent.submit("next", Vec::new(), true).await.unwrap();
+            assert!(
+                journal_text(&h).contains("\"tool_result_repair\""),
+                "{}",
+                journal_text(&h)
+            );
+            assert!(journal_text(&h).contains("\"added\": 1"));
+            seen_items.push(seen.lock().unwrap()[0].clone());
+        }
+        assert_eq!(
+            seen_items[0], seen_items[1],
+            "lazy submit sends what eager sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn lazy_external_edit_and_sync_are_detected_on_submit() {
+        let (_root, _guard) = lazy_home("lazy-edit");
+        let items = json!([
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "old"}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ans"}]},
+        ]);
+        // Manual edit while the session is open in the web UI.
+        let h = lazy_session("lazy-edit-manual", items.clone(), json!({}));
+        let mut agent = lazy_agent(&h);
+        assert!(agent.start_lazy().unwrap());
+        let mut edited = items.as_array().unwrap().clone();
+        edited[0]["content"][0]["text"] = json!("edited by hand");
+        std::fs::write(
+            h.join("transcript.json"),
+            json!({"items": edited}).to_string(),
+        )
+        .unwrap();
+        let seen = mock_say(&mut agent, "done");
+        agent.submit("next", Vec::new(), true).await.unwrap();
+        let sent = seen.lock().unwrap()[0].to_string();
+        assert!(sent.contains("edited by hand"), "{sent}");
+        assert!(
+            sent.contains("loaded your edited transcript.json (2 -> 2 items)"),
+            "{sent}"
+        );
+        assert!(
+            journal_text(&h).contains("\"transcript_edit\""),
+            "{}",
+            journal_text(&h)
+        );
+        // Another Freehand process saves a turn while this one is open:
+        // sync takes it up (still deferred), the next message goes on from it.
+        let h = lazy_session("lazy-edit-sync", items, json!({}));
+        let mut agent = lazy_agent(&h);
+        assert!(agent.start_lazy().unwrap());
+        let mut other = lazy_agent(&h);
+        assert!(other.start().unwrap());
+        other.items.push(json!({"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": "from elsewhere"}]}));
+        other.meta.insert("turn".into(), json!(7));
+        other.save_transcript(true);
+        other.save_meta();
+        assert!(agent.sync());
+        assert!(agent.deferred && agent.items_len() == 3);
+        assert_eq!(agent.meta["turn"], json!(7));
+        let seen = mock_say(&mut agent, "done");
+        agent.submit("next", Vec::new(), true).await.unwrap();
+        assert!(seen.lock().unwrap()[0]
+            .to_string()
+            .contains("from elsewhere"));
+        assert!(!journal_text(&h).contains("transcript_edit"));
+    }
+
+    #[test]
+    fn lazy_fresh_empty_and_corrupt_open_like_eager() {
+        let (_root, _guard) = lazy_home("lazy-fresh");
+        // No meta: not resumed, transcript ignored, fresh.
+        let h = lazy_session("lazy-fresh-none", unpaired(), json!({}));
+        std::fs::remove_file(h.join(".state/meta.json")).unwrap();
+        let ctl = crate::control::Controller::new_lazy(&h, &h).unwrap();
+        assert!(ctl.fresh() && ctl.state()["items"] == json!(0));
+        ctl.set_closed();
+        // Empty transcript: resumed but fresh, count 0 without parsing.
+        let h = lazy_session("lazy-fresh-empty", json!([]), json!({}));
+        let ctl = crate::control::Controller::new_lazy(&h, &h).unwrap();
+        assert!(ctl.fresh() && ctl.state()["items"] == json!(0));
+        ctl.set_closed();
+        // Corrupt transcript: count and items come from last_good, sha empty.
+        let h = lazy_session("lazy-fresh-corrupt", json!([]), json!({}));
+        std::fs::write(h.join("transcript.json"), "{\"items\": [").unwrap();
+        std::fs::write(
+            h.join(".state/transcript.last_good.json"),
+            json!({"items": [{"role": "user", "content": "good"}]}).to_string(),
+        )
+        .unwrap();
+        let ctl = crate::control::Controller::new_lazy(&h, &h).unwrap();
+        assert!(!ctl.fresh() && ctl.state()["items"] == json!(1));
+        assert_eq!(ctl.context()["items"].as_array().unwrap().len(), 1);
+        ctl.set_closed();
+        let mut agent = lazy_agent(&h);
+        assert!(agent.start_lazy().unwrap());
+        agent.ensure_items();
+        assert_eq!(agent.items.len(), 1);
+        assert!(agent.transcript_sha.is_empty());
+        // Corrupt with no last_good: empty and fresh.
+        let h = lazy_session("lazy-fresh-corrupt2", json!([]), json!({}));
+        std::fs::write(h.join("transcript.json"), "not json").unwrap();
+        let ctl = crate::control::Controller::new_lazy(&h, &h).unwrap();
+        assert!(ctl.fresh() && ctl.state()["items"] == json!(0));
+        ctl.set_closed();
+    }
+
+    #[tokio::test]
+    async fn lazy_compact_context_and_rewind_materialize() {
+        let (_root, _guard) = lazy_home("lazy-compact");
+        let items = json!([
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "old task ".repeat(50)}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "old answer ".repeat(50)}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "recent"}]},
+        ]);
+        let h = lazy_session(
+            "lazy-compact-a",
+            items,
+            json!({"compaction":
+            {"enabled": true, "threshold_tokens": 10, "keep_recent_tokens": 5}}),
+        );
+        let mut agent = lazy_agent(&h);
+        assert!(agent.start_lazy().unwrap());
+        mock_say(&mut agent, "the summary");
+        assert!(agent.compact_context(false).await.unwrap());
+        assert!(agent.items[0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("the summary"));
+        // Rewind through the controller: asked from the journal, cut in items.
+        let items = json!([
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "first ask"}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "one"}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "second ask"}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "two"}]},
+        ]);
+        let h = lazy_session("lazy-rewind", items, json!({}));
+        std::fs::write(
+            h.join("log/journal.jsonl"),
+            "{\"ts\": 1, \"turn\": 1, \"kind\": \"user\", \"text\": \"first ask\"}\n\
+             {\"ts\": 2, \"turn\": 2, \"kind\": \"user\", \"text\": \"second ask\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            h.join("messages.json"),
+            json!([{"items": 0, "text": "first ask"}, {"items": 2, "text": "second ask"}])
+                .to_string(),
+        )
+        .unwrap();
+        let ctl = crate::control::Controller::new_lazy(&h, &h).unwrap();
+        assert_eq!(ctl.state()["items"], json!(4));
+        let done = ctl.rewind(1, "conversation", false).unwrap();
+        assert_eq!(done["text"], json!("second ask"));
+        assert_eq!(ctl.state()["items"], json!(2));
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(h.join("transcript.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["items"].as_array().unwrap().len(), 2);
+        ctl.set_closed();
+        std::thread::spawn(move || drop(ctl)).join().unwrap();
+    }
+
+    #[test]
+    fn transcript_scan_counts_like_the_typed_parse() {
+        let root = lazy_root("lazy-scan");
+        for (raw, expected) in [
+            (
+                r#"{"items": [{"a": 1}, {"b": [1, {"c": "x\"y"}]}]}"#,
+                Some(2),
+            ),
+            (r#"{"items": [{"a": 1}], "items": [{"b": 2}]}"#, Some(1)),
+            (r#"{"it\u0065ms": [{"a": 1}]}"#, Some(1)),
+            (r#"{"items": []}"#, Some(0)),
+            (r#"[{"a": 1}]"#, None),
+            (r#"{"items": {"a": 1}}"#, None),
+            (r#"{"items": "x"}"#, None),
+            (r#"{"items": [{"a": 1}]"#, None),
+            (r#"{"items": [{"a": 1}]} trailing"#, None),
+            (r#"{"other": [1, 2]}"#, None),
+        ] {
+            let p = root.join("transcript.json");
+            std::fs::write(&p, raw).unwrap();
+            assert_eq!(session::transcript_scan(&p).0, expected, "{raw}");
+        }
     }
 }

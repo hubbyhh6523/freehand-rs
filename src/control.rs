@@ -1018,12 +1018,27 @@ fn uuid_hex() -> String {
 
 impl Controller {
     pub fn new(session_dir: &Path, cwd: &Path) -> Result<Self, String> {
+        Self::open(session_dir, cwd, false)
+    }
+
+    /// The web interface's open: the transcript is counted and hashed but
+    /// not parsed until a message, rewind, context view or the like needs
+    /// the items (P6). ACP and the terminal keep the eager `new`.
+    pub fn new_lazy(session_dir: &Path, cwd: &Path) -> Result<Self, String> {
+        Self::open(session_dir, cwd, true)
+    }
+
+    fn open(session_dir: &Path, cwd: &Path, lazy: bool) -> Result<Self, String> {
         let mut agent = Agent::new(session_dir.to_path_buf());
         agent.log_to_stderr = false;
         agent.steerable = true; // someone types here: a message can steer a running response
         hooks::attach(&mut agent, session_dir, cwd);
-        let resumed = agent.start()?;
-        let fresh = !resumed || agent.items.is_empty();
+        let resumed = if lazy {
+            agent.start_lazy()?
+        } else {
+            agent.start()?
+        };
+        let fresh = !resumed || agent.items_len() == 0;
         let workdir = agent
             .cfg
             .get("workdir")
@@ -1574,7 +1589,7 @@ impl Inner {
 
     fn items_len(&self) -> usize {
         match self.agent.try_lock() {
-            Ok(agent) => agent.items.len(),
+            Ok(agent) => agent.items_len(),
             Err(_) => std::fs::read_to_string(self.dir.join("transcript.json"))
                 .ok()
                 .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -2327,13 +2342,11 @@ impl Controller {
     ) -> Option<usize> {
         // Where the transcript goes back to: before the message's item. None when a
         // context edit took it out.
-        let items = self
-            .inner
-            .agent
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .items
-            .clone();
+        let items = {
+            let mut agent = self.inner.agent.lock().unwrap_or_else(|e| e.into_inner());
+            agent.ensure_items();
+            agent.items.clone()
+        };
         let snippet: String = text.trim().chars().take(200).collect();
         let found: Vec<usize> = items
             .iter()
@@ -2564,12 +2577,11 @@ impl Controller {
         let n = n as usize;
         let records = inner.messages();
         let offset = shown.len() as i64 - records.len() as i64;
-        let mut items = inner
-            .agent
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .items
-            .clone();
+        let mut items = {
+            let mut agent = inner.agent.lock().unwrap_or_else(|e| e.into_inner());
+            agent.ensure_items();
+            agent.items.clone()
+        };
         let keep = (n as i64 + 1 - offset).max(0) as usize;
         let kept: Vec<Value> = records[..keep.min(records.len())].to_vec();
         if n + 1 < shown.len() {
@@ -2678,12 +2690,11 @@ impl Controller {
     /// it.
     pub fn context(&self) -> Map<String, Value> {
         let inner = &self.inner;
-        let items = inner
-            .agent
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .items
-            .clone();
+        let items = {
+            let mut agent = inner.agent.lock().unwrap_or_else(|e| e.into_inner());
+            agent.ensure_items();
+            agent.items.clone()
+        };
         let mut rows: Vec<Map<String, Value>> = items.iter().map(item_summary).collect();
         let total: i64 = rows
             .iter()
@@ -2799,7 +2810,7 @@ fn watch(weak: Weak<Inner>) {
         if !now {
             if let Ok(mut agent) = inner.agent.try_lock() {
                 agent.sync();
-                let items_empty = agent.items.is_empty();
+                let items_empty = agent.items_len() == 0;
                 let mut state = inner.state();
                 state.fresh = state.fresh && items_empty;
             }
@@ -2935,6 +2946,7 @@ fn turn(inner: &Arc<Inner>, text: &str, images: &[(String, Vec<u8>)]) -> bool {
     let asked = text.to_string();
     let (at, mut text) = {
         let mut agent = inner.agent.lock().unwrap_or_else(|e| e.into_inner());
+        agent.ensure_items(); // first message: load and repair the transcript
         agent.sync(); // turns run meanwhile by another Freehand on this session come first
         (agent.items.len(), text.to_string())
     };
