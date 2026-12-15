@@ -2819,7 +2819,7 @@ pub fn export_markdown(d: &Path, max_output_lines: usize) -> String {
     ];
     let fence = "````";
     let mut open_console = false;
-    let known = crate::export::known_calls(d);
+    let mut known = crate::export::LazyKnown::new(d);
     let lines: Vec<String> = std::fs::read_to_string(d.join("log").join("journal.jsonl"))
         .map(|text| text.lines().map(|l| l.to_string()).collect())
         .unwrap_or_default();
@@ -2875,7 +2875,7 @@ pub fn export_markdown(d: &Path, max_output_lines: usize) -> String {
                 out.push(String::new());
             }
             "tool_call" => {
-                let args = crate::export::args(&py_str(ev.get("args")), Some(&known));
+                let args = crate::export::args_lazy(&py_str(ev.get("args")), &mut known);
                 match ev.get("tool").and_then(Value::as_str) {
                     Some("bash") => {
                         out.push(format!("{fence}console"));

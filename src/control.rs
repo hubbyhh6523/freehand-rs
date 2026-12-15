@@ -156,11 +156,10 @@ pub fn history(d: &Path) -> Vec<Map<String, Value>> {
     // messages shown would go wrong after a rewind)
     let stored = export::stored_images(d);
     let mut pictures: Vec<(Value, Vec<String>)> = Vec::new();
-    // known_calls before the journal parse, so its transcript transient does
-    // not overlap the journal events. One journal parse then serves the
-    // image pairing and the timeline; with no stored images every message's
-    // pictures are empty either way.
-    let known = export::known_calls(d);
+    // One journal parse serves the image pairing and the timeline; with no
+    // stored images every message's pictures are empty either way. The
+    // known-calls index loads lazily, only for an old-format cut.
+    let mut known = export::LazyKnown::new(d);
     let events = export::journal(d);
     if !stored.is_empty() {
         let mut stored = stored.iter();
@@ -177,7 +176,7 @@ pub fn history(d: &Path) -> Vec<Map<String, Value>> {
             }
         }
     }
-    for e in export::timeline_events(events, &known) {
+    for e in export::timeline_events(events, &mut known) {
         let Some(e) = e.as_object() else { continue };
         let kind = e.get("kind").and_then(Value::as_str).unwrap_or_default();
         let get = |key: &str| e.get(key).cloned().unwrap_or(Value::Null);
@@ -3255,6 +3254,56 @@ mod tests {
         if let Some(tool) = shown.iter().find(|e| e["type"] == json!("tool")) {
             assert_eq!(tool["name"], json!("bash"));
         }
+    }
+
+    #[test]
+    fn history_restores_old_format_truncated_args_byte_exact() {
+        // Before 0.1 the journal kept only the first 3000 characters of a
+        // tool call's args JSON; the whole call is restored from
+        // transcript.json. The serialized history must not change.
+        let root = temp_root("oldargs");
+        let log = root.join("log");
+        std::fs::create_dir_all(&log).unwrap();
+        let command = format!("echo {}", "x".repeat(4000));
+        let whole_args = format!("{{\"command\": \"{command}\"}}");
+        let cut_args: String = whole_args.chars().take(3000).collect();
+        std::fs::write(log.join("out.txt"), format!("$ {command}\ndone\n")).unwrap();
+        let lines = [
+            json!({"kind": "user", "text": "run it", "ts": 1.0}),
+            json!({"kind": "tool_call", "tool": "bash", "args": cut_args, "ts": 2.0}),
+            json!({"kind": "tool_result", "tool": "bash", "exit_code": 0,
+                   "duration_s": 0.5, "output": log.join("out.txt").to_string_lossy(),
+                   "ts": 3.0}),
+            json!({"kind": "assistant", "text": "done", "ts": 4.0}),
+        ];
+        std::fs::write(
+            log.join("journal.jsonl"),
+            lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("transcript.json"),
+            json!({"items": [
+                {"type": "function_call", "call_id": "c1", "name": "bash",
+                 "arguments": whole_args}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let shown = serde_json::to_string(&history(&root)).unwrap();
+        let expected = format!(
+            "[{{\"type\":\"user\",\"text\":\"run it\",\"queued\":false,\"images\":0,\
+             \"at\":1.0,\"pictures\":[],\"n\":0}},\
+             {{\"type\":\"tool\",\"name\":\"bash\",\"args\":{{\"command\":\"{command}\"}},\
+             \"done\":true,\"ok\":true,\"status\":\"0.5s\",\"at\":3.0,\"output\":\"done\"}},\
+             {{\"type\":\"assistant\",\"text\":\"done\",\"at\":4.0}}]"
+        );
+        assert_eq!(shown, expected);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

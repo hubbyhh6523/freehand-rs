@@ -77,13 +77,34 @@ fn has_splitline_special(text: &str) -> bool {
 /// such a call is found whole in transcript.json when it is still there (`known`), otherwise its
 /// first string value is read as far as it goes ("_partial").
 pub fn args(raw: &str, known: Option<&Map<String, Value>>) -> Map<String, Value> {
-    let text = if raw.is_empty() { "{}" } else { raw };
-    if let Ok(value) = serde_json::from_str::<Value>(text) {
-        return match value {
-            Value::Object(map) => map,
-            _ => Map::new(),
-        };
+    match parse_args(raw) {
+        Some(map) => map,
+        None => args_fallback(raw, known),
     }
+}
+
+/// `args` with the known-calls index loaded only when the arguments do not
+/// parse on their own — the exact point where `args` would consult it, so a
+/// modern journal never pays for parsing transcript.json.
+pub(crate) fn args_lazy(raw: &str, known: &mut LazyKnown) -> Map<String, Value> {
+    match parse_args(raw) {
+        Some(map) => map,
+        None => args_fallback(raw, Some(known.get())),
+    }
+}
+
+/// The arguments as recorded, when they parse; None when they were cut and
+/// the known-calls fallback is needed.
+fn parse_args(raw: &str) -> Option<Map<String, Value>> {
+    let text = if raw.is_empty() { "{}" } else { raw };
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(map)) => Some(map),
+        Ok(_) => Some(Map::new()),
+        Err(_) => None,
+    }
+}
+
+fn args_fallback(raw: &str, known: Option<&Map<String, Value>>) -> Map<String, Value> {
     if let Some(known) = known.filter(|k| !k.is_empty()) {
         if let Some(Value::Object(map)) = known.get(raw) {
             return map.clone();
@@ -146,9 +167,30 @@ pub fn user_text(text: &str) -> String {
     text.trim().to_string()
 }
 
+/// The known-calls index, built on first use: only an old-format journal
+/// (a reply cut at exactly OLD_TEXT_CUT characters, or arguments that do
+/// not parse) ever needs it, so a modern session never parses
+/// transcript.json just to replay its history.
+pub(crate) struct LazyKnown<'a> {
+    dir: &'a Path,
+    map: Option<Map<String, Value>>,
+}
+
+impl<'a> LazyKnown<'a> {
+    pub(crate) fn new(dir: &'a Path) -> Self {
+        LazyKnown { dir, map: None }
+    }
+
+    pub(crate) fn get(&mut self) -> &Map<String, Value> {
+        self.map.get_or_insert_with(|| known_calls(self.dir))
+    }
+}
+
 /// Tool calls and replies still in transcript.json, keyed the way the old journal cut them, to
 /// restore them.
 pub fn known_calls(d: &Path) -> Map<String, Value> {
+    #[cfg(test)]
+    KNOWN_CALLS.with(|count| count.set(count.get() + 1));
     let mut out = Map::new();
     let Ok(text) = std::fs::read_to_string(d.join("transcript.json")) else {
         return out;
@@ -156,22 +198,26 @@ pub fn known_calls(d: &Path) -> Map<String, Value> {
     let Ok(data) = serde_json::from_str::<Value>(&text) else {
         return out;
     };
+    // Borrow the items out of the parsed transcript; cloning them (the old
+    // code) duplicated the whole tree for the duration of the scan.
     let items = match &data {
-        Value::Object(map) => map.get("items").cloned().unwrap_or(Value::Null),
-        other => other.clone(),
+        Value::Object(map) => map.get("items"),
+        other => Some(other),
     };
-    let Value::Array(items) = items else {
+    let Some(Value::Array(items)) = items else {
         return out;
     };
-    for it in &items {
+    for it in items {
         let Value::Object(it) = it else { continue };
         if it.get("role").and_then(Value::as_str) == Some("assistant") {
             if let Some(Value::Array(content)) = it.get("content") {
-                let text: String = content
-                    .iter()
-                    .filter_map(Value::as_object)
-                    .map(|c| py_str_or_empty(c.get("text")))
-                    .collect();
+                let mut text = String::new();
+                for part in content.iter().filter_map(Value::as_object) {
+                    match part.get("text") {
+                        Some(Value::String(s)) => text.push_str(s),
+                        other => text.push_str(&py_str_or_empty(other)),
+                    }
+                }
                 if text.chars().count() > OLD_TEXT_CUT {
                     let key: String = text.chars().take(OLD_TEXT_CUT).collect();
                     out.insert(format!("text:{key}"), Value::String(text));
@@ -181,10 +227,9 @@ pub fn known_calls(d: &Path) -> Map<String, Value> {
         if let Some(Value::String(arguments)) = it.get("arguments") {
             if let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(arguments) {
                 // json.dumps(args)[:3000]: ensure_ascii, default separators.
-                let key: String = json_dumps_py(&Value::Object(parsed.clone()), true)
-                    .chars()
-                    .take(3000)
-                    .collect();
+                let mut dumps = String::new();
+                write_json_object_py(&parsed, true, &mut dumps);
+                let key: String = dumps.chars().take(3000).collect();
                 out.insert(key, Value::Object(parsed));
             }
         }
@@ -192,21 +237,32 @@ pub fn known_calls(d: &Path) -> Map<String, Value> {
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    static KNOWN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_known_calls_count() {
+    KNOWN_CALLS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn known_calls_count() -> usize {
+    KNOWN_CALLS.with(|count| count.get())
+}
+
 /// Entries: user, shared, assistant, reasoning, bash, apply_patch, view_image, finish, edit,
 /// interrupt, refusal, changes, step, turn_end. A rewind (Esc Esc) takes back everything from
 /// the message it went back before.
 pub fn timeline(d: &Path) -> Vec<Value> {
-    // known_calls first: its transcript parse is a large transient, and it
-    // must not overlap the journal events in memory.
-    let known = known_calls(d);
-    timeline_events(journal(d), &known)
+    timeline_events(journal(d), &mut LazyKnown::new(d))
 }
 
 /// `timeline` over journal events the caller already parsed, so a caller that
 /// also reads the journal itself (history's image pairing) parses it once.
-/// The caller loads `known` before parsing the journal, for the same
-/// memory-overlap reason as in `timeline`.
-pub(crate) fn timeline_events(events: Vec<Value>, known: &Map<String, Value>) -> Vec<Value> {
+/// `known` loads only if an old-format cut actually needs restoring.
+pub(crate) fn timeline_events(events: Vec<Value>, known: &mut LazyKnown) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     for e in timeline_raw(events, known) {
         if e.get("kind").and_then(Value::as_str) != Some("rewind") {
@@ -244,7 +300,7 @@ fn entry(pairs: Vec<(&str, Value)>) -> Value {
     Value::Object(map)
 }
 
-fn timeline_raw(events: Vec<Value>, known: &Map<String, Value>) -> Vec<Value> {
+fn timeline_raw(events: Vec<Value>, known: &mut LazyKnown) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut pending: Option<Map<String, Value>> = None;
     for ev in events {
@@ -280,6 +336,7 @@ fn timeline_raw(events: Vec<Value>, known: &Map<String, Value>) -> Vec<Value> {
                 let cut = text.chars().count() == OLD_TEXT_CUT;
                 let whole = if cut {
                     known
+                        .get()
                         .get(&format!("text:{text}"))
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
@@ -298,7 +355,7 @@ fn timeline_raw(events: Vec<Value>, known: &Map<String, Value>) -> Vec<Value> {
                 if let Some(p) = pending.take() {
                     out.push(Value::Object(p));
                 }
-                let call_args = args(&py_str_or_empty(ev.get("args")), Some(known));
+                let call_args = args_lazy(&py_str_or_empty(ev.get("args")), known);
                 if ev.get("tool").and_then(Value::as_str) == Some("finish") {
                     // sessions recorded while the model ended a task with finish
                     out.push(entry(vec![
@@ -1330,19 +1387,21 @@ fn write_json_py(v: &Value, ensure_ascii: bool, out: &mut String) {
             }
             out.push(']');
         }
-        Value::Object(map) => {
-            out.push('{');
-            for (i, (k, item)) in map.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                write_json_string_py(k, ensure_ascii, out);
-                out.push_str(": ");
-                write_json_py(item, ensure_ascii, out);
-            }
-            out.push('}');
-        }
+        Value::Object(map) => write_json_object_py(map, ensure_ascii, out),
     }
+}
+
+fn write_json_object_py(map: &Map<String, Value>, ensure_ascii: bool, out: &mut String) {
+    out.push('{');
+    for (i, (k, item)) in map.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write_json_string_py(k, ensure_ascii, out);
+        out.push_str(": ");
+        write_json_py(item, ensure_ascii, out);
+    }
+    out.push('}');
 }
 
 fn write_json_string_py(s: &str, ensure_ascii: bool, out: &mut String) {
@@ -3235,6 +3294,91 @@ mod tests {
         assert_eq!(cut["partial"], json!(true));
         let summary = cut["summary"].as_str().unwrap();
         assert!(long_reply.starts_with(summary) && summary.chars().count() > 400);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn assistant_cut_at_exactly_4000_chars_is_restored() {
+        let dir = tempdir("cut4000");
+        let whole = "答".repeat(4000) + "尾巴";
+        let cut: String = whole.chars().take(OLD_TEXT_CUT).collect();
+        write_journal(
+            &dir,
+            &[
+                json!({"kind": "assistant", "text": cut, "ts": 1}),
+                json!({"kind": "assistant", "text": "x".repeat(3999), "ts": 2}),
+                json!({"kind": "assistant", "text": "y".repeat(4001), "ts": 3}),
+            ],
+        );
+        std::fs::write(
+            dir.join("transcript.json"),
+            serde_json::to_string(&json!({"items": [
+                {"role": "assistant", "content": [{"type": "output_text", "text": whole}]}
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let entries = timeline(&dir);
+        assert_eq!(entries[0]["text"], json!(whole));
+        assert_eq!(entries[0]["partial"], json!(false));
+        assert_eq!(entries[1]["partial"], json!(false));
+        assert_eq!(entries[2]["partial"], json!(false));
+
+        // No whole reply in the transcript: the cut reply stays, marked partial.
+        std::fs::write(dir.join("transcript.json"), "{\"items\": []}").unwrap();
+        let entries = timeline(&dir);
+        assert_eq!(entries[0]["text"], json!(cut));
+        assert_eq!(entries[0]["partial"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn known_calls_loads_only_for_old_format_cuts() {
+        let dir = tempdir("lazyknown");
+        // A transcript that could restore cuts, if it were ever read.
+        std::fs::write(
+            dir.join("transcript.json"),
+            serde_json::to_string(&json!({"items": [
+                {"role": "assistant",
+                 "content": [{"type": "output_text", "text": "z".repeat(5000)}]},
+                {"type": "function_call", "name": "bash",
+                 "arguments": "{\"command\": \"echo hi\"}"}
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+        // Modern journal: no reply of exactly 4000 chars, args all parse
+        // (including a non-object and an empty args), so the index is
+        // never built.
+        write_journal(
+            &dir,
+            &[
+                json!({"kind": "assistant", "text": "z".repeat(3999)}),
+                json!({"kind": "assistant", "text": "z".repeat(4001)}),
+                json!({"kind": "tool_call", "tool": "bash",
+                       "args": "{\"command\": \"echo hi\"}"}),
+                json!({"kind": "tool_call", "tool": "bash", "args": ""}),
+                json!({"kind": "tool_call", "tool": "bash", "args": "[1]"}),
+            ],
+        );
+        reset_known_calls_count();
+        let entries = timeline(&dir);
+        assert_eq!(entries.len(), 5);
+        assert_eq!(known_calls_count(), 0);
+
+        // An old-format cut builds it exactly once, however many cuts follow.
+        write_journal(
+            &dir,
+            &[
+                json!({"kind": "assistant", "text": "z".repeat(4000)}),
+                json!({"kind": "tool_call", "tool": "bash",
+                       "args": "{\"command\": \"echo "}),
+            ],
+        );
+        reset_known_calls_count();
+        let entries = timeline(&dir);
+        assert_eq!(entries[0]["text"], json!("z".repeat(5000)));
+        assert_eq!(known_calls_count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
