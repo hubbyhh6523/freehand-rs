@@ -5,7 +5,7 @@
 FROM alpine:3.21
 
 ARG FREEHAND_VERSION=v0.1.5
-ARG FREEHAND_SHA256=e364e39051c6acc4ed5891435eb301b92096b2f5417f86c72aa6e04b2bfa175e
+ARG FREEHAND_SHA256=02e3d66c7d2cfa349eb840745a67610e0bc1f5dc7d559c445e03be1b4ad16f9a
 
 RUN apk add --no-cache bash ca-certificates curl git \
  && curl -fsSL -o /usr/local/bin/freehand \

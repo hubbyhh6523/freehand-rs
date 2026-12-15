@@ -896,10 +896,14 @@ function addTool(name, args) {
     run.open = true;
   }
   const summary = el("summary");
-  const description = name === "bash" ? toolDescription(args) : "";
+  const description = name === "bash" || name === "spawn_subagent" ? toolDescription(args) : "";
   const cmd = el("span", description ? "cmd description" : "cmd");
   if (description) cmd.textContent = description;
   else if (name === "bash") cmd.append(icon("prompt"), String(args.command ?? ""));
+  else if (name === "spawn_subagent") {
+    const tasks = Array.isArray(args.tasks) ? args.tasks : [args.task].filter(Boolean);
+    cmd.textContent = `spawn_subagent: ${tasks.join(" · ")}`;
+  }
   else cmd.textContent = `${name} ${JSON.stringify(args)}`;
   const status = el("span", "status", "running");
   summary.append(cmd, status);
@@ -908,9 +912,10 @@ function addTool(name, args) {
     box.dataset.description = description;
     summary.title = description;
     // Keep the executed source separate from its human-facing title, never replace or abbreviate it.
-    const source = el("pre", "raw-command", String(args.command ?? ""));
+    const source = el("pre", "raw-command",
+      name === "spawn_subagent" ? JSON.stringify(args, null, 2) : String(args.command ?? ""));
     source.tabIndex = 0;
-    source.setAttribute("aria-label", "Bash command");
+    source.setAttribute("aria-label", name === "spawn_subagent" ? "Subagent task" : "Bash command");
     box.append(source);
   }
   const output = el("pre", "tool-output");
@@ -5839,6 +5844,51 @@ async function openSettings(tab = null, adding = null) {
         editors.setAttribute("aria-label", "Open files in");
         editors.addEventListener("change", () => keep("freehand.editor", editors.value));
         pane.append(card("Open files in", "The editor that Open in editor uses", editors));
+        pane.append(el("h3", "", "Subagents"));
+        pane.append(card("Subagents",
+          "Let the model delegate self-contained tasks to subagents, each in its own context. "
+          + "Applies to new conversations.",
+          toggle(v.subagents_enabled !== false,
+            (on) => set("subagents_enabled", on), "Subagents")));
+        const subagentNumber = (key, fallback, min) => {
+          const input = el("input");
+          input.type = "number";
+          input.min = String(min);
+          input.max = "1024";
+          input.step = "1";
+          input.value = String(v[key] ?? fallback);
+          input.addEventListener("change", () => {
+            const n = Number(input.value);
+            if (input.value.trim() && Number.isInteger(n) && n >= min && n <= 1024) set(key, n);
+            else draw();
+          });
+          return input;
+        };
+        pane.append(card("Subagent limit",
+          "Most subagents one conversation may spawn in total",
+          subagentNumber("subagent_max_total", 32, 0)));
+        pane.append(card("Subagents at once",
+          "Most subagents running in parallel; further tasks wait for a slot",
+          subagentNumber("subagent_max_concurrent", 32, 1)));
+        const subagentModel = el("select");
+        const follow = el("option", "", "Follow the conversation's model");
+        follow.value = "";
+        subagentModel.append(follow);
+        for (const name of data.subagent_models || []) {
+          const option = el("option", "", name);
+          option.value = name;
+          subagentModel.append(option);
+        }
+        subagentModel.value = v.subagent_model ?? "";
+        subagentModel.setAttribute("aria-label", "Subagent model");
+        subagentModel.addEventListener("change",
+          () => set("subagent_model", subagentModel.value || null));
+        pane.append(card("Subagent model",
+          "Default model for subagents; a spawn can still name another",
+          subagentModel));
+        pane.append(card("Subagent depth",
+          "Subagents cannot spawn subagents of their own",
+          el("span", "hand", "1")));
         pane.append(el("h3", "", "Notifications"));
         const blocked = "Notifications are blocked for this page: allow them in the browser's settings for this "
           + "site, then turn this on again.";

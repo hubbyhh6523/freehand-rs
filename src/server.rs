@@ -80,17 +80,44 @@ fn settings_values(key: &str) -> Option<Vec<Value>> {
             json!("system"),
             json!("off"),
         ]),
-        "progress_updates" | "next_question" => Some(vec![Value::Null, json!(false), json!(true)]),
+        "progress_updates" | "next_question" | "subagents_enabled" => {
+            Some(vec![Value::Null, json!(false), json!(true)])
+        }
         _ => None,
     }
 }
 
-const SETTINGS_KEYS: [&str; 5] = [
+/// Whether the page may set *key* to *value* (null: back to the default). The
+/// subagent limits are numbers and the subagent model a name, so they validate by
+/// shape instead of by enumeration.
+fn settings_value_ok(key: &str, value: &Value) -> bool {
+    match key {
+        "subagent_max_total" => {
+            value.is_null() || value.as_i64().is_some_and(|n| (0..=1024).contains(&n))
+        }
+        "subagent_max_concurrent" => {
+            value.is_null() || value.as_i64().is_some_and(|n| (1..=1024).contains(&n))
+        }
+        "subagent_model" => {
+            value.is_null()
+                || value
+                    .as_str()
+                    .is_some_and(|m| !m.trim().is_empty() && m.chars().count() <= 256)
+        }
+        _ => settings_values(key).is_some_and(|values| values.contains(value)),
+    }
+}
+
+const SETTINGS_KEYS: [&str; 9] = [
     "show_thinking",
     "web_theme",
     "notify",
     "progress_updates",
     "next_question",
+    "subagents_enabled",
+    "subagent_max_total",
+    "subagent_max_concurrent",
+    "subagent_model",
 ];
 
 /// The services with an API key: name -> (label, provider, env), in SERVICES order.
@@ -1730,6 +1757,34 @@ impl Hub {
             .get("model")
             .cloned()
             .unwrap_or(Value::Null);
+        // The subagent model picker's options: every configured connection's model
+        // list (and its configured model), plus the current and saved choices.
+        let mut subagent_models: Vec<String> = Vec::new();
+        let mut offer = |name: Option<&str>| {
+            if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
+                if !subagent_models.iter().any(|m| m == name) {
+                    subagent_models.push(name.to_string());
+                }
+            }
+        };
+        if let Some(profiles) = settings.get("connections").and_then(Value::as_object) {
+            for profile in profiles.values() {
+                if let Some(models) = profile.get("models").and_then(Value::as_array) {
+                    for m in models {
+                        offer(m.as_str());
+                    }
+                }
+                offer(
+                    profile
+                        .get("config")
+                        .and_then(|c| c.get("model"))
+                        .and_then(Value::as_str),
+                );
+            }
+        }
+        offer(settings.get("model").and_then(Value::as_str));
+        offer(model.as_str());
+        offer(settings.get("subagent_model").and_then(Value::as_str));
         Ok(obj(json!({
             "credentials": self.credentials(),
             "signin": signin,
@@ -1742,6 +1797,7 @@ impl Hub {
             "connection_name": connection_name,
             "connection_credential": connections::credential(&settings)?,
             "values": values,
+            "subagent_models": subagent_models,
             "mcp": mcp::servers(&settings).iter().map(|(name, spec)| json!({
                 "name": name,
                 "target": mcp::describe(spec),
@@ -2900,14 +2956,7 @@ impl Hub {
         if parts == ["api", "settings"] {
             let key = py_str(data.get("key"));
             let value = data.get("value").cloned().unwrap_or(Value::Null);
-            let allowed = settings_values(&key);
-            if allowed
-                .as_ref()
-                .is_none_or(|values| !values.contains(&value))
-                || (matches!(key.as_str(), "progress_updates" | "next_question")
-                    && !value.is_null()
-                    && !value.is_boolean())
-            {
+            if !settings_value_ok(&key, &value) {
                 return Err(
                     ApiError::new(400, format!("{key} cannot be set to that here.")).into(),
                 );
@@ -4426,6 +4475,70 @@ mod tests {
         assert_eq!(row["present"], json!(false));
         let (status, _) = fx.post("/api/provider", json!({"service": "nope"}));
         assert_eq!(status, 400);
+    }
+
+    #[test]
+    fn settings_subagent_round_trip() {
+        let fx = fixture("subagents");
+        // A configured connection's models are offered for the subagent model picker.
+        session::save_setting(
+            "connections",
+            json!({"c1": {"name": "mine", "models": ["model-a", "model-b"],
+                          "config": {"provider": "openai-chat", "model": "model-a"}}}),
+        )
+        .unwrap();
+        session::save_setting("active_connection", json!("c1")).unwrap();
+        let (status, body) = fx.get("/api/settings");
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["values"]["subagents_enabled"], Value::Null);
+        assert_eq!(body["values"]["subagent_max_total"], Value::Null);
+        assert_eq!(body["values"]["subagent_model"], Value::Null);
+        let offered: Vec<&str> = body["subagent_models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            offered.contains(&"model-a") && offered.contains(&"model-b"),
+            "{offered:?}"
+        );
+
+        for (key, value) in [
+            ("subagents_enabled", json!(false)),
+            ("subagent_max_total", json!(8)),
+            ("subagent_max_concurrent", json!(4)),
+            ("subagent_model", json!("model-b")),
+        ] {
+            let (status, body) = fx.post("/api/settings", json!({"key": key, "value": value}));
+            assert_eq!(status, 200, "{key}: {body}");
+            assert_eq!(body["values"][key], value, "{key}");
+        }
+        // The saved values reach a new session's config.
+        let cfg = session::new_config(&fx.project, true, None).unwrap();
+        assert_eq!(cfg["subagents_enabled"], json!(false));
+        assert_eq!(cfg["subagent_max_total"], json!(8));
+        assert_eq!(cfg["subagent_max_concurrent"], json!(4));
+        assert_eq!(cfg["subagent_model"], json!("model-b"));
+
+        // Out-of-shape values are refused; null goes back to the default.
+        for (key, value) in [
+            ("subagents_enabled", json!("yes")),
+            ("subagent_max_total", json!(-1)),
+            ("subagent_max_total", json!(1025)),
+            ("subagent_max_concurrent", json!(0)),
+            ("subagent_model", json!("")),
+            ("subagent_model", json!(7)),
+        ] {
+            let (status, _) = fx.post("/api/settings", json!({"key": key, "value": value}));
+            assert_eq!(status, 400, "{key}={value}");
+        }
+        let (status, body) = fx.post(
+            "/api/settings",
+            json!({"key": "subagent_model", "value": Value::Null}),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body["values"]["subagent_model"], Value::Null);
     }
 
     #[test]

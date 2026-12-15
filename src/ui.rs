@@ -3771,7 +3771,7 @@ impl Renderer {
                     self.replay_tool(e, "bash");
                 }
             }
-            kind @ ("apply_patch" | "view_image") => self.replay_tool(e, kind),
+            kind @ ("apply_patch" | "view_image" | "spawn_subagent") => self.replay_tool(e, kind),
             _ => {}
         }
         let _ = dir;

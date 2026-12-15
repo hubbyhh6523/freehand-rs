@@ -325,6 +325,10 @@ pub fn default_config() -> Map<String, Value> {
         "image_max_bytes": 4000000,
         "status_line": true,
         "max_turns": 1000,
+        "subagents_enabled": true,
+        "subagent_max_total": 32,
+        "subagent_max_concurrent": 32,
+        "subagent_model": null,
         "max_cost_usd": null,
         "pricing_per_token": null,
         "context_window": null,
@@ -358,6 +362,10 @@ pub fn default_config() -> Map<String, Value> {
             "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
             "status_line": "append a one-line status (turn, context size, tokens, cost, elapsed) after every turn",
             "max_turns": "maximum loop iterations per run or user message; null = unlimited",
+            "subagents_enabled": "offer the spawn_subagent tool (a subagent runs a task in its own context and returns its reply); false = bash only",
+            "subagent_max_total": "most subagents one session may spawn in total (0 = none)",
+            "subagent_max_concurrent": "most subagents running at once; further tasks in one spawn_subagent call wait for a slot",
+            "subagent_model": "default model for subagents; null = the session's model. A spawn_subagent call's model argument overrides it",
             "max_cost_usd": "the loop stops when the accumulated cost exceeds this; null = unlimited",
             "pricing_per_token": "USD per token used for the cost shown to you: input, cached_input, output and optionally cache_write (default: the input rate); null = the built-in price of the model (a gateway prefix such as gw- is ignored), or no cost shown when the model is unknown",
             "context_window": "the model's context window in tokens, shown to you in the status line; null = not shown",
@@ -386,9 +394,15 @@ pub fn default_config() -> Map<String, Value> {
     out
 }
 
-/// The one tool, bash (agent.py `tool_specs`); description names the account commands run as.
+/// The tools: bash (agent.py `tool_specs`, description names the account commands run as)
+/// plus spawn_subagent, a fork addition upstream does not have. A subagent itself, or a
+/// session with `subagents_enabled` off, gets bash only (depth is fixed at 1).
 pub fn tool_specs(user: &str) -> Vec<Value> {
-    vec![json!({
+    tool_specs_for(user, true)
+}
+
+pub fn tool_specs_for(user: &str, subagents: bool) -> Vec<Value> {
+    let mut specs = vec![json!({
         "type": "function",
         "name": "bash",
         "description": format!(
@@ -407,7 +421,31 @@ pub fn tool_specs(user: &str) -> Vec<Value> {
             "required": ["command", "description"],
             "additionalProperties": false
         }
-    })]
+    })];
+    if subagents {
+        specs.push(json!({
+            "type": "function",
+            "name": "spawn_subagent",
+            "description": "Delegate self-contained work to subagents and get their final replies back as this tool's result. Each subagent runs in its own fresh context (it cannot see this conversation, so put everything it needs in the task), in the same workdir, with the same provider and settings; it has bash only and cannot spawn subagents of its own. Give one task, or several independent tasks to run in parallel. Use it for work that would flood this context with detail (searching, reading many files, running long checks) when only the conclusion matters here.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task": {"type": "string", "description": "one self-contained task for a single subagent"},
+                    "tasks": {
+                        "type": "array", "items": {"type": "string"},
+                        "description": "several independent self-contained tasks, run in parallel; results come back numbered in order"
+                    },
+                    "model": {"type": "string", "description": "model for the subagent(s); omit for the configured subagent model, else this session's model"},
+                    "description": {
+                        "type": "string",
+                        "description": "a clear, concise description of what the subagent(s) will do, in the person's language, shown while they run"
+                    }
+                },
+                "additionalProperties": false
+            }
+        }));
+    }
+    specs
 }
 
 // ---- Python-value helpers --------------------------------------------------------------------------------------- //
@@ -720,6 +758,26 @@ pub fn invalid_arguments(name: Option<&str>, args: &Value) -> Option<String> {
                 .take(500)
                 .collect::<String>()
         ));
+    }
+    if name == "spawn_subagent" {
+        let task = args.get("task").filter(|t| !t.is_null());
+        let tasks = args.get("tasks").filter(|t| !t.is_null());
+        let one = matches!(task, Some(Value::String(s)) if !s.trim().is_empty());
+        let many = matches!(tasks, Some(Value::Array(a)) if !a.is_empty()
+            && a.iter().all(|t| matches!(t, Value::String(s) if !s.trim().is_empty())));
+        if one == many {
+            return Some(
+                "spawn_subagent: give exactly one of task (a non-empty string) or tasks (a non-empty array of non-empty strings); nothing was run"
+                    .to_string(),
+            );
+        }
+        if let Some(m) = args.get("model").filter(|m| !m.is_null()) {
+            if !matches!(m, Value::String(s) if !s.trim().is_empty()) {
+                return Some(
+                    "spawn_subagent: model must be a non-empty string; nothing was run".to_string(),
+                );
+            }
+        }
     }
     if name == "bash" {
         if let Some(t) = args.get("timeout_s").filter(|t| !t.is_null()) {
@@ -1519,6 +1577,7 @@ fn default_meta() -> Map<String, Value> {
         "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0,
         "reasoning_tokens": 0, "cost_usd": 0.0, "last_context_tokens": 0, "model_latency_s": 0.0,
         "throttle_waits": 0, "throttle_wait_s": 0.0, "tool_calls": 0, "bash_calls": 0,
+        "subagents_spawned": 0,
         "patches": 0, "images": 0, "restarts": 0, "crashes": 0, "transcript_edits": 0,
         "config_reloads": 0, "prompt_reloads": 0, "src_hash": "", "transcript_sha": "",
         "version": VERSION, "cost_known": true, "session_id": uuid_hex(), "auth": null
@@ -1532,8 +1591,9 @@ fn default_meta() -> Map<String, Value> {
 pub type PreBashHook = Box<dyn FnMut(&str) -> Option<String> + Send + Sync>;
 pub type PostBashHook = Box<dyn FnMut(&str, i32, f64) + Send + Sync>;
 
+/// Shared so a subagent inherits its parent's fake provider in tests.
 pub type SendOverride =
-    Box<dyn FnMut(&mut Agent, Option<&str>, &str) -> Result<Value, ProviderError> + Send + Sync>;
+    Arc<dyn Fn(&mut Agent, Option<&str>, &str) -> Result<Value, ProviderError> + Send + Sync>;
 
 pub struct Agent {
     pub h: PathBuf,
@@ -1577,6 +1637,8 @@ pub struct Agent {
     pub retry_delay_scale: f64,
     pub(crate) retry_waited: f64,
     pub(crate) compacting: bool,
+    /// 0 for a session agent, 1 for a subagent (which gets no spawn_subagent tool).
+    pub subagent_depth: u8,
     pub shared: Arc<Shared>,
 }
 
@@ -1631,6 +1693,7 @@ impl Agent {
             retry_delay_scale: 1.0,
             retry_waited: 0.0,
             compacting: false,
+            subagent_depth: 0,
             shared: Arc::new(Shared::new()),
         }
     }
@@ -1896,6 +1959,36 @@ impl Agent {
             cfg.insert("api_key_env".into(), Value::Null);
         }
         self.cfg = cfg;
+        self.refresh_tools();
+    }
+
+    pub fn subagents_enabled(&self) -> bool {
+        self.cfg.get("subagents_enabled") != Some(&Value::Bool(false))
+    }
+
+    fn subagent_limit(&self, key: &str, default: i64, min: i64) -> usize {
+        let value = match self.cfg.get(key) {
+            None | Some(Value::Null) => default,
+            Some(v) => py_int(Some(v), default),
+        };
+        value.clamp(min, 1024) as usize
+    }
+
+    pub fn subagent_max_total(&self) -> usize {
+        self.subagent_limit("subagent_max_total", 32, 0)
+    }
+
+    pub fn subagent_max_concurrent(&self) -> usize {
+        self.subagent_limit("subagent_max_concurrent", 32, 1)
+    }
+
+    /// The tool list follows the config (subagents on/off) and the depth (a subagent
+    /// never sees spawn_subagent).
+    pub fn refresh_tools(&mut self) {
+        self.tools = tool_specs_for(
+            &self.user,
+            self.subagent_depth == 0 && self.subagents_enabled(),
+        );
     }
 
     pub fn load_prompt(&mut self) {
@@ -2364,10 +2457,8 @@ impl Agent {
         }
         self.response_started = false;
         self.last_transport = "http".to_string();
-        let result = if let Some(mut over) = self.send_override.take() {
-            let r = over(self, token, kind);
-            self.send_override = Some(over);
-            r
+        let result = if let Some(over) = self.send_override.clone() {
+            over(self, token, kind)
         } else {
             let shared = self.shared.clone();
             let log_dir = self.log_dir.clone();
@@ -3404,6 +3495,47 @@ impl Agent {
     }
 }
 
+/// A counting semaphore for subagent threads: at most `limit` children run at once,
+/// the rest wait (and give up when the parent session is cancelled).
+struct SubagentSlots {
+    limit: usize,
+    running: Mutex<usize>,
+    freed: std::sync::Condvar,
+}
+
+impl SubagentSlots {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            running: Mutex::new(0),
+            freed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, token: &CancellationToken) -> bool {
+        let mut running = self.running.lock().unwrap();
+        loop {
+            if token.is_cancelled() {
+                return false;
+            }
+            if *running < self.limit {
+                *running += 1;
+                return true;
+            }
+            let (guard, _) = self
+                .freed
+                .wait_timeout(running, Duration::from_millis(50))
+                .unwrap();
+            running = guard;
+        }
+    }
+
+    fn release(&self) {
+        *self.running.lock().unwrap() -= 1;
+        self.freed.notify_all();
+    }
+}
+
 impl Agent {
     // ---- tools --------------------------------------------------------------------------------------------------- //
     pub fn out_path(&self, k: usize) -> PathBuf {
@@ -3584,6 +3716,165 @@ impl Agent {
         } else {
             format!("{}\n{tail}", shown.trim_end_matches('\n'))
         })
+    }
+
+    /// spawn_subagent (fork addition): run each task in a fresh child session under
+    /// `<session>/subagents/`, same config/workdir/provider, depth 1 (bash only), and
+    /// return the children's final replies. Tasks run in parallel, bounded by
+    /// `subagent_max_concurrent`; the session-wide total is bounded by
+    /// `subagent_max_total` (counted in meta, so it survives restarts). Cancelling this
+    /// session cancels the children (they share its cancellation token); one child's
+    /// failure is reported in its slot and does not stop the others.
+    pub async fn tool_spawn_subagent(&mut self, args: &Map<String, Value>) -> AgentResult<String> {
+        if self.subagent_depth > 0 {
+            return Ok(
+                "spawn_subagent: subagents cannot spawn subagents (depth is fixed at 1); do this work yourself with bash"
+                    .to_string(),
+            );
+        }
+        if !self.subagents_enabled() {
+            return Ok(
+                "spawn_subagent: subagents are disabled (subagents_enabled is false in config.json); do this work yourself with bash"
+                    .to_string(),
+            );
+        }
+        let tasks: Vec<String> = match args.get("tasks").and_then(Value::as_array) {
+            Some(list) => list.iter().map(|t| py_str(Some(t))).collect(),
+            None => vec![py_str(args.get("task"))],
+        };
+        let max_total = self.subagent_max_total();
+        let spawned = self.meta_i64("subagents_spawned").max(0) as usize;
+        if spawned + tasks.len() > max_total {
+            return Ok(format!(
+                "spawn_subagent: this session has spawned {spawned} of at most {max_total} subagents (subagent_max_total); {} more would exceed the limit, so none were run",
+                tasks.len()
+            ));
+        }
+        let model = args
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.cfg
+                    .get("subagent_model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string)
+            });
+        self.meta_inc("subagents_spawned", tasks.len() as i64);
+        let t1 = Instant::now();
+        // Each child runs on its own thread with its own runtime: the submit future is
+        // not Send (provider send closures), and a thread per subagent also keeps a
+        // panicking or wedged child from taking the parent's runtime with it.
+        let slots = Arc::new(SubagentSlots::new(self.subagent_max_concurrent()));
+        let mut receivers = Vec::new();
+        let mut dirs = Vec::new();
+        for (index, task) in tasks.into_iter().enumerate() {
+            let dir = self.h.join("subagents").join(format!(
+                "t{:03}-{}-{}",
+                self.meta_i64("turn"),
+                spawned + index + 1,
+                &uuid_hex()[..8]
+            ));
+            dirs.push(dir.to_string_lossy().into_owned());
+            let child = self.child_agent(&dir, model.as_deref());
+            let slots = slots.clone();
+            let token = self.shared.token();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            receivers.push(rx);
+            std::thread::spawn(move || {
+                let outcome = (|| -> Result<String, AgentError> {
+                    let mut child = child?;
+                    if !slots.acquire(&token) {
+                        return Err(AgentError::Cancelled);
+                    }
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| AgentError::Other(format!("subagent runtime: {e}")))?;
+                    let outcome = runtime.block_on(child.submit(&task, Vec::new(), false));
+                    slots.release();
+                    match outcome {
+                        Ok((status, summary)) => {
+                            child.finish(&status, &summary);
+                            Ok(if matches!(status.as_str(), "replied" | "done") {
+                                summary
+                            } else {
+                                format!("[subagent stopped: {status}] {summary}")
+                            })
+                        }
+                        Err(AgentError::Cancelled) => Err(AgentError::Cancelled),
+                        Err(e) => Ok(format!("[subagent failed] {e}")),
+                    }
+                })();
+                let _ = tx.send(outcome);
+            });
+        }
+        let mut results = Vec::new();
+        for rx in receivers {
+            match rx.await {
+                Ok(Ok(text)) => results.push(text),
+                Ok(Err(AgentError::Cancelled)) => return Err(AgentError::Cancelled),
+                Ok(Err(e)) => results.push(format!("[subagent failed] {e}")),
+                Err(_) => results.push("[subagent failed] its thread stopped".to_string()),
+            }
+        }
+        self.check_cancel()?;
+        let dur = t1.elapsed().as_secs_f64();
+        let shown: Vec<String> = results
+            .iter()
+            .zip(&dirs)
+            .map(|(text, dir)| format!("{}\n\n[subagent session: {dir}]", text.trim_end()))
+            .collect();
+        let result = if shown.len() == 1 {
+            shown.into_iter().next().unwrap_or_default()
+        } else {
+            shown
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| format!("## Subagent {}\n\n{text}", i + 1))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        self.journal(
+            "tool_result",
+            obj(json!({
+                "tool": "spawn_subagent", "ok": true,
+                "duration_s": (dur * 10.0).round() / 10.0,
+                "chars": result.chars().count(), "subagents": dirs,
+                "output": result.chars().take(20000).collect::<String>()
+            })),
+        );
+        Ok(result)
+    }
+
+    /// A child session agent: same config (model optionally overridden), prompt, user and
+    /// cancellation token as this session, in its own directory so its transcript,
+    /// journal and result.md are on disk and never touch the parent's transcript.
+    fn child_agent(&self, dir: &Path, model: Option<&str>) -> AgentResult<Agent> {
+        std::fs::create_dir_all(dir)?;
+        let mut cfg = self.cfg.clone();
+        if let Some(model) = model {
+            cfg.insert("model".into(), json!(model));
+        }
+        write_json(&dir.join("config.json"), &Value::Object(cfg))?;
+        let prompt = std::fs::read(self.h.join("prompt.md"))
+            .unwrap_or_else(|_| PROMPT_MD.as_bytes().to_vec());
+        std::fs::write(dir.join("prompt.md"), prompt)?;
+        let mut child = Agent::new(dir.to_path_buf());
+        child.subagent_depth = self.subagent_depth + 1;
+        child.log_to_stderr = false;
+        child.retry_delay_scale = self.retry_delay_scale;
+        child.user = self.user.clone();
+        child.user_agent = self.user_agent.clone();
+        child.tools_gate = self.tools_gate.clone();
+        child.send_override = self.send_override.clone();
+        *child.shared.cancel.lock().unwrap() = self.shared.token();
+        child.start().map_err(AgentError::Other)?;
+        Ok(child)
     }
 
     fn session_lock(&self) -> AgentResult<SessionLock> {
@@ -4114,16 +4405,23 @@ impl Agent {
                 let result = match result {
                     Some(result) => result,
                     None => {
-                        if name.as_deref() == Some("bash") {
+                        if matches!(name.as_deref(), Some("bash" | "spawn_subagent")) {
+                            let tool = name.clone().unwrap_or_default();
                             let args_obj = obj(args.clone());
-                            match self.tool_bash(&args_obj, k).await {
+                            let outcome = if tool == "bash" {
+                                self.tool_bash(&args_obj, k).await
+                            } else {
+                                self.tool_spawn_subagent(&args_obj).await
+                            };
+                            match outcome {
                                 Ok(result) => result,
                                 Err(AgentError::Cancelled) => return Err(AgentError::Cancelled),
                                 Err(e) => {
-                                    let result = format!("bash: the tool call failed (Error: {e})");
+                                    let result =
+                                        format!("{tool}: the tool call failed (Error: {e})");
                                     self.journal(
                                         "tool_error",
-                                        obj(json!({"tool": "bash",
+                                        obj(json!({"tool": tool,
                                                    "error": result.chars().take(3000).collect::<String>()})),
                                     );
                                     result
@@ -4312,7 +4610,7 @@ mod tests {
         let script: Script = Arc::new(Mutex::new(script.into()));
         let seen: Seen = Arc::new(Mutex::new(Vec::new()));
         let (s, seen2) = (script.clone(), seen.clone());
-        agent.send_override = Some(Box::new(move |agent, _token, _kind| {
+        agent.send_override = Some(Arc::new(move |agent, _token, _kind| {
             seen2.lock().unwrap().push(json!({
                 "prompt": agent.prompt, "tools": agent.tools, "items": agent.items,
                 "model": agent.cfg.get("model").cloned().unwrap_or(Value::Null)
@@ -4811,5 +5109,194 @@ mod tests {
         );
         assert!(image_input_error("invalid_image: bad data"));
         assert!(unpaired_in("No tool output found for function call call_1"));
+    }
+
+    fn call_spawn(id: &str, args: Value) -> Value {
+        json!({"status": "completed", "model": "fake", "usage": usage(),
+        "output": [
+            {"type": "function_call", "id": "f0", "call_id": id, "name": "spawn_subagent",
+             "arguments": args.to_string()}
+        ]})
+    }
+
+    #[tokio::test]
+    async fn subagent_runs_in_its_own_session_and_returns_its_reply() {
+        let (h, _work) = session("subagent", json!({}));
+        let mut agent = agent_at(&h);
+        let (_script, seen) = scripted(
+            &mut agent,
+            vec![
+                Ok(call_spawn(
+                    "c1",
+                    json!({"task": "count the files",
+                                            "description": "Count files"}),
+                )),
+                Ok(say("there are 3 files")),
+                Ok(say("the subagent found 3 files")),
+            ],
+        );
+        assert_eq!(agent.run().await.unwrap(), 0);
+        let items = transcript(&h);
+        let out = items
+            .iter()
+            .find(|i| i["type"] == "function_call_output")
+            .unwrap();
+        let output = out["output"].as_str().unwrap();
+        assert!(output.contains("there are 3 files"), "{output}");
+        assert!(output.contains("[subagent session: "), "{output}");
+        // The child session is on disk with its own transcript and result.
+        let children: Vec<_> = std::fs::read_dir(h.join("subagents"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir() && !e.file_name().to_string_lossy().starts_with('.'))
+            .collect();
+        assert_eq!(children.len(), 1);
+        let child = children[0].path();
+        assert!(child.join("transcript.json").exists());
+        assert!(std::fs::read_to_string(child.join("log").join("result.md"))
+            .unwrap()
+            .contains("there are 3 files"));
+        assert_eq!(meta(&h)["subagents_spawned"], 1);
+        // Parent sees both tools; the child (second send) sees bash only.
+        let seen = seen.lock().unwrap();
+        let names = |i: usize| -> Vec<String> {
+            seen[i]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(names(0), ["bash", "spawn_subagent"]);
+        assert_eq!(names(1), ["bash"]);
+    }
+
+    #[tokio::test]
+    async fn subagent_depth_limit_and_disabled_switch() {
+        let (h, _work) = session("subdepth", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.subagent_depth = 1;
+        agent.refresh_tools();
+        assert_eq!(agent.tools.len(), 1);
+        let out = agent
+            .tool_spawn_subagent(&obj(json!({"task": "again"})))
+            .await
+            .unwrap();
+        assert!(out.contains("cannot spawn subagents"), "{out}");
+
+        let (h, _work) = session("suboff", json!({"subagents_enabled": false}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        assert_eq!(agent.tools.len(), 1);
+        let out = agent
+            .tool_spawn_subagent(&obj(json!({"task": "work"})))
+            .await
+            .unwrap();
+        assert!(out.contains("disabled"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn subagent_total_limit_rejects_the_whole_call() {
+        let (h, _work) = session("sublimit", json!({"subagent_max_total": 1}));
+        let mut agent = agent_at(&h);
+        scripted(&mut agent, vec![Ok(say("one done"))]);
+        agent.start().unwrap();
+        let out = agent
+            .tool_spawn_subagent(&obj(json!({"tasks": ["a", "b"]})))
+            .await
+            .unwrap();
+        assert!(out.contains("at most 1 subagents"), "{out}");
+        assert!(!h.join("subagents").exists());
+        let out = agent
+            .tool_spawn_subagent(&obj(json!({"task": "a"})))
+            .await
+            .unwrap();
+        assert!(out.contains("one done"), "{out}");
+        let out = agent
+            .tool_spawn_subagent(&obj(json!({"task": "b"})))
+            .await
+            .unwrap();
+        assert!(out.contains("at most 1 subagents"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn subagent_tasks_run_in_parallel_up_to_the_concurrency_limit() {
+        let (h, _work) = session("subpar", json!({"subagent_max_concurrent": 2}));
+        let mut agent = agent_at(&h);
+        let current = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (cur, pk) = (current.clone(), peak.clone());
+        agent.send_override = Some(Arc::new(move |agent, _token, _kind| {
+            let now = cur.fetch_add(1, Ordering::SeqCst) + 1;
+            pk.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(80));
+            cur.fetch_sub(1, Ordering::SeqCst);
+            let task = agent.items[0]["content"][0]["text"].as_str().unwrap_or("");
+            Ok(say(&format!("done: {task}")))
+        }));
+        agent.start().unwrap();
+        let t1 = Instant::now();
+        let out = agent
+            .tool_spawn_subagent(&obj(json!({"tasks": ["a", "b", "c", "d"]})))
+            .await
+            .unwrap();
+        assert_eq!(peak.load(Ordering::SeqCst), 2, "concurrency limit");
+        assert!(
+            t1.elapsed() < Duration::from_millis(300),
+            "four 80ms tasks at concurrency 2 should beat sequential: {:?}",
+            t1.elapsed()
+        );
+        for (i, task) in ["a", "b", "c", "d"].iter().enumerate() {
+            assert!(out.contains(&format!("## Subagent {}", i + 1)), "{out}");
+            assert!(out.contains(&format!("done: {task}")), "{out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_failure_does_not_stop_the_others() {
+        let (h, _work) = session("subfail", json!({}));
+        let mut agent = agent_at(&h);
+        agent.send_override = Some(Arc::new(move |agent, _token, _kind| {
+            let task = agent.items[0]["content"][0]["text"].as_str().unwrap_or("");
+            if task.contains("bad") {
+                Err(ProviderError::HttpStatus(HttpStatusError {
+                    status: 401,
+                    body: "{\"error\": {\"code\": \"invalid_api_key\", \"message\": \"bad key\"}}"
+                        .into(),
+                    retry_after: None,
+                }))
+            } else {
+                Ok(say(&format!("done: {task}")))
+            }
+        }));
+        agent.start().unwrap();
+        let out = agent
+            .tool_spawn_subagent(&obj(json!({"tasks": ["good one", "bad one", "good two"]})))
+            .await
+            .unwrap();
+        assert!(out.contains("done: good one"), "{out}");
+        assert!(out.contains("done: good two"), "{out}");
+        assert!(out.contains("[subagent stopped: error]"), "{out}");
+        assert!(out.contains("bad key"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn subagent_model_defaults_from_config_and_call_overrides() {
+        let (h, _work) = session("submodel", json!({"subagent_model": "sub-model"}));
+        let mut agent = agent_at(&h);
+        let (_script, seen) = scripted(&mut agent, vec![Ok(say("a")), Ok(say("b"))]);
+        agent.start().unwrap();
+        agent
+            .tool_spawn_subagent(&obj(json!({"task": "a"})))
+            .await
+            .unwrap();
+        agent
+            .tool_spawn_subagent(&obj(json!({"task": "b", "model": "other-model"})))
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0]["model"], "sub-model");
+        assert_eq!(seen[1]["model"], "other-model");
     }
 }

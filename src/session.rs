@@ -33,7 +33,7 @@ pub const DISPLAY_NOTE: &str = "\n## Displaying images\n\n\
 pub const INTERACTIVE_NOTE: &str = "\nThis is an interactive session with a person. A reply \
     without a tool call ends your turn and is shown to them; their next message continues the \
     session.\n";
-pub const USER_SETTINGS: [&str; 22] = [
+pub const USER_SETTINGS: [&str; 26] = [
     "model",
     "reasoning_effort",
     "api_base",
@@ -56,6 +56,10 @@ pub const USER_SETTINGS: [&str; 22] = [
     "max_output_tokens",
     "model_options",
     "service_tier",
+    "subagents_enabled",
+    "subagent_max_total",
+    "subagent_max_concurrent",
+    "subagent_model",
 ];
 pub const RETRY_BUDGET_S: Option<f64> = None;
 pub const PROVIDER_SETTINGS: [&str; 10] = [

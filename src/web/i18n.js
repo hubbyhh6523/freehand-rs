@@ -470,6 +470,21 @@
     "As text, as a title you can open, or not at all":
       "显示为文字、可展开的标题，或不显示",
     "Open files in": "打开文件方式", "The editor that Open in editor uses": "“在编辑器中打开”使用的编辑器",
+    "Subagents": "子代理",
+    ["Let the model delegate self-contained tasks to subagents, each in its own context. "
+      + "Applies to new conversations."]:
+      "允许模型把自包含任务派给子代理，各自独立上下文。对新会话生效。",
+    "Subagent limit": "子代理总上限",
+    "Most subagents one conversation may spawn in total": "单个会话最多可派生的子代理总数",
+    "Subagents at once": "子代理并发上限",
+    "Most subagents running in parallel; further tasks wait for a slot":
+      "同时运行的子代理上限，超出任务排队等待",
+    "Subagent model": "子代理模型",
+    "Default model for subagents; a spawn can still name another":
+      "子代理默认模型；派生时仍可单独指定",
+    "Follow the conversation's model": "跟随父会话模型",
+    "Subagent depth": "子代理深度",
+    "Subagents cannot spawn subagents of their own": "子代理不能再派生子代理",
     "When a reply is ready": "回复完成时",
     "A notification, while you are in another window or conversation": "当你在其他窗口或会话中时发送通知",
     "Notify when a reply is ready": "回复完成时通知",

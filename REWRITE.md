@@ -47,3 +47,10 @@
 ## 容器部署 (blitz)
 - fork 补丁 14f467a 已移植: `FREEHAND_WEB_TOKEN` 固定 token (空则随机), `FREEHAND_PUBLIC_ORIGIN` 加入 own_origin (去尾斜杠), own_host 接受 https://host; `web --host` 隐藏选项 (默认 127.0.0.1, help 与上游一致), 容器用 `--host 0.0.0.0 --port 8080` (或 $PORT)。
 - Dockerfile: alpine + 下载 GitHub Release v0.1.5 的 musl 静态二进制 (sha256 校验), 不在镜像内 cargo build; `FREEHAND_HOME=/data/freehand`, WORKDIR /data, EXPOSE 8080。blitz 环境变量: FREEHAND_WEB_TOKEN / FREEHAND_PUBLIC_ORIGIN=https://<app>.oops.prod.page / FREEHAND_HOME=/data/freehand, /data 持久化。
+
+## 子代理 (fork 新功能, 偏离上游)
+- `spawn_subagent` 工具与 bash 并列 (prompt.md 同步改一行; 旧会话 prompt.md 不自动更新): task 单个或 tasks 数组并行, 可选 model 覆盖。子代理同 config/workdir/provider、独立上下文, 会话落盘 `<session>/subagents/t<turn>-<n>-<rand>/` (transcript/journal/result.md), 结果文本回父工具结果并标注会话路径, 多任务按序编号拼接。
+- 深度固定 1: 子代理 tool_specs 只有 bash, 调用 spawn_subagent 直接报错文本。总上限/并发上限默认 32/32 (meta `subagents_spawned` 计数跨重启), 超限整调用拒绝不部分执行; 并发由计数信号量限流, 子代理各跑独立线程+current_thread runtime (submit future 非 Send)。
+- 配置 `subagents_enabled` (默认 true) / `subagent_max_total` / `subagent_max_concurrent` / `subagent_model` (默认 null=跟随父会话模型, 调用 model 参数覆盖) 进 default_config+_doc、USER_SETTINGS 与 Web 设置页 General「子代理」区 (开关/总上限/并发/模型下拉[已配置连接模型列表+跟随父会话]/深度只读 1, 中文标签), 经 /api/settings 校验持久化, 对新会话生效。父取消联动子代理 (共享 CancellationToken); 单子失败隔离在结果槽位。
+- Web/TUI 渲染: 实时走通用工具分支 (spawn 显示 description/任务摘要+结果), 历史回放 control::history 与 ui replay_tool 加 spawn_subagent (journal tool_result 带 output)。
+- 测试: 新增 7 (跑通落盘+子工具集/深度+禁用/总上限/并行并发峰值/失败隔离/模型默认与覆盖/settings 往返含模型列表与非法值), 全量 461 单测 + 1 PTY 全过, clippy -D warnings + fmt 干净。

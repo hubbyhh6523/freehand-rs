@@ -239,7 +239,7 @@ pub fn history(d: &Path) -> Vec<Map<String, Value>> {
                 "type": "changes", "files": get("files"),
                 "commit": get("commit"), "to": get("to"),
             }))),
-            "bash" | "apply_patch" | "view_image" => {
+            "bash" | "apply_patch" | "view_image" | "spawn_subagent" => {
                 let result = e.get("result").and_then(Value::as_object);
                 let args = e
                     .get("args")
@@ -277,6 +277,27 @@ pub fn history(d: &Path) -> Vec<Map<String, Value>> {
                                 took
                             } else {
                                 format!("exit {} · {took}", py_str(result.get("exit_code")))
+                            }),
+                        );
+                    }
+                } else if kind == "spawn_subagent" {
+                    if let Some(result) = result.filter(|r| !r.is_empty()) {
+                        entry.insert(
+                            "output".into(),
+                            json!(clip(&py_str(result.get("output")), OUTPUT_MAX)),
+                        );
+                        entry.insert(
+                            "status".into(),
+                            json!(format!("{:.1}s", py_float(result.get("duration_s")))),
+                        );
+                    } else {
+                        entry.insert("ok".into(), json!(false));
+                        entry.insert(
+                            "status".into(),
+                            json!(if truthy(e.get("stopped")) {
+                                "stopped"
+                            } else {
+                                "no result"
                             }),
                         );
                     }
