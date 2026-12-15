@@ -5,3 +5,4 @@ desktop/runtime/
 desktop/node_modules/
 *.log
 .DS_Store
+/bench/data/
