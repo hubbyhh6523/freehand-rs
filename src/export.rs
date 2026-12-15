@@ -25,10 +25,51 @@ pub fn journal(d: &Path) -> Vec<Value> {
     let Ok(text) = std::fs::read_to_string(d.join("log").join("journal.jsonl")) else {
         return Vec::new();
     };
-    py_splitlines(&text)
-        .iter()
-        .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
-        .collect()
+    parse_journal(&text)
+}
+
+/// Parse journal lines borrowing slices of *text* instead of copying every
+/// line. Python's splitlines also breaks on \r, \x0b, \x0c, \x1c-\x1e, \x85,
+/// \u2028 and \u2029; a text (or, failing that, a single line) containing
+/// none of those splits on \n alone exactly as splitlines does, and anything
+/// else takes the old py_splitlines path, so the events are unchanged —
+/// including a separator inside a string value, which drops that event.
+fn parse_journal(text: &str) -> Vec<Value> {
+    let mut out = Vec::with_capacity(text.len() / 320 + 1);
+    if !has_splitline_special(text) {
+        for line in text.split('\n') {
+            if let Ok(value) = serde_json::from_str::<Value>(line) {
+                out.push(value);
+            }
+        }
+        return out;
+    }
+    for chunk in text.split('\n') {
+        // A trailing \r is the \r\n pair splitlines consumed as one break.
+        let line = chunk.strip_suffix('\r').unwrap_or(chunk);
+        if has_splitline_special(line) {
+            for raw in py_splitlines(line) {
+                if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+                    out.push(value);
+                }
+            }
+        } else if let Ok(value) = serde_json::from_str::<Value>(line) {
+            out.push(value);
+        }
+    }
+    out
+}
+
+fn has_splitline_special(text: &str) -> bool {
+    text.contains('\r')
+        || text.contains('\u{b}')
+        || text.contains('\u{c}')
+        || text.contains('\u{1c}')
+        || text.contains('\u{1d}')
+        || text.contains('\u{1e}')
+        || text.contains('\u{85}')
+        || text.contains('\u{2028}')
+        || text.contains('\u{2029}')
 }
 
 /// A tool call's arguments from the journal. Before 0.1 the journal kept only the first 3000
@@ -155,8 +196,19 @@ pub fn known_calls(d: &Path) -> Map<String, Value> {
 /// interrupt, refusal, changes, step, turn_end. A rewind (Esc Esc) takes back everything from
 /// the message it went back before.
 pub fn timeline(d: &Path) -> Vec<Value> {
+    // known_calls first: its transcript parse is a large transient, and it
+    // must not overlap the journal events in memory.
+    let known = known_calls(d);
+    timeline_events(journal(d), &known)
+}
+
+/// `timeline` over journal events the caller already parsed, so a caller that
+/// also reads the journal itself (history's image pairing) parses it once.
+/// The caller loads `known` before parsing the journal, for the same
+/// memory-overlap reason as in `timeline`.
+pub(crate) fn timeline_events(events: Vec<Value>, known: &Map<String, Value>) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
-    for e in timeline_raw(d) {
+    for e in timeline_raw(events, known) {
         if e.get("kind").and_then(Value::as_str) != Some("rewind") {
             out.push(e);
             continue;
@@ -192,11 +244,10 @@ fn entry(pairs: Vec<(&str, Value)>) -> Value {
     Value::Object(map)
 }
 
-fn timeline_raw(d: &Path) -> Vec<Value> {
+fn timeline_raw(events: Vec<Value>, known: &Map<String, Value>) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut pending: Option<Map<String, Value>> = None;
-    let known = known_calls(d);
-    for ev in journal(d) {
+    for ev in events {
         let Value::Object(ev) = ev else { continue };
         let kind = ev.get("kind").and_then(Value::as_str).unwrap_or_default();
         if matches!(kind, "user" | "interrupt" | "assistant" | "rewind") {
@@ -247,7 +298,7 @@ fn timeline_raw(d: &Path) -> Vec<Value> {
                 if let Some(p) = pending.take() {
                     out.push(Value::Object(p));
                 }
-                let call_args = args(&py_str_or_empty(ev.get("args")), Some(&known));
+                let call_args = args(&py_str_or_empty(ev.get("args")), Some(known));
                 if ev.get("tool").and_then(Value::as_str) == Some("finish") {
                     // sessions recorded while the model ended a task with finish
                     out.push(entry(vec![
@@ -3038,6 +3089,47 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         std::fs::write(dir.join("log").join("journal.jsonl"), text).unwrap();
+    }
+
+    #[test]
+    fn journal_splitlines_separators_match_the_old_parse() {
+        // Every Python splitlines separator, empty lines, and a tail with no
+        // newline: journal() must yield exactly what splitting the whole text
+        // with py_splitlines and parsing each piece yielded before.
+        let dir = tempdir("splitlines");
+        std::fs::create_dir_all(dir.join("log")).unwrap();
+        let a = "{\"kind\":\"user\",\"text\":\"a\",\"ts\":1}";
+        let b = "{\"kind\":\"assistant\",\"text\":\"b\",\"ts\":2}";
+        // A separator inside a JSON string value splits the line there in the
+        // old parse too, so the event is dropped either way.
+        let inside = "{\"kind\":\"assistant\",\"text\":\"x\u{2028}y\"}";
+        let inside85 = "{\"kind\":\"assistant\",\"text\":\"x\u{85}y\"}";
+        let cases: Vec<String> = vec![
+            format!("{a}\n{b}\n"),
+            format!("{a}\r\n{b}\r\n"),
+            format!("{a}\r{b}\r"),
+            format!("{a}\u{b}{b}\u{c}"),
+            format!("{a}\u{85}{b}\u{2028}"),
+            format!("{a}\u{2029}{b}\u{1c}"),
+            format!("{a}\u{1d}{b}\u{1e}"),
+            format!("\n\n{a}\n\n\n{b}"), // empty lines, tail without newline
+            format!("{a}\r\r\n{b}"),
+            format!("{a}\n{inside}\n{b}\n"),
+            format!("{a}\n{inside85}\n{b}\n"),
+            format!("{a}\nnot json\n123\n\"str\"\n[1,2]\n{b}"),
+            String::new(),
+            "\n".to_string(),
+            a.to_string(),
+        ];
+        for text in &cases {
+            std::fs::write(dir.join("log").join("journal.jsonl"), text).unwrap();
+            let expected: Vec<Value> = py_splitlines(text)
+                .iter()
+                .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+                .collect();
+            assert_eq!(journal(&dir), expected, "journal text: {text:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -155,19 +155,29 @@ pub fn history(d: &Path) -> Vec<Map<String, Value>> {
     // they were sent (a rewound message keeps its images in the folder, so counting the
     // messages shown would go wrong after a rewind)
     let stored = export::stored_images(d);
-    let mut stored = stored.iter();
     let mut pictures: Vec<(Value, Vec<String>)> = Vec::new();
-    for ev in export::journal(d) {
-        let Some(ev) = ev.as_object() else { continue };
-        if ev.get("kind").and_then(Value::as_str) == Some("user") && py_int(ev.get("images")) != 0 {
-            let names: Vec<String> = (0..py_int(ev.get("images")))
-                .filter_map(|_| stored.next())
-                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .collect();
-            pictures.push((ev.get("ts").cloned().unwrap_or(Value::Null), names));
+    // known_calls before the journal parse, so its transcript transient does
+    // not overlap the journal events. One journal parse then serves the
+    // image pairing and the timeline; with no stored images every message's
+    // pictures are empty either way.
+    let known = export::known_calls(d);
+    let events = export::journal(d);
+    if !stored.is_empty() {
+        let mut stored = stored.iter();
+        for ev in &events {
+            let Some(ev) = ev.as_object() else { continue };
+            if ev.get("kind").and_then(Value::as_str) == Some("user")
+                && py_int(ev.get("images")) != 0
+            {
+                let names: Vec<String> = (0..py_int(ev.get("images")))
+                    .filter_map(|_| stored.next())
+                    .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .collect();
+                pictures.push((ev.get("ts").cloned().unwrap_or(Value::Null), names));
+            }
         }
     }
-    for e in export::timeline(d) {
+    for e in export::timeline_events(events, &known) {
         let Some(e) = e.as_object() else { continue };
         let kind = e.get("kind").and_then(Value::as_str).unwrap_or_default();
         let get = |key: &str| e.get(key).cloned().unwrap_or(Value::Null);
