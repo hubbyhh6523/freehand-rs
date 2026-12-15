@@ -257,6 +257,16 @@ fn token_urlsafe() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// The hub token: `FREEHAND_WEB_TOKEN` when set (container deployment behind a
+/// reverse proxy, where the address is known ahead of time), else a fresh random
+/// one per process, as upstream.
+fn hub_token() -> String {
+    match std::env::var("FREEHAND_WEB_TOKEN") {
+        Ok(token) if !token.is_empty() => token,
+        _ => token_urlsafe(),
+    }
+}
+
 /// `hmac.compare_digest` on the token bytes.
 fn compare_digest(given: &str, token: &str) -> bool {
     let (given, token) = (given.as_bytes(), token.as_bytes());
@@ -897,7 +907,7 @@ impl Hub {
     pub fn new(cwd: &Path) -> Arc<Hub> {
         let hub = Arc::new(Hub {
             cwd: workbench::resolve(cwd),
-            token: token_urlsafe(),
+            token: hub_token(),
             tickets: Mutex::new(HashMap::new()),
             controllers: Mutex::new(HashMap::new()),
             signin_lock: Mutex::new(()),
@@ -3264,8 +3274,14 @@ pub struct Server {
 }
 
 pub fn make_server(cwd: &Path, port: u16) -> std::io::Result<Arc<Server>> {
+    make_server_on(cwd, "127.0.0.1", port)
+}
+
+/// As [`make_server`], on a chosen interface: container deployment binds 0.0.0.0
+/// behind the platform's reverse proxy (see FREEHAND_PUBLIC_ORIGIN).
+pub fn make_server_on(cwd: &Path, host: &str, port: u16) -> std::io::Result<Arc<Server>> {
     let hub = Hub::new(cwd);
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    let listener = TcpListener::bind((host, port))?;
     let port = listener.local_addr()?.port();
     Ok(Arc::new(Server {
         hub,
@@ -3533,18 +3549,27 @@ fn write_json(
 }
 
 impl Server {
-    fn own_origin(&self) -> [String; 2] {
-        [
+    fn own_origin(&self) -> Vec<String> {
+        let mut origins = vec![
             format!("http://127.0.0.1:{}", self.port),
             format!("http://localhost:{}", self.port),
-        ]
+        ];
+        // Behind a reverse proxy (container deployment) the page's origin is the
+        // public https address, not the loopback one the proxy forwards to.
+        let public = std::env::var("FREEHAND_PUBLIC_ORIGIN").unwrap_or_default();
+        let public = public.trim_end_matches('/');
+        if !public.is_empty() {
+            origins.push(public.to_string());
+        }
+        origins
     }
 
     /// The Host header must be this server's own, before any static file is served too
     /// (DNS rebinding).
     fn own_host(&self, request: &Request) -> bool {
-        let host = format!("http://{}", request.header("Host").unwrap_or_default());
-        self.own_origin().contains(&host)
+        let host = request.header("Host").unwrap_or_default();
+        let origins = self.own_origin();
+        origins.contains(&format!("http://{host}")) || origins.contains(&format!("https://{host}"))
     }
 
     fn allowed(&self, request: &Request, changing: bool) -> bool {
@@ -4170,6 +4195,59 @@ mod tests {
         let other = make_server(&fx.project, 0).unwrap();
         assert_ne!(other.hub().token(), fx.token());
         other.close();
+    }
+
+    #[test]
+    fn fixed_token_and_public_origin_for_container_deployment() {
+        // The fixture holds the env lock, so setting these cannot race other tests.
+        let fx = fixture("container");
+        std::env::set_var("FREEHAND_WEB_TOKEN", "fixed-test-token");
+        std::env::set_var(
+            "FREEHAND_PUBLIC_ORIGIN",
+            "https://freehand-rs.example.test/",
+        );
+        let server = make_server_on(&fx.project, "0.0.0.0", 0).unwrap();
+        assert_eq!(server.hub().token(), "fixed-test-token");
+        {
+            let server = Arc::clone(&server);
+            std::thread::spawn(move || server.serve_forever());
+        }
+        let raw = |head: &str| -> String {
+            let mut stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            stream.write_all(head.as_bytes()).unwrap();
+            let mut text = String::new();
+            let _ = stream.read_to_string(&mut text);
+            text
+        };
+        // Public Host + Origin + fixed token: allowed (trailing slash on the
+        // env origin is stripped, as in the fork).
+        let reply = raw(
+            "GET /api/ping HTTP/1.1\r\nHost: freehand-rs.example.test\r\n\
+             Origin: https://freehand-rs.example.test\r\n\
+             Authorization: Bearer fixed-test-token\r\nConnection: close\r\n\r\n",
+        );
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply:.160}");
+        // Wrong token behind the public host: still refused.
+        let reply = raw(
+            "GET /api/ping HTTP/1.1\r\nHost: freehand-rs.example.test\r\n\
+             Authorization: Bearer wrong\r\nConnection: close\r\n\r\n",
+        );
+        assert!(reply.starts_with("HTTP/1.1 403"), "{reply:.160}");
+        // Without the env, behavior is upstream's: random token, public host refused.
+        std::env::remove_var("FREEHAND_WEB_TOKEN");
+        std::env::remove_var("FREEHAND_PUBLIC_ORIGIN");
+        let plain = make_server(&fx.project, 0).unwrap();
+        assert_ne!(plain.hub().token(), "fixed-test-token");
+        assert!(!plain.hub().token().is_empty());
+        plain.close();
+        let reply =
+            raw("GET / HTTP/1.1\r\nHost: freehand-rs.example.test\r\nConnection: close\r\n\r\n");
+        assert!(reply.starts_with("HTTP/1.1 403"), "{reply:.160}");
+        server.shutdown();
+        server.close();
     }
 
     #[test]

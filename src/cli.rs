@@ -1308,6 +1308,11 @@ fn build_parser() -> Parser {
                 Opt::value("port", "port", "PORT", "port on 127.0.0.1 (default: any free one)")
                     .kind(Kind::Int)
                     .default(json!(0)),
+                // Container deployment binds 0.0.0.0 behind a reverse proxy; hidden
+                // so `web --help` stays byte-identical to upstream.
+                Opt::value("host", "host", "HOST", "")
+                    .default(json!("127.0.0.1"))
+                    .hidden(),
                 Opt::flag(
                     "no_open",
                     "no-open",
@@ -4165,10 +4170,11 @@ fn cmd_web(ns: &Namespace) -> i32 {
         };
     }
     let port = ns_i64(ns, "port").clamp(0, 65535) as u16;
-    let server = match crate::server::make_server(&cwd, port) {
+    let host = ns_str(ns, "host").unwrap_or("127.0.0.1");
+    let server = match crate::server::make_server_on(&cwd, host, port) {
         Ok(server) => server,
         Err(exc) => {
-            eprintln!("Could not listen on 127.0.0.1:{port} ({exc}).");
+            eprintln!("Could not listen on {host}:{port} ({exc}).");
             return 1;
         }
     };
