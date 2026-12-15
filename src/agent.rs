@@ -1,0 +1,4815 @@
+//! Freehand runtime: one ReAct loop; the model decides everything else, including what stays in
+//! its context. Parity port of `src/freehand/runtime/agent.py` (microsoft/FreeHand main a5e3ebe),
+//! Phase 1 slice 4. The session directory layout, transcript/config/prompt files, journal, meta,
+//! call trace, retry policy, bash tool and compaction trigger are the Python ones; the loop is
+//! async (tokio) where Python used threads: cancellation is a `CancellationToken` plus killpg of
+//! the running bash process group, and the callbacks a provider send needs (`_on_stream`,
+//! `sending`, `account`, the steer registration) ride `SendCtx` closures over shared state.
+//!
+//! Known deviations from agent.py, all internal: `src_hash` hashes the embedded prompt + version
+//! (there is no runtime source tree to hash); a corrupt meta.json is treated as absent instead of
+//! raising; `main()` crash handling lives with the CLI slice; auth refresh/Google tokens are the
+//! auth slice (see auth.rs). Prompt and tool text are byte-identical to the baseline.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
+
+use crate::auth::{self, AuthError};
+use crate::calltrace::{trace_dir, Trace};
+use crate::compaction;
+use crate::progress;
+use crate::providers::{
+    self, Anthropic, Chat, Copilot, Provider, ProviderError, Responses, SendCtx, SteerFn,
+};
+use crate::shellenv;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// `src/freehand/prompt.md` of the baseline, embedded verbatim (the CLI/session layer copies it
+/// into a session as prompt.md; `load_prompt` itself keeps agent.py's one-line fallback).
+pub const PROMPT_MD: &str = include_str!("prompt.md");
+pub const RETRY_DELAY_S: f64 = 0.2;
+pub const CONNECTION_RETRY_DELAY_S: f64 = 5.0;
+pub const LOCAL_REFUSED_TRIES: i64 = 3;
+pub const USAGE_LIMIT_CODE: &str = "subscription_sharing_usage_limit_exceeded";
+pub const LONG_CONTEXT_ABOVE: i64 = 272_000;
+pub const NO_RESULT: &str =
+    "[harness] this tool call has no result: the agent process stopped before it returned";
+
+/// Error codes that retrying cannot fix (agent.py `NON_RETRYABLE_CODES`).
+pub const NON_RETRYABLE_CODES: &[&str] = &[
+    "subscription_sharing_usage_limit_exceeded",
+    "subscription_sharing_user_not_eligible",
+    "subscription_sharing_unsupported_capability",
+    "subscription_sharing_route_not_supported",
+    "subscription_sharing_invalid_user",
+    "chatpass_v2_scope_not_authorized",
+    "chatpass_v2_invalid_authorization_context",
+    "insufficient_quota",
+    "quota_exceeded",
+    "usage_limit_reached",
+    "billing_hard_limit_reached",
+    "invalid_api_key",
+    "authentication_error",
+    "permission_error",
+    "invalid_request_error",
+    "context_length_exceeded",
+    "model_not_found",
+    "content_policy_violation",
+];
+
+// ---- pricing ---------------------------------------------------------------------------------------------------- //
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Rates {
+    pub(crate) input: f64,
+    pub(crate) cached_input: f64,
+    pub(crate) cache_write: Option<f64>,
+    pub(crate) output: f64,
+    pub(crate) long: Option<(f64, f64, f64, f64)>,
+    pub(crate) long_above: Option<i64>,
+}
+
+const fn per_million(inp: f64, cached: f64, write: f64, out: f64) -> Rates {
+    Rates {
+        input: inp / 1e6,
+        cached_input: cached / 1e6,
+        cache_write: Some(write / 1e6),
+        output: out / 1e6,
+        long: None,
+        long_above: None,
+    }
+}
+
+const fn with_long(mut r: Rates, inp: f64, cached: f64, write: f64, out: f64) -> Rates {
+    r.long = Some((inp / 1e6, cached / 1e6, write / 1e6, out / 1e6));
+    r
+}
+
+const fn long_above(mut r: Rates, above: i64) -> Rates {
+    r.long_above = Some(above);
+    r
+}
+
+/// USD per token (agent.py `PRICING`, transcribed; see the Python comments for sources/dates).
+pub(crate) fn pricing(model: &str) -> Option<Rates> {
+    Some(match model {
+        "gpt-6.2-astra" => with_long(per_million(8.0, 0.40, 10.0, 40.0), 16.0, 0.80, 20.0, 60.0),
+        "gpt-6.2-sol" | "gpt-6.1-sol" => {
+            with_long(per_million(2.0, 0.10, 2.50, 10.0), 4.0, 0.20, 5.0, 15.0)
+        }
+        "gpt-6.1-terra" => with_long(per_million(1.0, 0.05, 1.25, 5.0), 2.0, 0.10, 2.50, 7.50),
+        "gpt-6-astra" => with_long(per_million(10.0, 1.0, 12.50, 50.0), 20.0, 2.0, 25.0, 75.0),
+        "gpt-6-sol" => with_long(per_million(2.0, 0.20, 2.50, 10.0), 4.0, 0.40, 5.0, 15.0),
+        "gpt-6-luna" => with_long(per_million(0.10, 0.01, 0.125, 0.50), 0.20, 0.02, 0.25, 0.75),
+        "gpt-5.6-sol" => with_long(per_million(4.0, 0.40, 5.0, 20.0), 8.0, 0.80, 10.0, 30.0),
+        "gpt-5.6-terra" => with_long(per_million(2.0, 0.20, 2.50, 12.0), 4.0, 0.40, 5.0, 18.0),
+        "gpt-5.6-luna" => with_long(per_million(0.20, 0.02, 0.25, 1.20), 0.40, 0.04, 0.50, 1.80),
+        "claude-fable-5-2" => per_million(8.0, 0.20, 10.0, 40.0),
+        "claude-fable-5-1" => per_million(10.0, 0.25, 12.50, 50.0),
+        "claude-fable-5" => per_million(10.0, 1.0, 12.50, 50.0),
+        "claude-opus-5-5" => per_million(4.0, 0.20, 5.0, 20.0),
+        "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" => {
+            per_million(5.0, 0.50, 6.25, 25.0)
+        }
+        "claude-sonnet-4-6" => per_million(3.0, 0.30, 3.75, 15.0),
+        "claude-sonnet-5-5" | "claude-sonnet-5" => per_million(2.0, 0.20, 2.50, 10.0),
+        "claude-haiku-5-5" => long_above(
+            with_long(
+                per_million(0.10, 0.01, 0.125, 0.50),
+                0.50,
+                0.05,
+                0.625,
+                2.50,
+            ),
+            100_000,
+        ),
+        "claude-haiku-4-5" => per_million(1.0, 0.10, 1.25, 5.0),
+        "claude-sonnet-4-5" => per_million(3.0, 0.30, 3.75, 15.0),
+        "claude-opus-4-5" => per_million(5.0, 0.50, 6.25, 25.0),
+        "gemini-4-neon" => per_million(3.00, 0.15, 3.00, 15.00),
+        "gemini-4-hydrogen" => per_million(1.50, 0.075, 1.50, 7.50),
+        "gemini-4-carbon" | "gemini-4-argon" => per_million(2.00, 0.10, 2.00, 10.00),
+        "gemini-2.5-pro" => long_above(
+            with_long(per_million(1.25, 0.125, 1.25, 10.0), 2.50, 0.25, 2.50, 15.0),
+            200_000,
+        ),
+        "gemini-2.5-flash" => per_million(0.30, 0.03, 0.30, 2.50),
+        "gemini-2.5-flash-lite" => per_million(0.10, 0.01, 0.10, 0.40),
+        "deepseek-v4-pro" => per_million(0.66, 0.022, 0.66, 1.98),
+        "deepseek-v4.1-flash" | "deepseek-v4-flash" => per_million(0.15, 0.003, 0.15, 0.60),
+        "deepseek-chat" | "deepseek-reasoner" => per_million(0.28, 0.028, 0.28, 0.42),
+        "kimi-k3.1-pro" => per_million(2.00, 0.20, 2.00, 10.00),
+        "kimi-k3" => per_million(2.00, 0.20, 3.00, 10.00),
+        "kimi-k2.7-code" => per_million(0.60, 0.10, 0.60, 3.50),
+        "kimi-k2.6" => per_million(0.60, 0.10, 0.60, 3.00),
+        "qwen3.8-max" => per_million(2.00, 0.25, 2.50, 6.00),
+        "qwen3.8-flash" => per_million(0.15, 0.016, 0.20, 0.47),
+        "glm-5.3" => per_million(1.40, 0.26, 1.40, 4.40),
+        "glm-5" => per_million(1.00, 0.20, 1.00, 3.20),
+        "glm-4.7" => per_million(0.60, 0.11, 0.60, 2.20),
+        "minimax-m3" => long_above(
+            with_long(per_million(0.30, 0.06, 0.30, 1.20), 0.60, 0.12, 0.60, 2.40),
+            512_000,
+        ),
+        "minimax-m3.1-flash" => per_million(0.15, 0.015, 0.15, 0.60),
+        "mistral-large-4" => per_million(0.70, 0.07, 0.70, 2.10),
+        "gpt-oss-120b" => per_million(0.15, 0.075, 0.15, 0.60),
+        "grok-4.7" => long_above(
+            with_long(per_million(2.00, 0.50, 2.00, 6.00), 4.00, 1.00, 4.00, 12.00),
+            200_000,
+        ),
+        "grok-4" => per_million(3.00, 0.75, 3.00, 15.00),
+        _ => return None,
+    })
+}
+
+const PRICING_KEYS: &[&str] = &[
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "gpt-6-astra",
+    "gpt-6-sol",
+    "gpt-6-luna",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+    "claude-fable-5-2",
+    "claude-fable-5-1",
+    "claude-fable-5",
+    "claude-opus-5-5",
+    "claude-opus-5",
+    "claude-opus-4-8",
+    "claude-opus-4-7",
+    "claude-opus-4-6",
+    "claude-sonnet-4-6",
+    "claude-sonnet-5-5",
+    "claude-sonnet-5",
+    "claude-haiku-5-5",
+    "claude-haiku-4-5",
+    "claude-sonnet-4-5",
+    "claude-opus-4-5",
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "deepseek-v4-pro",
+    "deepseek-v4.1-flash",
+    "deepseek-v4-flash",
+    "deepseek-chat",
+    "deepseek-reasoner",
+    "kimi-k3.1-pro",
+    "kimi-k3",
+    "kimi-k2.7-code",
+    "kimi-k2.6",
+    "qwen3.8-max",
+    "qwen3.8-flash",
+    "glm-5.3",
+    "glm-5",
+    "glm-4.7",
+    "minimax-m3",
+    "minimax-m3.1-flash",
+    "mistral-large-4",
+    "gpt-oss-120b",
+    "grok-4.7",
+    "grok-4",
+];
+
+/// The model's own name without a gateway or provider prefix (agent.py `base_model`).
+pub fn base_model(model: Option<&Value>) -> String {
+    let name = py_str(model);
+    let name = name.split('@').next().unwrap_or("");
+    let slug = name
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    let low = slug.to_lowercase();
+    if pricing(&low).is_some() {
+        return low;
+    }
+    for fam in [
+        "claude-",
+        "gemini-",
+        "deepseek-",
+        "kimi-",
+        "qwen",
+        "glm-",
+        "minimax-",
+        "grok-",
+    ] {
+        if let Some(i) = low.find(fam) {
+            return low[i..].to_string();
+        }
+    }
+    PRICING_KEYS
+        .iter()
+        .filter(|k| low.ends_with(&format!("-{k}")))
+        .max_by_key(|k| k.len())
+        .map(|k| k.to_string())
+        .unwrap_or_else(|| slug.to_string())
+}
+
+/// Per-token pricing from models.json (`freehand models --sync`), when not in the table.
+pub(crate) fn cached_pricing(model: &str) -> Option<Value> {
+    let text = std::fs::read_to_string(auth::home().join("models.json")).ok()?;
+    let data: Value = serde_json::from_str(&text).ok()?;
+    let models = data.get("models")?.as_object()?;
+    let bm = base_model(Some(&json!(model)));
+    for key in [model.to_string(), bm.clone(), bm.to_lowercase()] {
+        if let Some(entry) = models.get(&key) {
+            if let Some(pr) = entry.get("pricing").filter(|p| p.is_object()) {
+                return Some(pr.clone());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn rates_from_value(v: &Value) -> Rates {
+    let f = |o: &Value, k: &str| o.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+    Rates {
+        input: f(v, "input"),
+        cached_input: f(v, "cached_input"),
+        cache_write: v.get("cache_write").and_then(Value::as_f64),
+        output: f(v, "output"),
+        long: v.get("long").filter(|l| l.is_object()).map(|l| {
+            (
+                f(l, "input"),
+                f(l, "cached_input"),
+                f(l, "cache_write"),
+                f(l, "output"),
+            )
+        }),
+        long_above: v.get("long_above").and_then(Value::as_i64),
+    }
+}
+
+// ---- config / tools --------------------------------------------------------------------------------------------- //
+
+/// agent.py `DEFAULT_CONFIG`, `_doc` included verbatim.
+pub fn default_config() -> Map<String, Value> {
+    let cfg = match json!({
+        "model": "gpt-6-astra",
+        "api_base": "https://api.openai.com/v1",
+        "provider": "openai-responses",
+        "api_key_env": "OPENAI_API_KEY",
+        "auth": "auto",
+        "stream": true,
+        "prompt_cache_key": true,
+        "reasoning_effort": "high",
+        "reasoning_summary": null,
+        "service_tier": null,
+        "progress_updates": false,
+        "max_output_tokens": null,
+        "parallel_tool_calls": true,
+        "keep_reasoning_items": true,
+        "workdir": "/app",
+        "bash_timeout_s": 120,
+        "tool_output_max_chars": 40000,
+        "image_max_bytes": 4000000,
+        "status_line": true,
+        "max_turns": 1000,
+        "max_cost_usd": null,
+        "pricing_per_token": null,
+        "context_window": null,
+        "shell_environment_policy": null,
+        "send_reasoning": "auto",
+        "request_extra": null,
+        "accounts": null,
+        "retry_budget_s": null,
+        "request_max_retries": 4,
+        "stream_max_retries": 5,
+        "unbounded_connection_retries": true,
+        "stream_idle_timeout_ms": 300000,
+        "_doc": {
+            "model": "logical model name sent to the API (the proxy at api_base maps it to deployments)",
+            "api_base": "OpenAI-compatible Responses API base URL including the version; POST {api_base}/responses",
+            "provider": "openai-responses | anthropic | openai-chat: the API, and the native format of transcript.json",
+            "api_key_env": "environment variable holding the API key; unset = no key (e.g. behind a proxy)",
+            "auth": "auto | chatgpt | api_key | google | none: auto uses the ChatGPT sign-in (`freehand login`) when there is one, otherwise the API key from api_key_env, otherwise no Authorization header; google sends an access token from the Google Cloud sign-in (Vertex AI)",
+            "stream": "stream responses as server-sent events; always on with a ChatGPT sign-in, which requires it",
+            "prompt_cache_key": "send the session ID as prompt_cache_key and as the session_id header, so the provider routes every turn of the session to the same prompt cache",
+            "reasoning_effort": "low | medium | high: reasoning effort of every model call",
+            "reasoning_summary": "auto | concise | detailed: ask for reasoning summaries to show the person; null = none",
+            "service_tier": "openai-responses: processing tier sent unchanged, e.g. priority; null = omit the field",
+            "progress_updates": "progress instructions and bounded silence reminders; interactive sessions default to true",
+            "max_output_tokens": "cap on output tokens per model call; null = no cap",
+            "parallel_tool_calls": "whether the model may emit several tool calls in one turn (they run in order)",
+            "keep_reasoning_items": "keep encrypted reasoning items in the transcript (continuity of reasoning across turns)",
+            "workdir": "cwd of bash and the base for relative paths",
+            "bash_timeout_s": "default seconds before a bash command is killed (bash may pass timeout_s per call)",
+            "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; the full text is saved under log/outputs/",
+            "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
+            "status_line": "append a one-line status (turn, context size, tokens, cost, elapsed) after every turn",
+            "max_turns": "maximum loop iterations per run or user message; null = unlimited",
+            "max_cost_usd": "the loop stops when the accumulated cost exceeds this; null = unlimited",
+            "pricing_per_token": "USD per token used for the cost shown to you: input, cached_input, output and optionally cache_write (default: the input rate); null = the built-in price of the model (a gateway prefix such as gw- is ignored), or no cost shown when the model is unknown",
+            "context_window": "the model's context window in tokens, shown to you in the status line; null = not shown",
+            "shell_environment_policy": "Subprocess env filter: inherit (all|core|none), ignore_default_excludes, exclude, include_only, set",
+            "send_reasoning": "openai-chat: auto | true | false: send earlier reasoning back where the model expects it",
+            "request_extra": "openai-chat: extra request fields for the service, e.g. {\"reasoning\": {\"effort\": \"high\"}}",
+            "retry_budget_s": "optional cap on accumulated retry waits per model call, excluding request time; null = use retry counts and keep waiting for a lost network",
+            "request_max_retries": "HTTP request retries (0-100, default 4)",
+            "stream_max_retries": "stream reconnection retries per transport (0-100, default 5)",
+            "unbounded_connection_retries": "keep waiting for failed remote connections until cancelled",
+            "stream_idle_timeout_ms": "milliseconds without response data before reconnecting (default 300000)",
+            "accounts": "gateway prefix -> one account behind it, e.g. {\"gw-\": \"team-a\"}: gw-gpt-6-astra is requested as gw/gpt-6-astra@team-a (LiteLLM deployment names); null = the gateway picks"
+        }
+    }) {
+        Value::Object(m) => m,
+        _ => unreachable!(),
+    };
+    // "compaction" sits between keep_reasoning_items and workdir in DEFAULT_CONFIG.
+    let mut out = Map::new();
+    for (k, v) in cfg {
+        if k == "workdir" {
+            out.insert("compaction".into(), Value::Object(compaction::defaults()));
+        }
+        out.insert(k, v);
+    }
+    out
+}
+
+/// The one tool, bash (agent.py `tool_specs`); description names the account commands run as.
+pub fn tool_specs(user: &str) -> Vec<Value> {
+    vec![json!({
+        "type": "function",
+        "name": "bash",
+        "description": format!(
+            "Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr and the exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
+                "description": {
+                    "type": "string",
+                    "description": "Required: a clear, concise description of what this command does, in active voice and in the person's language. Never use words like 'complex' or 'risk'; just describe what it does. Use plain words, not internal reasoning. Do not echo the command's text, flags or file paths: the person often reads this description without seeing the command. For simple commands (git, npm, standard CLI tools), keep it brief (about 5\u{2013}10 English words, or similarly concise in the person's language): ls \u{2192} 'List files in current directory'; git status \u{2192} 'Show working tree status'; npm install \u{2192} 'Install package dependencies'. For commands harder to parse at a glance (pipes, obscure flags, etc.), add enough context to clarify what they do: find . -name '*.tmp' -delete \u{2192} 'Find and delete temporary files recursively'; git reset --hard origin/main \u{2192} 'Discard all local changes and match remote main'; curl -s url | jq '.data[]' \u{2192} 'Fetch JSON from URL and extract data array elements'."
+                }
+            },
+            "required": ["command", "description"],
+            "additionalProperties": false
+        }
+    })]
+}
+
+// ---- Python-value helpers --------------------------------------------------------------------------------------- //
+
+fn truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+/// `str(value or "")`.
+fn py_str(v: Option<&Value>) -> String {
+    if !truthy(v) {
+        return String::new();
+    }
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Bool(b)) => if *b { "True" } else { "False" }.to_string(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+/// `str(value)` where None stays "None" (f-string interpolation).
+fn py_str_always(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => "None".to_string(),
+        other => py_str(other),
+    }
+}
+
+fn py_int(v: Option<&Value>, default: i64) -> i64 {
+    match v {
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .unwrap_or(default),
+        Some(Value::Bool(b)) => i64::from(*b),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(default),
+        _ => default,
+    }
+}
+
+fn py_float(v: Option<&Value>, default: f64) -> f64 {
+    match v {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(default),
+        Some(Value::Bool(b)) => f64::from(*b),
+        Some(Value::String(s)) => s.trim().parse::<f64>().unwrap_or(default),
+        _ => default,
+    }
+}
+
+/// Python `f"{value:g}"` (6 significant digits).
+fn py_g(value: f64) -> String {
+    if value == value.trunc() && value.abs() < 1e16 {
+        return format!("{}", value as i64);
+    }
+    let text = format!("{value:.6}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Python `f"{value:,}"` for integers.
+fn py_commas(value: i64) -> String {
+    let sign = if value < 0 { "-" } else { "" };
+    let digits = value.unsigned_abs().to_string();
+    let mut out = String::from(sign);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+/// Regex `\bneedle\b` case-insensitive, needle literal.
+fn word_ci(haystack: &str, needle: &str) -> bool {
+    let hay = haystack.to_lowercase();
+    let needle = needle.to_lowercase();
+    let bytes = hay.as_bytes();
+    let mut from = 0;
+    while let Some(pos) = hay[from..].find(&needle) {
+        let start = from + pos;
+        let end = start + needle.len();
+        let before_ok =
+            start == 0 || !(bytes[start - 1] as char).is_alphanumeric() && bytes[start - 1] != b'_';
+        let after_ok =
+            end >= bytes.len() || !(bytes[end] as char).is_alphanumeric() && bytes[end] != b'_';
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn sha_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn uuid_hex() -> String {
+    let mut seed = now().to_bits() ^ (std::process::id() as u64) << 32;
+    let mut out = String::with_capacity(32);
+    for _ in 0..4 {
+        // xorshift64*: enough for a session id, as uuid4 was.
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        out.push_str(&format!(
+            "{:08x}",
+            (seed.wrapping_mul(0x2545F4914F6CDD1D) >> 32) as u32
+        ));
+    }
+    out
+}
+
+/// `json.dumps(value, ensure_ascii=False)` with default separators, or ensure_ascii=True.
+fn json_dumps_py(v: &Value, ensure_ascii: bool) -> String {
+    let mut out = String::new();
+    write_json_py(v, ensure_ascii, None, 0, &mut out);
+    out
+}
+
+/// `json.dumps(value, indent=1, ensure_ascii=False)`.
+fn json_dumps_pretty1(v: &Value) -> String {
+    let mut out = String::new();
+    write_json_py(v, false, Some(1), 0, &mut out);
+    out
+}
+
+fn write_json_py(
+    v: &Value,
+    ensure_ascii: bool,
+    indent: Option<usize>,
+    level: usize,
+    out: &mut String,
+) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&py_number(n)),
+        Value::String(s) => write_json_string_py(s, ensure_ascii, out),
+        Value::Array(a) => {
+            if a.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push('[');
+            for (i, item) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if let Some(ind) = indent {
+                    out.push('\n');
+                    out.push_str(&" ".repeat(ind * (level + 1)));
+                } else if i > 0 {
+                    out.push(' ');
+                }
+                write_json_py(item, ensure_ascii, indent, level + 1, out);
+            }
+            if let Some(ind) = indent {
+                out.push('\n');
+                out.push_str(&" ".repeat(ind * level));
+            }
+            out.push(']');
+        }
+        Value::Object(o) => {
+            if o.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push('{');
+            for (i, (k, item)) in o.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if let Some(ind) = indent {
+                    out.push('\n');
+                    out.push_str(&" ".repeat(ind * (level + 1)));
+                } else if i > 0 {
+                    out.push(' ');
+                }
+                write_json_string_py(k, ensure_ascii, out);
+                out.push_str(": ");
+                write_json_py(item, ensure_ascii, indent, level + 1, out);
+            }
+            if let Some(ind) = indent {
+                out.push('\n');
+                out.push_str(&" ".repeat(ind * level));
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn py_number(n: &serde_json::Number) -> String {
+    if let Some(i) = n.as_i64() {
+        return i.to_string();
+    }
+    if let Some(u) = n.as_u64() {
+        return u.to_string();
+    }
+    let f = n.as_f64().unwrap_or(0.0);
+    if f == f.trunc() && f.abs() < 1e16 {
+        format!("{f:.1}") // Python json writes 2.0, not 2
+    } else {
+        // Shortest round-trip, like Python repr for the magnitudes meta/journal carry.
+        let s = format!("{f}");
+        s
+    }
+}
+
+fn write_json_string_py(s: &str, ensure_ascii: bool, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if !ensure_ascii || (c as u32) < 0x7f => out.push(c),
+            c if (c as u32) <= 0xffff => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => {
+                let n = c as u32 - 0x10000;
+                out.push_str(&format!(
+                    "\\u{:04x}\\u{:04x}",
+                    0xd800 + (n >> 10),
+                    0xdc00 + (n & 0x3ff)
+                ));
+            }
+        }
+    }
+    out.push('"');
+}
+
+pub fn read_json(path: &Path, default: Value) -> Value {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or(default),
+        Err(_) => default,
+    }
+}
+
+pub fn write_json(path: &Path, data: &Value) -> std::io::Result<Vec<u8>> {
+    let raw = format!("{}\n", json_dumps_pretty1(data)).into_bytes();
+    let tmp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension()
+            .map(|e| e.to_string_lossy())
+            .unwrap_or_default()
+    ));
+    std::fs::write(&tmp, &raw)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(raw)
+}
+
+pub(crate) fn image_part(data: &[u8]) -> Option<Value> {
+    let mime = providers::image_mime(data);
+    if mime.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "type": "input_image",
+        "image_url": format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(data)),
+        "detail": "auto"
+    }))
+}
+
+// ---- transcript helpers ----------------------------------------------------------------------------------------- //
+
+pub fn invalid_arguments(name: Option<&str>, args: &Value) -> Option<String> {
+    let name = name.unwrap_or("None");
+    let Some(args) = args.as_object() else {
+        return Some(format!(
+            "{name}: arguments must be a JSON object; nothing was run"
+        ));
+    };
+    let required: &[&str] = if name == "bash" { &["command"] } else { &[] };
+    let missing: Vec<&str> = required
+        .iter()
+        .filter(|k| !matches!(args.get(**k), Some(Value::String(_))))
+        .copied()
+        .collect();
+    if !missing.is_empty() {
+        return Some(format!(
+            "{name}: missing or invalid argument(s) {}; nothing was run. Received: {}",
+            missing.join(", "),
+            json_dumps_py(&Value::Object(args.clone()), true)
+                .chars()
+                .take(500)
+                .collect::<String>()
+        ));
+    }
+    if name == "bash" {
+        if let Some(t) = args.get("timeout_s").filter(|t| !t.is_null()) {
+            let ok = t.is_number()
+                || matches!(t, Value::String(s) if !s.trim().is_empty() && s.trim().chars().all(|c| c.is_ascii_digit()));
+            if !ok {
+                return Some(
+                    "bash: timeout_s must be a number of seconds; nothing was run".to_string(),
+                );
+            }
+        }
+    }
+    None
+}
+
+const IMAGE_TOKENS_EST: i64 = 1500;
+
+pub fn text_size(value: &Value) -> (usize, i64) {
+    fn strip(v: &Value, images: &mut i64) -> Value {
+        match v {
+            Value::Object(o) => {
+                if matches!(
+                    o.get("type").and_then(Value::as_str),
+                    Some("input_image" | "image" | "image_url")
+                ) {
+                    *images += 1;
+                    return json!({"type": o.get("type").cloned().unwrap_or(Value::Null)});
+                }
+                Value::Object(
+                    o.iter()
+                        .map(|(k, x)| (k.clone(), strip(x, images)))
+                        .collect(),
+                )
+            }
+            Value::Array(a) => Value::Array(a.iter().map(|x| strip(x, images)).collect()),
+            other => other.clone(),
+        }
+    }
+    let mut images = 0;
+    let stripped = strip(value, &mut images);
+    (json_dumps_py(&stripped, false).chars().count(), images)
+}
+
+pub fn estimate_tokens(t0: i64, before: &[Value], after: &[Value]) -> (Option<i64>, i64, i64) {
+    let (b, bi) = text_size(&Value::Array(before.to_vec()));
+    let (a, ai) = text_size(&Value::Array(after.to_vec()));
+    if t0 == 0 || b == 0 {
+        return (None, bi, ai);
+    }
+    let text = (t0 - bi * IMAGE_TOKENS_EST).max(0) as f64;
+    (
+        Some((text * a as f64 / b as f64 + ai as f64 * IMAGE_TOKENS_EST as f64).round() as i64),
+        bi,
+        ai,
+    )
+}
+
+const IMAGE_TYPES: &[&str] = &["input_image", "image", "image_url"];
+const VIEW_LABEL_CHARS: usize = 400;
+
+pub fn image_payload(part: &Value) -> String {
+    if part.get("type").and_then(Value::as_str) == Some("image") {
+        let src = part.get("source");
+        let data = src.and_then(|s| s.get("data"));
+        if truthy(data) {
+            return py_str(data);
+        }
+        return py_str(src.and_then(|s| s.get("url")));
+    }
+    match part.get("image_url") {
+        Some(Value::Object(o)) => py_str(o.get("url")),
+        other => py_str(other),
+    }
+}
+
+pub fn image_size(payload: &str) -> Map<String, Value> {
+    let b64 = if payload.starts_with("data:") {
+        payload.split("base64,").nth(1).unwrap_or(payload)
+    } else {
+        payload
+    };
+    let mut out = Map::new();
+    out.insert("kb".into(), json!(b64.len() * 3 / 4 / 1024));
+    let head_b64: String = b64.chars().take(87_384).collect();
+    let padded = format!("{head_b64}{}", "=".repeat((4 - head_b64.len() % 4) % 4));
+    let Ok(head) = base64::engine::general_purpose::STANDARD.decode(padded.as_bytes()) else {
+        return out;
+    };
+    let be32 = |i: usize| u32::from_be_bytes([head[i], head[i + 1], head[i + 2], head[i + 3]]);
+    let le16 = |i: usize| u16::from_le_bytes([head[i], head[i + 1]]);
+    if head.len() >= 24 && head[..8] == [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'] {
+        out.insert("w".into(), json!(be32(16)));
+        out.insert("h".into(), json!(be32(20)));
+    } else if head.len() >= 10 && (&head[..6] == b"GIF87a" || &head[..6] == b"GIF89a") {
+        out.insert("w".into(), json!(le16(6)));
+        out.insert("h".into(), json!(le16(8)));
+    } else if head.len() >= 3 && head[..3] == [0xff, 0xd8, 0xff] {
+        let mut i = 2usize;
+        while i + 9 < head.len() && head[i] == 0xff {
+            let marker = head[i + 1];
+            let length = u16::from_be_bytes([head[i + 2], head[i + 3]]) as usize;
+            if (0xc0..=0xcf).contains(&marker) && ![0xc4, 0xc8, 0xcc].contains(&marker) {
+                out.insert(
+                    "h".into(),
+                    json!(u16::from_be_bytes([head[i + 5], head[i + 6]])),
+                );
+                out.insert(
+                    "w".into(),
+                    json!(u16::from_be_bytes([head[i + 7], head[i + 8]])),
+                );
+                break;
+            }
+            i += 2 + length;
+        }
+    }
+    out
+}
+
+fn edit_tokens(value: &Value, out: &mut Vec<(char, String)>) {
+    match value {
+        Value::String(s) => out.push(('t', s.clone())),
+        Value::Array(a) => {
+            for v in a {
+                edit_tokens(v, out);
+            }
+        }
+        Value::Object(o) => {
+            let kind = o.get("type").and_then(Value::as_str);
+            if kind.is_some_and(|k| IMAGE_TYPES.contains(&k)) {
+                out.push(('i', image_payload(value)));
+            } else if matches!(kind, None | Some("text" | "input_text" | "output_text"))
+                && matches!(o.get("text"), Some(Value::String(_)))
+                && !o.contains_key("content")
+            {
+                out.push(('t', py_str(o.get("text"))));
+            } else {
+                let own: Map<String, Value> = o
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != "content")
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let is_user = own.get("role").and_then(Value::as_str) == Some("user")
+                    && matches!(
+                        own.get("type").and_then(Value::as_str),
+                        None | Some("message")
+                    );
+                // json.dumps(own, sort_keys=True, ensure_ascii=False)
+                let mut sorted: Vec<(&String, &Value)> = own.iter().collect();
+                sorted.sort_by(|a, b| a.0.cmp(b.0));
+                let own_sorted: Map<String, Value> = sorted
+                    .into_iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                out.push((
+                    if is_user { 'u' } else { 'o' },
+                    json_dumps_py(&Value::Object(own_sorted), false),
+                ));
+                if let Some(content) = o.get("content") {
+                    edit_tokens(content, out);
+                }
+            }
+        }
+        Value::Null => {}
+        other => out.push(('o', json_dumps_py(other, true))),
+    }
+}
+
+pub fn viewed_images(before: &[Value], after: &[Value]) -> Option<Vec<Map<String, Value>>> {
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    edit_tokens(&Value::Array(before.to_vec()), &mut a);
+    edit_tokens(&Value::Array(after.to_vec()), &mut b);
+    let had: HashSet<&str> = a
+        .iter()
+        .filter(|(k, _)| *k == 'i')
+        .map(|(_, d)| d.as_str())
+        .collect();
+    let added: Vec<&str> = b
+        .iter()
+        .filter(|(k, d)| *k == 'i' && !had.contains(d.as_str()))
+        .map(|(_, d)| d.as_str())
+        .collect();
+    if added.is_empty() {
+        return None;
+    }
+    let a: Vec<&(char, String)> = a.iter().filter(|(k, _)| *k != 'i').collect();
+    let b: Vec<&(char, String)> = b.iter().filter(|(k, _)| *k != 'i').collect();
+    let (mut i, mut label) = (0usize, 0usize);
+    for t in &b {
+        if i < a.len() && *t == a[i] {
+            i += 1;
+        } else if t.0 == 't' {
+            label += t.1.chars().count();
+        } else if t.0 != 'u' {
+            return None;
+        }
+    }
+    if i < a.len() || label > VIEW_LABEL_CHARS {
+        return None;
+    }
+    Some(added.iter().map(|d| image_size(d)).collect())
+}
+
+pub fn strip_image_parts(items: &mut [Value]) -> usize {
+    let mut removed = 0;
+    for it in items.iter_mut() {
+        let Some(content) = it.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in content.iter_mut() {
+            if part.get("type").and_then(Value::as_str) == Some("input_image") {
+                removed += 1;
+                *part = json!({"type": "input_text", "text": providers::IMAGE_REMOVED});
+            }
+        }
+    }
+    removed
+}
+
+pub fn strip_reasoning_items(items: &mut Vec<Value>) -> usize {
+    let before = items.len();
+    items.retain(|it| it.get("type").and_then(Value::as_str) != Some("reasoning"));
+    before - items.len()
+}
+
+pub fn dev_message(text: &str) -> Value {
+    json!({"type": "message", "role": "developer",
+           "content": [{"type": "input_text", "text": text}]})
+}
+
+pub fn user_message(parts: Vec<Value>) -> Value {
+    json!({"type": "message", "role": "user", "content": parts})
+}
+
+pub fn truncate_middle(text: &str, limit: i64, full_path: Option<&str>) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if limit <= 0 || chars.len() as i64 <= limit {
+        return text.to_string();
+    }
+    let limit = limit as usize;
+    let head = limit / 2;
+    let tail = limit - head;
+    let removed = chars.len() - head - tail;
+    let where_ = full_path
+        .map(|p| format!("; full output: {p}"))
+        .unwrap_or_default();
+    format!(
+        "{}\n\u{2026}[{removed} chars truncated{where_}]\u{2026}\n{}",
+        chars[..head].iter().collect::<String>(),
+        chars[chars.len() - tail..].iter().collect::<String>()
+    )
+}
+
+// ---- errors ----------------------------------------------------------------------------------------------------- //
+
+/// An API call that failed for good. status 0: no answer at all (the connection, not the service).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelError {
+    pub status: i64,
+    pub body: String,
+    pub code: Option<String>,
+    pub retried_s: f64,
+}
+
+impl ModelError {
+    pub fn new(status: i64, body: String) -> Self {
+        let code = auth::error_code(&body);
+        Self {
+            status,
+            body,
+            code,
+            retried_s: 0.0,
+        }
+    }
+
+    pub fn rejects_transcript_edit(&self) -> bool {
+        if self.status == 400 {
+            return true;
+        }
+        if self.status == 422 {
+            let message = error_detail(&self.body);
+            return transcript_path_in(&message)
+                && [
+                    "missing field",
+                    "invalid type",
+                    "unknown variant",
+                    "unknown field",
+                ]
+                .iter()
+                .any(|w| word_ci(&message, w));
+        }
+        if self.status != 200
+            || !matches!(
+                self.code.as_deref(),
+                Some("validation_error" | "invalid_request_error")
+            )
+        {
+            return false;
+        }
+        let message = error_detail(&self.body);
+        contains_ci(&message, "no tool call found for function call output")
+            || unpaired_in(&message)
+    }
+}
+
+impl fmt::Display for ModelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let body: String = self.body.chars().take(2000).collect();
+        if self.status != 0 {
+            write!(f, "HTTP {}: {body}", self.status)
+        } else {
+            write!(f, "{body}")
+        }
+    }
+}
+
+impl std::error::Error for ModelError {}
+
+/// The APIs' answers to a tool call without a result (agent.py `UNPAIRED`).
+fn unpaired_in(body: &str) -> bool {
+    [
+        "`tool_use` ids were found without `tool_result` blocks",
+        "No tool output found for function call",
+        "must be followed by tool messages responding to each",
+        "number of function response parts",
+        "not the same number of function calls and responses",
+    ]
+    .iter()
+    .any(|p| contains_ci(body, p))
+}
+
+/// `\b(?:messages|input)(?:\[\d+\]|\.\d+)(?:\.content)?(?=\s|:|$)` case-insensitive.
+fn transcript_path_in(message: &str) -> bool {
+    let low = message.to_lowercase();
+    for word in ["messages", "input"] {
+        let mut from = 0;
+        while let Some(pos) = low[from..].find(word) {
+            let start = from + pos;
+            let rest = &low[start + word.len()..];
+            let indexed = if let Some(r) = rest.strip_prefix('[') {
+                let digits = r.chars().take_while(|c| c.is_ascii_digit()).count();
+                digits > 0 && r[digits..].starts_with(']')
+            } else if let Some(r) = rest.strip_prefix('.') {
+                r.chars().next().is_some_and(|c| c.is_ascii_digit())
+            } else {
+                false
+            };
+            if indexed {
+                return true;
+            }
+            from = start + 1;
+        }
+    }
+    false
+}
+
+pub fn image_input_error(body: &str) -> bool {
+    if contains_ci(body, "input_image image_url normalization error")
+        || word_ci(body, "invalid image")
+    {
+        return true;
+    }
+    // \binvalid_image(?:_[a-z]+)?\b
+    let low = body.to_lowercase();
+    let mut from = 0;
+    while let Some(pos) = low[from..].find("invalid_image") {
+        let start = from + pos;
+        let after = &low[start + "invalid_image".len()..];
+        let boundary = after.is_empty()
+            || after.starts_with(|c: char| !c.is_alphanumeric() && c != '_')
+            || (after.starts_with('_')
+                && after[1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_lowercase())
+                    .count()
+                    > 0);
+        if boundary {
+            return true;
+        }
+        from = start + 1;
+    }
+    // \bimage data\b.*\b(?:invalid|valid image|decode)\b
+    if let Some(pos) = low.find("image data") {
+        let rest = &body[pos..];
+        if word_ci(rest, "invalid") || word_ci(rest, "valid image") || word_ci(rest, "decode") {
+            return true;
+        }
+    }
+    false
+}
+
+fn connection_problem(exc: Option<&ProviderError>) -> String {
+    match exc {
+        None => "no answer".to_string(),
+        Some(ProviderError::StreamInterrupted(_)) => {
+            "the connection was cut before the reply was finished".to_string()
+        }
+        Some(ProviderError::StreamStalled(m)) => {
+            format!("the service did not answer in time ({m})")
+        }
+        Some(ProviderError::Timeout(_)) => "the service did not answer in time".to_string(),
+        Some(ProviderError::Connection(m)) => {
+            if contains_ci(m, "connection refused") {
+                "the connection was refused (is the service running at that address?)".to_string()
+            } else if contains_ci(m, "dns")
+                || contains_ci(m, "name or service not known")
+                || contains_ci(m, "failed to lookup")
+                || contains_ci(m, "nodename nor servname")
+            {
+                "the service's address could not be found (DNS); check the network or api_base"
+                    .to_string()
+            } else if contains_ci(m, "timed out") || contains_ci(m, "timeout") {
+                "the service did not answer in time".to_string()
+            } else {
+                format!("could not reach the service: {m}")
+            }
+        }
+        Some(other) => other.to_string(),
+    }
+}
+
+fn url_host(url: &str) -> Option<String> {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_lowercase())
+    }
+}
+
+fn url_netloc_or_path(url: &str) -> String {
+    if let Some(rest) = url.split("://").nth(1) {
+        let netloc = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if !netloc.is_empty() {
+            return netloc.to_string();
+        }
+    }
+    url.to_string()
+}
+
+/// A connection refused by an address on this machine: nothing listens there.
+fn refused_here(exc: &ProviderError, api_base: Option<&Value>) -> bool {
+    let text = exc.to_string().to_lowercase();
+    let refused = text.contains("connection refused")
+        || text.contains("errno 61")
+        || text.contains("errno 111")
+        || text.contains("os error 61")
+        || text.contains("os error 111");
+    let host = url_host(&py_str(api_base)).unwrap_or_default();
+    refused
+        && (matches!(host.as_str(), "localhost" | "::1" | "0.0.0.0") || host.starts_with("127."))
+}
+
+pub fn error_detail(body: &str) -> String {
+    let text = body.trim();
+    let data: Option<Value> = serde_json::from_str(text).ok();
+    let data = match data {
+        Some(Value::Array(mut a)) if !a.is_empty() => Some(a.remove(0)),
+        other => other,
+    };
+    if let Some(Value::Object(ref obj)) = data {
+        let inner_owned;
+        let inner = match obj.get("error") {
+            Some(inner) => inner,
+            None => {
+                inner_owned = data.clone().unwrap();
+                &inner_owned
+            }
+        };
+        if let Value::String(s) = inner {
+            return innermost(s);
+        }
+        if let Value::Object(inner) = inner {
+            for key in ["message", "detail", "error_description"] {
+                if let Some(Value::String(s)) = inner.get(key) {
+                    if !s.trim().is_empty() {
+                        return innermost(s);
+                    }
+                }
+            }
+        }
+        if let Some(Value::String(s)) = obj.get("detail") {
+            return innermost(s);
+        }
+    }
+    if let Some(title) = html_title(text) {
+        return title.chars().take(200).collect();
+    }
+    let stripped = strip_tags(text);
+    let collapsed = collapse_ws(&stripped);
+    let out: String = collapsed.chars().take(400).collect();
+    if out.is_empty() {
+        "no details".to_string()
+    } else {
+        out
+    }
+}
+
+fn innermost(message: &str) -> String {
+    if let Some(start) = message.find('{') {
+        // raw_decode one JSON value from there (serde_json StreamDeserializer).
+        let mut stream = serde_json::Deserializer::from_str(&message[start..]).into_iter::<Value>();
+        if let Some(Ok(inner)) = stream.next() {
+            if inner.is_object() || inner.is_array() {
+                let deeper = error_detail(&json_dumps_py(&inner, true));
+                if deeper != "no details" && !deeper.starts_with('{') {
+                    return deeper;
+                }
+            }
+        }
+    }
+    collapse_ws(message).chars().take(400).collect()
+}
+
+fn html_title(text: &str) -> Option<String> {
+    let low = text.to_lowercase();
+    let start = low.find("<title>")? + "<title>".len();
+    let end = low[start..].find("</title>")? + start;
+    Some(text[start..end].trim().to_string())
+}
+
+fn strip_tags(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in text.chars() {
+        match c {
+            '<' => {
+                in_tag = true;
+                out.push(' ');
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn collapse_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn retry_delay(attempt: i64) -> f64 {
+    // random.uniform(0.9, 1.1) from a time-seeded xorshift; the jitter only spreads retries.
+    let mut seed = now().to_bits() ^ ((attempt as u64) << 32) ^ std::process::id() as u64;
+    seed ^= seed >> 12;
+    seed ^= seed << 25;
+    seed ^= seed >> 27;
+    let unit = ((seed.wrapping_mul(0x2545F4914F6CDD1D) >> 40) as f64) / (1u64 << 24) as f64;
+    RETRY_DELAY_S * 2f64.powi(attempt.min(32) as i32) * (0.9 + 0.2 * unit)
+}
+
+/// What the loop raises instead of returning a (status, summary): the person stopped the turn,
+/// another process owns the session, or an unhandled failure (Python: Cancelled / SessionBusy /
+/// anything else, which main() records as a crash).
+#[derive(Debug)]
+pub enum AgentError {
+    Cancelled,
+    SessionBusy(String),
+    Other(String),
+}
+
+impl fmt::Display for AgentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => write!(f, "cancelled"),
+            Self::SessionBusy(m) | Self::Other(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl std::error::Error for AgentError {}
+
+impl From<std::io::Error> for AgentError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Other(e.to_string())
+    }
+}
+
+pub type AgentResult<T> = Result<T, AgentError>;
+
+/// The digested reply of [`Agent::one_shot`]: the reply text, whether the response completed,
+/// and how many tool calls it carried (Python's `provider.digest` result, reduced to what the
+/// one-shot callers read).
+pub struct OneShotReply {
+    pub text: String,
+    pub completed: bool,
+    pub tool_calls: usize,
+}
+
+/// Whether the ChatGPT sign-in signs this config's calls (agent.py `plan_signs`).
+pub fn plan_signs(cfg: &Map<String, Value>) -> bool {
+    let provider = cfg
+        .get("provider")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(providers::RESPONSES);
+    if provider != providers::RESPONSES {
+        return false;
+    }
+    let mode = cfg
+        .get("auth")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto");
+    if mode != "auto" {
+        return mode == "chatgpt";
+    }
+    let api_base = cfg
+        .get("api_base")
+        .filter(|v| truthy(Some(v)))
+        .map(|v| py_str(Some(v)))
+        .unwrap_or_else(|| Responses::API_BASE.to_string());
+    if api_base.trim_end_matches('/') != Responses::API_BASE.trim_end_matches('/') {
+        return false;
+    }
+    if let Some(env) = cfg.get("api_key_env").filter(|v| truthy(Some(v))) {
+        let env = py_str(Some(env));
+        if env != Responses::API_KEY_ENV && providers::api_key(Some(&env)).is_some() {
+            return false;
+        }
+    }
+    auth::Store::new(None).has_login()
+}
+
+// ---- shared state (the callbacks a send needs, reachable while &mut Agent is lent to a provider) ---------------- //
+
+type Observer = Box<dyn FnMut(&str, &Value) + Send>;
+type StreamListener = Box<dyn FnMut(&str, &Value) + Send>;
+
+#[derive(Default)]
+struct StreamState {
+    summary: String,
+    pending_summaries: Vec<String>,
+    listener: Option<StreamListener>,
+    compacting: bool,
+}
+
+pub struct Shared {
+    cancel: Mutex<CancellationToken>,
+    inbox: Mutex<Vec<(String, Vec<Value>)>>,
+    steer: Mutex<Option<SteerFn>>,
+    stream: Mutex<StreamState>,
+    observer: Mutex<Option<Observer>>,
+    trace: Mutex<Option<Trace>>,
+    req: Mutex<Option<i64>>,
+    accounted: Mutex<Vec<Value>>,
+    proc_pid: Mutex<Option<i32>>,
+}
+
+impl Shared {
+    pub(crate) fn new() -> Self {
+        Self {
+            cancel: Mutex::new(CancellationToken::new()),
+            inbox: Mutex::new(Vec::new()),
+            steer: Mutex::new(None),
+            stream: Mutex::new(StreamState::default()),
+            observer: Mutex::new(None),
+            trace: Mutex::new(None),
+            req: Mutex::new(None),
+            accounted: Mutex::new(Vec::new()),
+            proc_pid: Mutex::new(None),
+        }
+    }
+
+    fn token(&self) -> CancellationToken {
+        self.cancel.lock().unwrap().clone()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.lock().unwrap().is_cancelled()
+    }
+
+    /// Stop the running turn from another thread (control.interrupt): cut the model
+    /// response, kill the running command.
+    pub fn cancel(&self) {
+        self.token().cancel();
+        if let Some(pid) = *self.proc_pid.lock().unwrap() {
+            kill_group(pid);
+        }
+    }
+
+    pub fn reset_cancel(&self) {
+        *self.cancel.lock().unwrap() = CancellationToken::new();
+    }
+
+    pub fn queue_message(&self, text: &str, images: Vec<Value>) {
+        let steer = {
+            let mut inbox = self.inbox.lock().unwrap();
+            inbox.push((text.to_string(), images));
+            if inbox.iter().any(|(_, parts)| !parts.is_empty()) {
+                None
+            } else {
+                self.steer.lock().unwrap().clone()
+            }
+        };
+        if let Some(steer) = steer {
+            steer(text);
+        }
+    }
+
+    pub fn unqueue(&self, text: &str) -> bool {
+        let mut inbox = self.inbox.lock().unwrap();
+        for i in (0..inbox.len()).rev() {
+            if inbox[i].0 == text {
+                if self.steer.lock().unwrap().is_some() && inbox[i].1.is_empty() {
+                    return false;
+                }
+                inbox.remove(i);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn take_pending(&self, limit: Option<usize>) -> Vec<(String, Vec<Value>)> {
+        let mut inbox = self.inbox.lock().unwrap();
+        let n = limit.unwrap_or(inbox.len()).min(inbox.len());
+        inbox.drain(..n).collect()
+    }
+
+    fn observe(&self, kind: &str, data: &Value) {
+        if let Some(observer) = self.observer.lock().unwrap().as_mut() {
+            // A display problem must never stop the agent (a panicking observer is caught in
+            // Python; here the lock is simply released on unwind by the caller).
+            observer(kind, data);
+        }
+    }
+}
+
+fn log_line(log_dir: &Path, to_stderr: bool, shared: &Shared, msg: &str) {
+    let line = format!("{} {msg}", local_hms());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_dir.join("harness.log"))
+    {
+        let _ = writeln!(f, "{line}");
+    }
+    if to_stderr {
+        eprintln!("{line}");
+    }
+    shared.observe("log", &json!({"message": msg}));
+}
+
+fn local_hms() -> String {
+    #[cfg(unix)]
+    unsafe {
+        let t: i64 = now() as i64;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if !libc::localtime_r(&t as *const i64 as *const _, &mut tm).is_null() {
+            return format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+        }
+    }
+    let secs = now() as i64 % 86_400;
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+fn current_user() -> String {
+    for var in ["LOGNAME", "USER", "LNAME", "USERNAME"] {
+        if let Ok(v) = std::env::var(var) {
+            if !v.is_empty() {
+                return v;
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::getuid() };
+        if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+            for line in passwd.lines() {
+                let fields: Vec<&str> = line.split(':').collect();
+                if fields.len() > 2 && fields[2].parse::<u32>() == Ok(uid) {
+                    return fields[0].to_string();
+                }
+            }
+        }
+    }
+    "the current user".to_string()
+}
+
+fn default_meta() -> Map<String, Value> {
+    match json!({
+        "turn": 0, "t0": now(), "status": "running", "finish_summary": null, "model_calls": 0,
+        "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0,
+        "reasoning_tokens": 0, "cost_usd": 0.0, "last_context_tokens": 0, "model_latency_s": 0.0,
+        "throttle_waits": 0, "throttle_wait_s": 0.0, "tool_calls": 0, "bash_calls": 0,
+        "patches": 0, "images": 0, "restarts": 0, "crashes": 0, "transcript_edits": 0,
+        "config_reloads": 0, "prompt_reloads": 0, "src_hash": "", "transcript_sha": "",
+        "version": VERSION, "cost_known": true, "session_id": uuid_hex(), "auth": null
+    }) {
+        Value::Object(m) => m,
+        _ => unreachable!(),
+    }
+}
+
+/// A fake-provider hook for tests: replaces the network send (never set in production paths).
+pub type PreBashHook = Box<dyn FnMut(&str) -> Option<String> + Send + Sync>;
+pub type PostBashHook = Box<dyn FnMut(&str, i32, f64) + Send + Sync>;
+
+pub type SendOverride =
+    Box<dyn FnMut(&mut Agent, Option<&str>, &str) -> Result<Value, ProviderError> + Send + Sync>;
+
+pub struct Agent {
+    pub h: PathBuf,
+    pub log_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub out_dir: PathBuf,
+    pub cfg: Map<String, Value>,
+    pub prompt: String,
+    pub items: Vec<Value>,
+    /// `tool_specs(user)`, refreshed when the user is set; providers read it as a field.
+    pub tools: Vec<Value>,
+    pub meta: Map<String, Value>,
+    pub transcript_sha: String,
+    pub saved_len: usize,
+    pub saved_bytes: usize,
+    pub edited_pending: bool,
+    pub context_est: Option<i64>,
+    pub notes: Vec<String>,
+    pub state_loaded: bool,
+    pub steerable: bool,
+    pub ws_off: bool,
+    pub no_stream_options: bool,
+    pub request_ends: Vec<i64>,
+    /// Empty means the default `freehand/<version>` (see `user_agent()`).
+    pub user_agent: String,
+    pub last_transport: String,
+    pub response_started: bool,
+    pub provider: Provider,
+    pub user: String,
+    pub login_hint: String,
+    pub log_to_stderr: bool,
+    pub pre_bash_hook: Option<PreBashHook>,
+    pub post_bash_hook: Option<PostBashHook>,
+    /// Set once the files' snapshot is taken (see ui); no command runs before it.
+    pub tools_gate: Option<Arc<AtomicBool>>,
+    pub send_override: Option<SendOverride>,
+    /// The Copilot SDK adapter subprocess, created on first Copilot send and reused
+    /// (providers.Copilot.bridge); closed when switching away from Copilot.
+    pub copilot_bridge: Option<crate::copilot::Bridge>,
+    /// Test hook: scales retry/empty-reply sleeps (1.0 in production).
+    pub retry_delay_scale: f64,
+    pub(crate) retry_waited: f64,
+    pub(crate) compacting: bool,
+    pub shared: Arc<Shared>,
+}
+
+impl Default for Agent {
+    /// An inert agent (no directories created, no trace): the providers' body builders and tests
+    /// use it; `Agent::new` is the session agent.
+    fn default() -> Self {
+        let root = std::env::var_os("FREEHAND_SESSION")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/freehand"));
+        Self::inert(root)
+    }
+}
+
+impl Agent {
+    fn inert(root: PathBuf) -> Self {
+        let user = current_user();
+        Self {
+            log_dir: root.join("log"),
+            state_dir: root.join(".state"),
+            out_dir: root.join("log").join("outputs"),
+            h: root,
+            cfg: default_config(),
+            prompt: String::new(),
+            items: Vec::new(),
+            tools: tool_specs(&user),
+            meta: default_meta(),
+            transcript_sha: String::new(),
+            saved_len: 0,
+            saved_bytes: 0,
+            edited_pending: false,
+            context_est: None,
+            notes: Vec::new(),
+            state_loaded: false,
+            steerable: false,
+            ws_off: false,
+            no_stream_options: false,
+            request_ends: Vec::new(),
+            user_agent: String::new(),
+            last_transport: String::new(),
+            response_started: false,
+            provider: Provider::Responses,
+            user,
+            login_hint: "`freehand login`".to_string(),
+            log_to_stderr: true,
+            pre_bash_hook: None,
+            post_bash_hook: None,
+            tools_gate: None,
+            send_override: None,
+            copilot_bridge: None,
+            retry_delay_scale: 1.0,
+            retry_waited: 0.0,
+            compacting: false,
+            shared: Arc::new(Shared::new()),
+        }
+    }
+
+    pub fn new(root: PathBuf) -> Self {
+        let agent = Self::inert(root);
+        for d in [&agent.log_dir, &agent.state_dir, &agent.out_dir] {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let trace = Trace::new(&trace_dir(&agent.h));
+        *agent.shared.trace.lock().unwrap() = Some(trace);
+        agent
+    }
+
+    pub fn user_agent(&self) -> String {
+        if self.user_agent.is_empty() {
+            format!("freehand/{VERSION}")
+        } else {
+            self.user_agent.clone()
+        }
+    }
+
+    pub fn set_observer(&self, observer: Option<Observer>) {
+        *self.shared.observer.lock().unwrap() = observer;
+    }
+
+    pub fn set_stream_listener(&self, listener: Option<StreamListener>) {
+        self.shared.stream.lock().unwrap().listener = listener;
+    }
+
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.shared.token()
+    }
+
+    fn meta_i64(&self, key: &str) -> i64 {
+        py_int(self.meta.get(key), 0)
+    }
+
+    fn meta_f64(&self, key: &str) -> f64 {
+        py_float(self.meta.get(key), 0.0)
+    }
+
+    fn meta_inc(&mut self, key: &str, by: i64) {
+        let v = self.meta_i64(key) + by;
+        self.meta.insert(key.into(), json!(v));
+    }
+
+    // ---- files -------------------------------------------------------------------------------------------------- //
+    pub fn log(&self, msg: &str) {
+        log_line(&self.log_dir, self.log_to_stderr, &self.shared, msg);
+    }
+
+    pub fn observe(&self, kind: &str, data: Value) {
+        self.shared.observe(kind, &data);
+    }
+
+    pub fn journal(&self, kind: &str, fields: Map<String, Value>) {
+        let mut rec = Map::new();
+        rec.insert("ts".into(), json!((now() * 1000.0).round() / 1000.0));
+        rec.insert("turn".into(), json!(self.meta_i64("turn")));
+        rec.insert("kind".into(), json!(kind));
+        rec.extend(fields);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.log_dir.join("journal.jsonl"))
+        {
+            let _ = writeln!(f, "{}", json_dumps_py(&Value::Object(rec), false));
+        }
+    }
+
+    // ---- control from another thread (interactive UI) ------------------------------------------------------------ //
+    pub fn reset_cancel(&self) {
+        // CancellationToken cannot be un-cancelled; swap in a fresh one. Sends in flight hold the
+        // old token and stay cancelled, which is the point: reset happens between turns.
+        *self.shared.cancel.lock().unwrap() = CancellationToken::new();
+    }
+
+    /// Stop the running turn: cut the model response, kill the running command.
+    pub fn cancel(&self) {
+        self.shared.token().cancel();
+        if let Some(pid) = *self.shared.proc_pid.lock().unwrap() {
+            kill_group(pid);
+        }
+    }
+
+    pub fn check_cancel(&self) -> AgentResult<()> {
+        if self.shared.is_cancelled() {
+            Err(AgentError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn sleep(&self, seconds: f64) -> AgentResult<()> {
+        let wait = Duration::from_secs_f64((seconds * self.retry_delay_scale).max(0.0));
+        let token = self.shared.token();
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => Err(AgentError::Cancelled),
+            _ = tokio::time::sleep(wait) => Ok(()),
+        }
+    }
+
+    pub fn queue_message(&self, text: &str, images: Vec<Value>) {
+        let steer = {
+            let mut inbox = self.shared.inbox.lock().unwrap();
+            inbox.push((text.to_string(), images));
+            // Do not let a later text steer overtake an image waiting for the next call.
+            if inbox.iter().any(|(_, parts)| !parts.is_empty()) {
+                None
+            } else {
+                self.shared.steer.lock().unwrap().clone()
+            }
+        };
+        if let Some(steer) = steer {
+            steer(text);
+        }
+    }
+
+    pub fn steered(&self, texts: &[String]) {
+        {
+            let mut inbox = self.shared.inbox.lock().unwrap();
+            for text in texts {
+                if let Some(i) = inbox
+                    .iter()
+                    .position(|(t, images)| t == text && images.is_empty())
+                {
+                    inbox.remove(i);
+                }
+            }
+        }
+        for text in texts {
+            self.journal(
+                "user",
+                obj(json!({"text": text, "queued": true, "steered": true})),
+            );
+            self.observe("delivered", json!({"text": text, "steered": true}));
+        }
+    }
+
+    pub fn unqueue(&self, text: &str) -> bool {
+        let mut inbox = self.shared.inbox.lock().unwrap();
+        for i in (0..inbox.len()).rev() {
+            if inbox[i].0 == text {
+                if self.shared.steer.lock().unwrap().is_some() && inbox[i].1.is_empty() {
+                    return false;
+                }
+                inbox.remove(i);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn take_pending(&self, limit: Option<usize>) -> Vec<(String, Vec<Value>)> {
+        let mut inbox = self.shared.inbox.lock().unwrap();
+        let n = limit.unwrap_or(inbox.len()).min(inbox.len());
+        inbox.drain(..n).collect()
+    }
+
+    pub fn take_inbox(&self) -> Vec<String> {
+        self.take_pending(None)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect()
+    }
+
+    pub fn on_stream(&self, kind: &str, data: &Value) {
+        on_stream_shared(&self.shared, kind, data);
+    }
+}
+
+fn obj(v: Value) -> Map<String, Value> {
+    match v {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    }
+}
+
+fn on_stream_shared(shared: &Shared, kind: &str, data: &Value) {
+    if shared.is_cancelled() {
+        return;
+    }
+    {
+        let mut stream = shared.stream.lock().unwrap();
+        if stream.compacting {
+            return;
+        }
+        if kind == "response.reasoning_summary_text.delta" {
+            let delta = py_str(data.get("delta"));
+            stream.summary.push_str(&delta);
+        } else if kind == "response.reasoning_summary_part.done" && !stream.summary.is_empty() {
+            let summary = std::mem::take(&mut stream.summary);
+            if let Some(trace) = shared.trace.lock().unwrap().as_mut() {
+                let req = *shared.req.lock().unwrap();
+                trace.note(req, "summary", obj(json!({"text": summary})));
+            }
+            // A failed attempt's thoughts must not reappear after reloading the conversation.
+            stream
+                .pending_summaries
+                .push(summary.chars().take(20000).collect());
+        }
+        if let Some(listener) = stream.listener.as_mut() {
+            listener(kind, data);
+        }
+    }
+    shared.observe("stream", &json!({"event": kind, "data": data}));
+}
+
+fn kill_group(pid: i32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::killpg(pid, libc::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+impl Agent {
+    // ---- config / prompt / transcript files ---------------------------------------------------------------------- //
+    pub fn load_config(&mut self) {
+        let p = self.h.join("config.json");
+        let raw = match std::fs::read(&p) {
+            Ok(raw) => raw,
+            Err(_) => match write_json(&p, &Value::Object(default_config())) {
+                Ok(raw) => raw,
+                Err(e) => {
+                    self.notes.push(format!(
+                        "[harness] config.json is not valid JSON ({e}); the previous settings stay in effect."
+                    ));
+                    return;
+                }
+            },
+        };
+        let parsed: Result<Map<String, Value>, String> = (|| {
+            let data: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            let Value::Object(data) = data else {
+                return Err("config.json must be a JSON object".to_string());
+            };
+            compaction::validate(data.get("compaction"))?;
+            if let Some(v) = data.get("progress_updates") {
+                if !v.is_boolean() {
+                    return Err("progress_updates must be true or false".to_string());
+                }
+            }
+            Ok(data)
+        })();
+        let data = match parsed {
+            Ok(data) => data,
+            Err(exc) => {
+                self.notes.push(format!(
+                    "[harness] config.json is not valid JSON ({exc}); the previous settings stay in effect."
+                ));
+                return;
+            }
+        };
+        let mut cfg = default_config();
+        let api_key_env_named = truthy(data.get("api_key_env"));
+        cfg.extend(data);
+        if !api_key_env_named {
+            // Not DEFAULT_CONFIG's OPENAI_API_KEY for a config that names none: key_env decides.
+            cfg.insert("api_key_env".into(), Value::Null);
+        }
+        self.cfg = cfg;
+    }
+
+    pub fn load_prompt(&mut self) {
+        let p = self.h.join("prompt.md");
+        let raw = match std::fs::read(&p) {
+            Ok(raw) => raw,
+            Err(_) => {
+                let raw = b"You are a coding agent.\n".to_vec();
+                let _ = std::fs::write(&p, &raw);
+                raw
+            }
+        };
+        // The prompt names the transcript by its real path, and an image in the words of the API
+        // whose format transcript.json is in.
+        self.prompt = String::from_utf8_lossy(&raw)
+            .replace(
+                "{transcript_path}",
+                &self.h.join("transcript.json").to_string_lossy(),
+            )
+            .replace("{image_part}", self.provider.image_part());
+        if self.cfg.get("progress_updates") == Some(&Value::Bool(true)) {
+            self.prompt.push_str(progress::PROMPT);
+        }
+    }
+
+    /// Interactive, between turns: move the session to another API (agent.py `switch_api`).
+    pub fn switch_api(
+        &mut self,
+        model: &str,
+        provider: &str,
+        settings: Map<String, Value>,
+    ) -> Result<(), String> {
+        self.load_transcript_if_edited("between turns");
+        let old = self.provider.name();
+        let items = providers::convert(&self.items, old, provider).ok_or_else(|| {
+            format!("a session cannot move from {old} to {provider}; start a new one with /new")
+        })?;
+        let before = self.items.len();
+        let previous = py_str_always(self.cfg.get("model"));
+        self.items = items;
+        self.cfg.insert("model".into(), json!(model));
+        self.cfg.insert("provider".into(), json!(provider));
+        self.cfg.extend(settings);
+        Copilot::close(self);
+        self.provider = providers::get_provider(Some(provider))?;
+        self.load_prompt();
+        self.request_ends = Vec::new();
+        self.edited_pending = false;
+        if before > 0 {
+            self.notes.push(format!(
+                "[harness] the person switched the model from {previous} to {model}. {} was converted to the {} API format; earlier reasoning could not be carried over.",
+                self.h.join("transcript.json").display(),
+                providers::format_name(provider).unwrap_or(provider)
+            ));
+            self.journal(
+                "api_switch",
+                obj(json!({"model": model, "before": old, "after": provider,
+                           "items_before": before, "items_after": self.items.len()})),
+            );
+            self.save_transcript(true);
+            self.save_meta();
+        }
+        Ok(())
+    }
+
+    pub fn append_note(&mut self, text: &str) {
+        match self.provider {
+            Provider::Responses => Responses::add_note(self, text),
+            Provider::Chat => Chat::add_note(self, text),
+            Provider::Anthropic => Anthropic::add_note(self, text),
+            Provider::Copilot => Copilot::add_note(self, text),
+        }
+    }
+
+    pub fn flush_notes(&mut self) {
+        if !self.notes.is_empty() {
+            let text = self.notes.join("\n");
+            self.notes = Vec::new();
+            self.append_note(&text);
+        }
+    }
+
+    fn pair_calls(&mut self, text: &str) -> usize {
+        match self.provider {
+            Provider::Responses => Responses::pair_calls(&mut self.items, text),
+            Provider::Chat => Chat::pair_calls(&mut self.items, text),
+            Provider::Anthropic => Anthropic::pair_calls(&mut self.items, text),
+            Provider::Copilot => Copilot::pair_calls(&mut self.items, text),
+        }
+    }
+
+    pub fn repair_tool_pairs(&mut self) -> usize {
+        let added = self.pair_calls(NO_RESULT);
+        if added > 0 {
+            self.notes.push(format!(
+                "[harness] {added} tool call(s) had no result because the agent process stopped before they returned; each got an error result. Re-run them if still needed."
+            ));
+            self.journal("tool_result_repair", obj(json!({"added": added})));
+            self.save_transcript(true);
+            self.save_meta();
+        }
+        added
+    }
+
+    pub fn handle_refusal(&self, resp: &Value) -> Option<String> {
+        // Chat/Anthropic digests always carry the key, null when there was no refusal.
+        let mut details = resp.get("refusal").filter(|v| !v.is_null()).cloned();
+        if details.is_none() {
+            if let Some(Value::Array(output)) = resp.get("output") {
+                for item in output {
+                    let is_refusal = item.get("type").and_then(Value::as_str) == Some("message")
+                        && item
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .is_some_and(|parts| {
+                                parts.iter().any(|p| {
+                                    p.get("type").and_then(Value::as_str) == Some("refusal")
+                                })
+                            });
+                    if is_refusal {
+                        details = Some(json!({"type": "refusal"}));
+                        break;
+                    }
+                }
+            }
+        }
+        let details = details?;
+        let category = details
+            .get("category")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let discarded = resp
+            .get("output")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0);
+        self.journal(
+            "refusal",
+            obj(json!({"details": details, "discarded_blocks": discarded})),
+        );
+        if let Some(trace) = self.shared.trace.lock().unwrap().as_mut() {
+            let req = *self.shared.req.lock().unwrap();
+            trace.note(
+                req,
+                "refusal",
+                obj(json!({"category": category, "discarded_blocks": discarded})),
+            );
+        }
+        self.log(&format!(
+            "classifier refusal [{}] on {}: stopped",
+            category.as_deref().unwrap_or("unknown"),
+            py_str_always(self.cfg.get("model"))
+        ));
+        Some(
+            "the model's safety classifier declined this turn".to_string()
+                + &category.map(|c| format!(" ({c})")).unwrap_or_default()
+                + "; nothing from that response was kept or run",
+        )
+    }
+
+    pub fn save_transcript(&mut self, good: bool) {
+        self.meta
+            .insert("transcript_edit_pending".into(), json!(self.edited_pending));
+        let data = json!({"items": self.items});
+        if let Ok(raw) = write_json(&self.h.join("transcript.json"), &data) {
+            self.saved_bytes = raw.len();
+            self.transcript_sha = sha_hex(&raw);
+            self.saved_len = self.items.len();
+            self.meta
+                .insert("transcript_sha".into(), json!(self.transcript_sha));
+            // An edited transcript becomes "last good" only once the API has accepted it.
+            if good && !self.edited_pending {
+                let _ = std::fs::copy(
+                    self.h.join("transcript.json"),
+                    self.state_dir.join("transcript.last_good.json"),
+                );
+            }
+        }
+    }
+
+    pub fn load_transcript_if_edited(&mut self, when: &str) {
+        let p = self.h.join("transcript.json");
+        let Ok(raw) = std::fs::read(&p) else {
+            return;
+        };
+        if sha_hex(&raw) == self.transcript_sha {
+            return;
+        }
+        let tail: Vec<Value> = self.items[self.saved_len.min(self.items.len())..].to_vec();
+        let parsed: Result<Vec<Value>, String> = (|| {
+            let data: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            let items = match data {
+                Value::Object(ref o) => o.get("items").cloned().unwrap_or(Value::Null),
+                other => other,
+            };
+            match items {
+                Value::Array(items) if items.iter().all(Value::is_object) => Ok(items),
+                _ => Err("expected {\"items\": [ {...}, ... ]}".to_string()),
+            }
+        })();
+        let items = match parsed {
+            Ok(items) => items,
+            Err(exc) => {
+                self.notes.push(format!(
+                    "[harness] transcript.json was edited but could not be loaded ({exc}); the previous transcript is used."
+                ));
+                self.transcript_sha = sha_hex(&raw);
+                return;
+            }
+        };
+        let before = self.saved_len;
+        let old: Vec<Value> = self.items[..before.min(self.items.len())].to_vec();
+        if let Some(trace) = self.shared.trace.lock().unwrap().as_mut() {
+            trace.edit(self.meta_i64("turn"), when, &old, &items);
+        }
+        let new_len = items.len();
+        self.items = items;
+        self.items.extend(tail.iter().cloned());
+        self.transcript_sha = sha_hex(&raw);
+        self.edited_pending = true;
+        self.meta_inc("transcript_edits", 1);
+        let kept = if tail.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; the {} items of the current turn were appended after them",
+                tail.len()
+            )
+        };
+        self.notes.push(format!(
+            "[harness] loaded your edited transcript.json ({before} -> {new_len} items{kept})."
+        ));
+        let t0 = self
+            .context_est
+            .unwrap_or_else(|| self.meta_i64("last_context_tokens"));
+        let (t1, i0, i1) = estimate_tokens(t0, &old, &self.items[..new_len]);
+        self.context_est = t1;
+        let viewed = if when != "between turns" {
+            viewed_images(&old, &self.items[..new_len])
+                .map(|sizes| Value::Array(sizes.into_iter().map(Value::Object).collect()))
+        } else {
+            None
+        };
+        let fields = json!({
+            "when": when, "items_before": before, "items_after": new_len, "tail": tail.len(),
+            "bytes_before": self.saved_bytes, "bytes_after": raw.len(),
+            "tokens_before": if t0 != 0 { json!(t0) } else { Value::Null },
+            "tokens_after_est": t1, "images_before": i0, "images_after": i1, "viewed": viewed
+        });
+        self.journal("transcript_edit", obj(fields.clone()));
+        self.observe("transcript_edit", fields);
+    }
+
+    /// Between turns: take up what another Freehand process did with this session.
+    pub fn sync(&mut self) -> bool {
+        let disk = read_json(&self.state_dir.join("meta.json"), Value::Null);
+        let theirs = disk
+            .get("transcript_sha")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let Some(theirs) = theirs.filter(|t| !t.is_empty() && *t != self.transcript_sha) else {
+            return false;
+        };
+        match std::fs::read(self.h.join("transcript.json")) {
+            Ok(raw) if sha_hex(&raw) == theirs => {}
+            _ => return false,
+        }
+        self.load_state();
+        self.context_est = None;
+        true
+    }
+
+    pub fn save_meta(&mut self) {
+        let elapsed = ((now() - self.meta_f64("t0")) * 10.0).round() / 10.0;
+        self.meta.insert("elapsed_s".into(), json!(elapsed));
+        let _ = write_json(
+            &self.state_dir.join("meta.json"),
+            &Value::Object(self.meta.clone()),
+        );
+    }
+
+    pub fn load_state(&mut self) -> bool {
+        let meta = read_json(&self.state_dir.join("meta.json"), Value::Null);
+        let Value::Object(meta) = meta else {
+            return false;
+        };
+        if meta.is_empty() {
+            return false;
+        }
+        self.meta.extend(meta);
+        self.edited_pending = truthy(self.meta.get("transcript_edit_pending"));
+        let p = self.h.join("transcript.json");
+        if p.exists() {
+            let raw = std::fs::read(&p).unwrap_or_default();
+            let items = serde_json::from_slice::<Value>(&raw)
+                .ok()
+                .and_then(|d| d.get("items").and_then(Value::as_array).cloned());
+            match items {
+                Some(items) => {
+                    self.items = items;
+                    self.transcript_sha = sha_hex(&raw);
+                }
+                None => {
+                    let good = read_json(
+                        &self.state_dir.join("transcript.last_good.json"),
+                        json!({"items": []}),
+                    );
+                    self.items = good
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.transcript_sha = String::new();
+                }
+            }
+            self.saved_len = self.items.len();
+        }
+        true
+    }
+
+    // ---- model --------------------------------------------------------------------------------------------------- //
+    pub async fn credentials(
+        &self,
+        force_refresh: bool,
+    ) -> Result<(Option<String>, &'static str), AuthError> {
+        if self.provider == Provider::Copilot {
+            return Ok((None, "copilot"));
+        }
+        let mode = self
+            .cfg
+            .get("auth")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto");
+        if mode == "google" {
+            return Ok((Some(auth::google_token(force_refresh).await?), "google"));
+        }
+        if plan_signs(&self.cfg) {
+            return Ok((
+                Some(auth::Store::new(None).access_token(force_refresh).await?),
+                "chatgpt",
+            ));
+        }
+        if mode == "auto" || mode == "api_key" {
+            let env = providers::key_env(&self.cfg, self.provider);
+            if let Some(key) = providers::api_key(env.as_deref()) {
+                return Ok((Some(key), "api_key"));
+            }
+        }
+        Ok((None, "none"))
+    }
+
+    /// One tool-free model call outside the agent loop, with *prompt* as the system prompt and
+    /// *text* as the only user message: no retries, hooks or writes to the transcript (the
+    /// caller's prompt/items/tools are restored afterwards). This is the public form of what
+    /// Python's suggestions.work does with a `compaction.SummaryRequest` around
+    /// `agent._send_once`; the caller owns the throwaway agent (temporary directory, config and
+    /// prompt.md written, `start()` called) exactly as Python does.
+    pub async fn one_shot(&mut self, prompt: &str, text: &str) -> Result<OneShotReply, String> {
+        let (token, kind) = self.credentials(false).await.map_err(|e| e.to_string())?;
+        self.check_cancel().map_err(|e| e.to_string())?;
+        let saved_prompt = std::mem::replace(&mut self.prompt, prompt.to_string());
+        let item = self.provider_user(vec![json!({"type": "input_text", "text": text})]);
+        let saved_items = std::mem::replace(&mut self.items, vec![item]);
+        let saved_tools = std::mem::take(&mut self.tools);
+        let saved_ends = std::mem::take(&mut self.request_ends);
+        let result = self.send_once(token.as_deref(), kind).await;
+        self.prompt = saved_prompt;
+        self.items = saved_items;
+        self.tools = saved_tools;
+        self.request_ends = saved_ends;
+        let resp = result.map_err(|e| e.to_string())?;
+        let (_, calls, reply) = self.provider_digest(&resp, false);
+        Ok(OneShotReply {
+            text: reply,
+            completed: resp.get("status").and_then(Value::as_str) == Some("completed"),
+            tool_calls: calls.len(),
+        })
+    }
+
+    fn retry_limit(&self, key: &str) -> i64 {
+        let default = default_config()
+            .get(key)
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let value = match self.cfg.get(key) {
+            None | Some(Value::Null) => default,
+            Some(v) => py_int(Some(v), default),
+        };
+        value.clamp(0, 100)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn backoff(
+        &mut self,
+        wait: f64,
+        reason: &str,
+        attempt: i64,
+        status: Option<i64>,
+        detail: &str,
+        layer: &str,
+        max_retries: Option<i64>,
+    ) -> AgentResult<bool> {
+        if let Some(budget) = self.cfg.get("retry_budget_s").filter(|v| !v.is_null()) {
+            if self.retry_waited + wait > py_float(Some(budget), 0.0) {
+                return Ok(false);
+            }
+        }
+        self.log(&format!(
+            "model call failed ({reason}); retrying in {}s ({layer} retry {})",
+            py_g(wait),
+            attempt + 1
+        ));
+        self.observe(
+            "retry",
+            json!({
+                "reason": reason, "status": status, "wait_s": wait, "attempt": attempt + 1,
+                "detail": detail.chars().take(2000).collect::<String>(), "layer": layer,
+                "max_retries": max_retries, "retry_at": now() + wait,
+                "waiting_for_network": layer == "connection"
+            }),
+        );
+        self.sleep(wait).await?;
+        self.retry_waited += wait;
+        if status == Some(429) || status.is_some_and(|s| s >= 500) {
+            self.meta_inc("throttle_waits", 1);
+            let total = self.meta_f64("throttle_wait_s") + wait;
+            self.meta.insert("throttle_wait_s".into(), json!(total));
+        }
+        Ok(true)
+    }
+
+    pub fn fallback_http(&mut self, detail: &str) {
+        self.ws_off = true;
+        let message = "Falling back from WebSockets to HTTPS transport.";
+        self.log(&format!("{message} {detail}"));
+        self.observe(
+            "transport_fallback",
+            json!({"message": message,
+                   "detail": detail.chars().take(2000).collect::<String>()}),
+        );
+    }
+
+    pub fn sending(&self, body: &Value, key: &str, cache_points: Option<&[usize]>) {
+        let turn = self.meta_i64("turn");
+        if let Some(trace) = self.shared.trace.lock().unwrap().as_mut() {
+            let n = trace.request(body, key, turn, cache_points);
+            *self.shared.req.lock().unwrap() = Some(n);
+        }
+    }
+
+    fn outcome(&self, ok: bool, fields: Map<String, Value>) {
+        let req = *self.shared.req.lock().unwrap();
+        if let (Some(n), Some(trace)) = (req, self.shared.trace.lock().unwrap().as_mut()) {
+            trace.response(n, ok, fields);
+        }
+    }
+
+    async fn send_once(&mut self, token: Option<&str>, kind: &str) -> Result<Value, ProviderError> {
+        let t1 = now();
+        *self.shared.req.lock().unwrap() = None;
+        {
+            let mut stream = self.shared.stream.lock().unwrap();
+            stream.summary = String::new();
+            stream.pending_summaries = Vec::new();
+        }
+        self.response_started = false;
+        self.last_transport = "http".to_string();
+        let result = if let Some(mut over) = self.send_override.take() {
+            let r = over(self, token, kind);
+            self.send_override = Some(over);
+            r
+        } else {
+            let shared = self.shared.clone();
+            let log_dir = self.log_dir.clone();
+            let to_stderr = self.log_to_stderr;
+            let turn = self.meta_i64("turn");
+            let mut on_stream = {
+                let shared = shared.clone();
+                move |kind: &str, data: &Value| on_stream_shared(&shared, kind, data)
+            };
+            let mut check_cancel = {
+                let shared = shared.clone();
+                move || {
+                    if shared.is_cancelled() {
+                        Err(ProviderError::Cancelled)
+                    } else {
+                        Ok(())
+                    }
+                }
+            };
+            let mut sending = {
+                let shared = shared.clone();
+                move |body: &Value, key: &str, points: Option<&[usize]>| {
+                    if let Some(trace) = shared.trace.lock().unwrap().as_mut() {
+                        let n = trace.request(body, key, turn, points);
+                        *shared.req.lock().unwrap() = Some(n);
+                    }
+                }
+            };
+            let mut fallback = {
+                let shared = shared.clone();
+                move |detail: &str| {
+                    let message = "Falling back from WebSockets to HTTPS transport.";
+                    log_line(&log_dir, to_stderr, &shared, &format!("{message} {detail}"));
+                    shared.observe(
+                        "transport_fallback",
+                        &json!({"message": message,
+                                "detail": detail.chars().take(2000).collect::<String>()}),
+                    );
+                }
+            };
+            let mut account = {
+                let shared = shared.clone();
+                move |resp: &Value| shared.accounted.lock().unwrap().push(resp.clone())
+            };
+            let mut set_steer = {
+                let shared = shared.clone();
+                move |steer: Option<SteerFn>| *shared.steer.lock().unwrap() = steer
+            };
+            let mut ctx = SendCtx {
+                cancel: shared.token(),
+                on_stream: Some(&mut on_stream),
+                check_cancel: Some(&mut check_cancel),
+                sending: Some(&mut sending),
+                fallback_http: Some(&mut fallback),
+                account: Some(&mut account),
+                set_steer: Some(&mut set_steer),
+                client: None,
+            };
+            match self.provider {
+                Provider::Responses => Responses::send(self, &mut ctx, token, kind).await,
+                Provider::Chat => Chat::send(self, &mut ctx, token, kind).await,
+                Provider::Anthropic => Anthropic::send(self, &mut ctx, token, kind).await,
+                Provider::Copilot => Copilot::send(self, &mut ctx, token, kind).await,
+            }
+        };
+        // Earlier responses of a steered chain, counted as Python's account() counted them.
+        let accounted: Vec<Value> = self.shared.accounted.lock().unwrap().drain(..).collect();
+        for resp in &accounted {
+            self.account(resp);
+        }
+        match result {
+            Ok(mut out) => {
+                let latency = now() - t1;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("_latency_s".into(), json!(latency));
+                }
+                let mut fields = obj(json!({
+                    "latency_s": (latency * 1000.0).round() / 1000.0,
+                    "status": out.get("status").cloned().unwrap_or(Value::Null),
+                    "output": out.get("output").cloned().unwrap_or(Value::Null),
+                    "usage": out.get("usage").cloned().unwrap_or(Value::Null)
+                }));
+                for k in ["incomplete_details", "refusal", "stop_reason"] {
+                    if truthy(out.get(k)) {
+                        fields.insert(k.into(), out[k].clone());
+                    }
+                }
+                self.outcome(true, fields);
+                let summaries: Vec<String> =
+                    std::mem::take(&mut self.shared.stream.lock().unwrap().pending_summaries);
+                for summary in summaries {
+                    self.journal("reasoning", obj(json!({"text": summary})));
+                }
+                Ok(out)
+            }
+            Err(exc) => {
+                let (error_type, status, code, error) = match &exc {
+                    ProviderError::HttpStatus(e) => (
+                        "HTTPStatusError",
+                        Some(e.status as i64),
+                        auth::error_code(&e.body),
+                        e.body.clone(),
+                    ),
+                    ProviderError::StreamFailure(e) => {
+                        ("StreamFailure", None, e.code.clone(), e.body.clone())
+                    }
+                    ProviderError::StreamInterrupted(m) => {
+                        ("StreamInterrupted", None, None, m.clone())
+                    }
+                    ProviderError::StreamStalled(m) => ("StreamStalled", None, None, m.clone()),
+                    ProviderError::Timeout(m) => ("TimeoutError", None, None, m.clone()),
+                    ProviderError::Connection(m) => ("ConnectionError", None, None, m.clone()),
+                    ProviderError::InvalidJson(m) => ("JSONDecodeError", None, None, m.clone()),
+                    ProviderError::Cancelled => ("Cancelled", None, None, "cancelled".to_string()),
+                    ProviderError::Other(m) => ("Exception", None, None, m.clone()),
+                };
+                self.outcome(
+                    false,
+                    obj(json!({
+                        "latency_s": ((now() - t1) * 1000.0).round() / 1000.0,
+                        "error_type": error_type, "status": status, "code": code, "error": error
+                    })),
+                );
+                Err(exc)
+            }
+        }
+    }
+
+    async fn send_request(
+        &mut self,
+        token: Option<&str>,
+        kind: &str,
+    ) -> Result<Value, SendFailure> {
+        let limit = self.retry_limit("request_max_retries");
+        for attempt in 0..=limit {
+            self.check_cancel().map_err(SendFailure::from)?;
+            match self.send_once(token, kind).await {
+                Ok(out) => return Ok(out),
+                Err(ProviderError::HttpStatus(exc)) => {
+                    let err = ModelError::new(exc.status as i64, exc.body.clone());
+                    // Some servers report an overflow as a 5xx; resending cannot make it fit.
+                    if exc.status < 500
+                        || err
+                            .code
+                            .as_deref()
+                            .is_some_and(|c| NON_RETRYABLE_CODES.contains(&c))
+                        || compaction::overflow(Some(err.status), err.code.as_deref(), &err.body)
+                        || attempt == limit
+                    {
+                        return Err(SendFailure::Provider(ProviderError::HttpStatus(exc)));
+                    }
+                    let wait = exc.retry_after.unwrap_or_else(|| retry_delay(attempt));
+                    let backed = self
+                        .backoff(
+                            wait,
+                            &format!("HTTP {}", exc.status),
+                            attempt,
+                            Some(exc.status as i64),
+                            &error_detail(&exc.body),
+                            "request",
+                            Some(limit),
+                        )
+                        .await
+                        .map_err(SendFailure::from)?;
+                    if !backed {
+                        return Err(SendFailure::Model(self.gave_up_model(err)));
+                    }
+                }
+                Err(
+                    exc @ (ProviderError::Timeout(_)
+                    | ProviderError::Connection(_)
+                    | ProviderError::StreamStalled(_)),
+                ) => {
+                    self.check_cancel().map_err(SendFailure::from)?;
+                    if let ProviderError::Connection(m) = &exc {
+                        if contains_ci(m, "certificate") {
+                            return Err(SendFailure::Model(ModelError::new(
+                                0,
+                                connection_problem(Some(&exc)),
+                            )));
+                        }
+                    }
+                    if self.response_started {
+                        return Err(SendFailure::Provider(ProviderError::StreamInterrupted(
+                            connection_problem(Some(&exc)),
+                        )));
+                    }
+                    let local = refused_here(&exc, self.cfg.get("api_base"));
+                    if local && attempt >= LOCAL_REFUSED_TRIES - 1 {
+                        return Err(SendFailure::Model(self.gave_up_local()));
+                    }
+                    if attempt == limit {
+                        return Err(SendFailure::Provider(exc));
+                    }
+                    let reason = connection_problem(Some(&exc));
+                    let backed = self
+                        .backoff(
+                            retry_delay(attempt),
+                            &reason,
+                            attempt,
+                            None,
+                            "",
+                            "request",
+                            Some(if local { limit.min(2) } else { limit }),
+                        )
+                        .await
+                        .map_err(SendFailure::from)?;
+                    if !backed {
+                        return Err(SendFailure::Model(self.gave_up_network(&exc)));
+                    }
+                }
+                Err(exc) => return Err(SendFailure::Provider(exc)),
+            }
+        }
+        unreachable!("request retry loop exhausted")
+    }
+
+    fn gave_up_model(&self, last: ModelError) -> ModelError {
+        let mut err = ModelError::new(last.status, last.body);
+        err.retried_s = self.retry_waited;
+        self.log(&format!(
+            "model call failed after retrying for {:.0}s: {err}",
+            self.retry_waited
+        ));
+        err
+    }
+
+    fn gave_up_local(&self) -> ModelError {
+        let where_ = url_netloc_or_path(&py_str(self.cfg.get("api_base")));
+        let mut err = ModelError::new(
+            0,
+            format!(
+                "nothing is listening at {where_} (the connection was refused). That address is on this machine: start the server there (a gateway such as LiteLLM, or Ollama), or point api_base at the right port. Not retried for longer, because waiting does not start a server"
+            ),
+        );
+        err.retried_s = self.retry_waited;
+        self.log(&format!(
+            "model call failed after retrying for {:.0}s: {err}",
+            self.retry_waited
+        ));
+        err
+    }
+
+    fn gave_up_network(&self, last: &ProviderError) -> ModelError {
+        let mut err = ModelError::new(0, connection_problem(Some(last)));
+        err.retried_s = self.retry_waited;
+        self.log(&format!(
+            "model call failed after retrying for {:.0}s: {err}",
+            self.retry_waited
+        ));
+        err
+    }
+
+    pub fn failure_text(&self, exc: &ModelError) -> String {
+        let host = url_host(&py_str(self.cfg.get("api_base")))
+            .unwrap_or_else(|| "the service".to_string());
+        let detail = if exc.status != 0 {
+            error_detail(&exc.body)
+        } else {
+            exc.body.clone()
+        };
+        let detail = if detail.ends_with(['.', '!', '?'])
+            || (detail.contains("http://") || detail.contains("https://"))
+                && !detail
+                    .rsplit(char::is_whitespace)
+                    .next()
+                    .unwrap_or("")
+                    .is_empty()
+                && detail
+                    .rsplit(char::is_whitespace)
+                    .next()
+                    .unwrap_or("")
+                    .starts_with("http")
+        {
+            detail
+        } else {
+            format!("{detail}.")
+        };
+        let chatgpt = self.meta.get("auth").and_then(Value::as_str) == Some("chatgpt");
+        let env = providers::key_env(&self.cfg, self.provider);
+        let retried = if exc.retried_s != 0.0 {
+            format!(", still after retrying for {:.0}s", exc.retried_s)
+        } else {
+            String::new()
+        };
+        let status = exc.status;
+        if status == 0 {
+            return format!("No answer from {host}{retried}: {detail}");
+        }
+        if status == 401 && self.provider == Provider::Copilot {
+            return "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again."
+                .to_string();
+        }
+        if status == 401 {
+            if !chatgpt && env.is_none() {
+                return format!(
+                    "{host} asked for an API key and none was sent (HTTP 401): {detail} Name the variable that holds the key for this address with --api-key-env (or \"api_key_env\" in config.json)."
+                );
+            }
+            let fix = if chatgpt {
+                format!("Run {} to sign in again.", self.login_hint)
+            } else {
+                format!(
+                    "Check the key in ${}, or save a new one with {}.",
+                    env.as_deref().unwrap_or(""),
+                    self.login_hint
+                )
+            };
+            return format!(
+                "{host} did not accept the {} (HTTP 401): {detail} {fix}",
+                if chatgpt {
+                    "ChatGPT sign-in"
+                } else {
+                    "API key"
+                }
+            );
+        }
+        if status == 402 || exc.code.as_deref() == Some("insufficient_quota") {
+            return format!(
+                "{host} says the account has no credit or quota left (HTTP {status}): {detail}"
+            );
+        }
+        if status == 403 {
+            return format!("{host} refused the request (HTTP 403): {detail}");
+        }
+        if status == 404 {
+            return format!(
+                "{host} does not know the model {} or the address (HTTP 404): {detail} Pick another model with /model, or check api_base.",
+                py_str_always(self.cfg.get("model"))
+            );
+        }
+        if status == 413 {
+            return format!("The request is too large for {host} (HTTP 413): {detail}");
+        }
+        if status == 429 {
+            return format!(
+                "{host} is limiting requests from this account (HTTP 429){retried}: {detail}"
+            );
+        }
+        if status >= 500 {
+            return format!("{host} is failing (HTTP {status}){retried}: {detail}");
+        }
+        if status == 200 {
+            return format!("{host} sent a reply that could not be read{retried}: {detail}");
+        }
+        format!("{host} answered HTTP {status}: {detail}")
+    }
+}
+
+/// How a model call failed for good, as `call_model`'s callers split it.
+#[derive(Debug)]
+pub enum CallFailure {
+    Model(ModelError),
+    NeedLogin(String),
+    Cancelled,
+    Other(ProviderError),
+}
+
+enum SendFailure {
+    Provider(ProviderError),
+    Model(ModelError),
+    Cancelled,
+}
+
+impl From<AgentError> for SendFailure {
+    fn from(e: AgentError) -> Self {
+        match e {
+            AgentError::Cancelled => Self::Cancelled,
+            other => Self::Provider(ProviderError::Other(other.to_string())),
+        }
+    }
+}
+
+impl Agent {
+    pub async fn call_model(&mut self) -> Result<Value, CallFailure> {
+        let mut force_refresh = false;
+        let mut refreshed = false;
+        let mut unreadable = 0i64;
+        let mut retries = 0i64;
+        let mut connection_retries = 0i64;
+        let limit = self.retry_limit("stream_max_retries");
+        self.retry_waited = 0.0;
+        // The last failure, for _gave_up: a ModelError or a network error.
+        enum Last {
+            Model(ModelError),
+            Network(ProviderError),
+        }
+        let mut last: Last;
+        loop {
+            self.check_cancel().map_err(|_| CallFailure::Cancelled)?;
+            let mut retry_after: Option<f64> = None;
+            let mut status: Option<i64> = None;
+            let mut detail = String::new();
+            let reason: String;
+            let (token, kind) = match self.credentials(force_refresh).await {
+                Ok(pair) => pair,
+                Err(AuthError::NeedLogin(m)) => return Err(CallFailure::NeedLogin(m)),
+                Err(AuthError::Other(m)) => {
+                    self.check_cancel().map_err(|_| CallFailure::Cancelled)?;
+                    let backed = if retries < limit {
+                        self.backoff(
+                            retry_delay(retries),
+                            &format!("sign-in refresh: {m}"),
+                            retries,
+                            None,
+                            "",
+                            "stream",
+                            Some(limit),
+                        )
+                        .await
+                        .map_err(|_| CallFailure::Cancelled)?
+                    } else {
+                        false
+                    };
+                    if !backed {
+                        let mut err = ModelError::new(0, m);
+                        err.retried_s = self.retry_waited;
+                        self.log(&format!(
+                            "model call failed after retrying for {:.0}s: {err}",
+                            self.retry_waited
+                        ));
+                        return Err(CallFailure::Model(err));
+                    }
+                    retries += 1;
+                    continue;
+                }
+            };
+            force_refresh = false;
+            self.meta.insert("auth".into(), json!(kind));
+            match self.send_request(token.as_deref(), kind).await {
+                Ok(out) => return Ok(out),
+                Err(SendFailure::Cancelled) => return Err(CallFailure::Cancelled),
+                Err(SendFailure::Model(err)) => return Err(CallFailure::Model(err)),
+                Err(SendFailure::Provider(ProviderError::Cancelled)) => {
+                    return Err(CallFailure::Cancelled)
+                }
+                Err(SendFailure::Provider(ProviderError::InvalidJson(m))) => {
+                    self.check_cancel().map_err(|_| CallFailure::Cancelled)?;
+                    unreadable += 1;
+                    let err = ModelError::new(
+                        200,
+                        format!("the API returned a response that could not be parsed ({m})"),
+                    );
+                    if unreadable > 1 {
+                        return Err(CallFailure::Model(err));
+                    }
+                    last = Last::Model(err);
+                    reason = "the response could not be read".to_string();
+                    status = Some(200);
+                }
+                Err(SendFailure::Provider(ProviderError::HttpStatus(exc))) => {
+                    self.check_cancel().map_err(|_| CallFailure::Cancelled)?;
+                    let err = ModelError::new(exc.status as i64, exc.body.clone());
+                    if exc.status == 401 && matches!(kind, "chatgpt" | "google") && !refreshed {
+                        refreshed = true;
+                        force_refresh = true;
+                        continue;
+                    }
+                    if err
+                        .code
+                        .as_deref()
+                        .is_some_and(|c| NON_RETRYABLE_CODES.contains(&c))
+                    {
+                        return Err(CallFailure::Model(err));
+                    }
+                    // HTTP 5xx has already used its request retries. Only server advice permits
+                    // another batch.
+                    let rate_limit = matches!(
+                        err.code.as_deref(),
+                        Some("rate_limit_exceeded" | "rate_limit_error")
+                    );
+                    if !(matches!(exc.status, 408 | 409)
+                        || (exc.status == 429 && rate_limit)
+                        || (exc.status == 429 || exc.status >= 500) && exc.retry_after.is_some())
+                    {
+                        return Err(CallFailure::Model(self.gave_up_model(err)));
+                    }
+                    retry_after = exc.retry_after;
+                    status = Some(exc.status as i64);
+                    reason = format!("HTTP {}", exc.status);
+                    detail = error_detail(&exc.body);
+                    last = Last::Model(err);
+                }
+                Err(SendFailure::Provider(ProviderError::StreamFailure(exc))) => {
+                    self.check_cancel().map_err(|_| CallFailure::Cancelled)?;
+                    let err = ModelError::new(
+                        if exc.code.as_deref() == Some(USAGE_LIMIT_CODE) {
+                            429
+                        } else {
+                            200
+                        },
+                        exc.body.clone(),
+                    );
+                    if exc
+                        .code
+                        .as_deref()
+                        .is_some_and(|c| NON_RETRYABLE_CODES.contains(&c))
+                        || image_input_error(&exc.body)
+                        || compaction::overflow(Some(err.status), err.code.as_deref(), &err.body)
+                        || (self.edited_pending && err.rejects_transcript_edit())
+                    {
+                        return Err(CallFailure::Model(err));
+                    }
+                    retry_after = exc.retry_after;
+                    if matches!(
+                        exc.code.as_deref(),
+                        Some("server_overloaded" | "policy_capacity_unavailable")
+                    ) && retry_after.is_none()
+                    {
+                        return Err(CallFailure::Model(err));
+                    }
+                    status = Some(err.status);
+                    reason = format!(
+                        "the stream failed ({})",
+                        exc.code.as_deref().unwrap_or("None")
+                    );
+                    detail = error_detail(&exc.body);
+                    last = Last::Model(err);
+                }
+                Err(SendFailure::Provider(exc @ ProviderError::StreamInterrupted(_))) => {
+                    self.check_cancel().map_err(|_| CallFailure::Cancelled)?;
+                    reason = connection_problem(Some(&exc));
+                    detail = exc.to_string();
+                    last = Last::Network(exc);
+                }
+                Err(SendFailure::Provider(
+                    exc @ (ProviderError::Timeout(_)
+                    | ProviderError::Connection(_)
+                    | ProviderError::StreamStalled(_)),
+                )) => {
+                    self.check_cancel().map_err(|_| CallFailure::Cancelled)?;
+                    reason = connection_problem(Some(&exc));
+                    if refused_here(&exc, self.cfg.get("api_base")) {
+                        return Err(CallFailure::Model(self.gave_up_local()));
+                    }
+                    // Timeouts have a bounded stream budget; a lost network can recover without
+                    // a new user turn. Connection failures are the Connection variant (a stall
+                    // or idle timeout is a TimeoutError in Python, bounded).
+                    let connection_failure = matches!(exc, ProviderError::Connection(_));
+                    last = Last::Network(exc);
+                    if connection_failure
+                        && self
+                            .cfg
+                            .get("unbounded_connection_retries")
+                            .map(|v| truthy(Some(v)))
+                            .unwrap_or(true)
+                    {
+                        let wait = (CONNECTION_RETRY_DELAY_S
+                            * 2f64.powi(connection_retries.min(4) as i32))
+                        .min(60.0);
+                        let backed = self
+                            .backoff(
+                                wait,
+                                &reason,
+                                connection_retries,
+                                None,
+                                &reason,
+                                "connection",
+                                None,
+                            )
+                            .await
+                            .map_err(|_| CallFailure::Cancelled)?;
+                        if !backed {
+                            break;
+                        }
+                        connection_retries += 1;
+                        continue;
+                    }
+                }
+                Err(SendFailure::Provider(exc)) => {
+                    self.check_cancel().map_err(|_| CallFailure::Cancelled)?;
+                    return Err(CallFailure::Other(exc));
+                }
+            }
+            self.check_cancel().map_err(|_| CallFailure::Cancelled)?;
+            if retries >= limit {
+                if self.last_transport == "websocket" && !self.ws_off {
+                    if let Some(wait) = retry_after {
+                        let backed = self
+                            .backoff(
+                                wait,
+                                &reason,
+                                retries,
+                                status,
+                                &detail,
+                                "stream",
+                                Some(limit),
+                            )
+                            .await
+                            .map_err(|_| CallFailure::Cancelled)?;
+                        if !backed {
+                            break;
+                        }
+                    }
+                    let detail_or_reason = if detail.is_empty() { &reason } else { &detail };
+                    let detail_or_reason = detail_or_reason.clone();
+                    self.fallback_http(&detail_or_reason);
+                    retries = 0;
+                    continue;
+                }
+                break;
+            }
+            let wait = retry_after.unwrap_or_else(|| retry_delay(retries));
+            let backed = self
+                .backoff(
+                    wait,
+                    &reason,
+                    retries,
+                    status,
+                    &detail,
+                    "stream",
+                    Some(limit),
+                )
+                .await
+                .map_err(|_| CallFailure::Cancelled)?;
+            if !backed {
+                break;
+            }
+            retries += 1;
+        }
+        Err(CallFailure::Model(match last {
+            Last::Model(err) => self.gave_up_model(err),
+            Last::Network(exc) => self.gave_up_network(&exc),
+        }))
+    }
+
+    pub fn account(&mut self, resp: &Value) {
+        let u = resp.get("usage").cloned().unwrap_or_else(|| json!({}));
+        let inp = py_int(u.get("input_tokens"), 0);
+        let cached = py_int(
+            u.get("input_tokens_details")
+                .and_then(|d| d.get("cached_tokens")),
+            0,
+        );
+        let written = py_int(
+            u.get("input_tokens_details")
+                .and_then(|d| d.get("cache_write_tokens")),
+            0,
+        );
+        let out = py_int(u.get("output_tokens"), 0);
+        let reasoning = py_int(
+            u.get("output_tokens_details")
+                .and_then(|d| d.get("reasoning_tokens")),
+            0,
+        );
+        let priced = py_str_always(self.cfg.get("model"));
+        let rates = match self
+            .cfg
+            .get("pricing_per_token")
+            .filter(|v| truthy(Some(v)))
+        {
+            Some(v) => Some(rates_from_value(v)),
+            None => pricing(&base_model(Some(&json!(priced))))
+                .or_else(|| cached_pricing(&priced).map(|v| rates_from_value(&v))),
+        };
+        let reported_cost = u.get("cost_usd").and_then(Value::as_f64);
+        let (cost, has_cost) = if let Some(pr) = rates {
+            let (input, cached_rate, write_rate, output) = match pr.long {
+                Some(long) if inp > pr.long_above.unwrap_or(LONG_CONTEXT_ABOVE) => {
+                    (long.0, long.1, Some(long.2), long.3)
+                }
+                _ => (pr.input, pr.cached_input, pr.cache_write, pr.output),
+            };
+            let plain = (inp - cached - written).max(0);
+            (
+                plain as f64 * input
+                    + cached as f64 * cached_rate
+                    + written as f64 * write_rate.unwrap_or(input)
+                    + out as f64 * output,
+                true,
+            )
+        } else if let Some(reported) = reported_cost {
+            (reported, true)
+        } else {
+            self.meta.insert("cost_known".into(), json!(false));
+            (0.0, false)
+        };
+        self.meta_inc("model_calls", 1);
+        self.meta_inc("input_tokens", inp);
+        self.meta_inc("cached_tokens", cached);
+        self.meta_inc("cache_write_tokens", written);
+        self.meta_inc("output_tokens", out);
+        self.meta_inc("reasoning_tokens", reasoning);
+        let total_cost = ((self.meta_f64("cost_usd") + cost) * 1e6).round() / 1e6;
+        self.meta.insert("cost_usd".into(), json!(total_cost));
+        self.meta.insert("last_context_tokens".into(), json!(inp));
+        self.context_est = None;
+        let latency = py_float(resp.get("_latency_s"), 0.0);
+        let total_latency = ((self.meta_f64("model_latency_s") + latency) * 10.0).round() / 10.0;
+        self.meta
+            .insert("model_latency_s".into(), json!(total_latency));
+        let mut fields = obj(json!({
+            "request": *self.shared.req.lock().unwrap(),
+            "model": resp.get("model").cloned().unwrap_or(Value::Null),
+            "request_model": priced,
+            "status": resp.get("status").cloned().unwrap_or(Value::Null),
+            "input_tokens": inp, "cached_tokens": cached, "cache_write_tokens": written,
+            "output_tokens": out, "reasoning_tokens": reasoning,
+            "cost_usd": if has_cost { json!((cost * 1e6).round() / 1e6) } else { Value::Null },
+            "latency_s": (latency * 10.0).round() / 10.0,
+            "incomplete": resp.get("incomplete_details").cloned().unwrap_or(Value::Null)
+        }));
+        if self.compacting {
+            // Python inserts purpose after request_model; key order in the journal only.
+            let mut with_purpose = Map::new();
+            for (k, v) in fields {
+                let after = k == "request_model";
+                with_purpose.insert(k, v);
+                if after {
+                    with_purpose.insert("purpose".into(), json!("compaction"));
+                }
+            }
+            fields = with_purpose;
+        }
+        self.journal("model_call", fields);
+    }
+
+    fn compaction_event(&self, kind: &str, fields: Map<String, Value>) {
+        self.journal(kind, fields.clone());
+        self.observe(kind, Value::Object(fields));
+    }
+
+    pub async fn compact_context(&mut self, force: bool) -> AgentResult<bool> {
+        let Ok(opts) = compaction::settings(&self.cfg) else {
+            return Ok(false);
+        };
+        let enabled = opts.get("enabled") == Some(&Value::Bool(true));
+        let before = compaction::context_tokens(
+            &self.items,
+            &self.cfg,
+            self.provider.name(),
+            &self.prompt,
+            &self.tools,
+            &self.meta,
+        );
+        // Off, compaction is still a last resort at the window's edge.
+        let resolved = if enabled {
+            opts.clone()
+        } else {
+            let mut o = opts.clone();
+            o.insert("threshold_tokens".into(), Value::Null);
+            o
+        };
+        let limit = compaction::threshold(&self.cfg, &resolved);
+        if !force && limit.is_none_or(|limit| before <= limit) {
+            return Ok(false);
+        }
+        let keep_recent = py_int(opts.get("keep_recent_tokens"), 20000);
+        let Some(prepared) = compaction::prepare(&self.items, keep_recent) else {
+            return Ok(false);
+        };
+        self.check_cancel()?;
+        let original = self.items.clone();
+        let original_cfg = self.cfg.clone();
+        let last_context = self.meta_i64("last_context_tokens");
+        let context_est = self.context_est;
+        let original_sha = self.transcript_sha.clone();
+        let reason = if force {
+            "overflow"
+        } else if enabled {
+            "threshold"
+        } else {
+            "fallback"
+        };
+        self.observe(
+            "compaction_start",
+            json!({"tokens_before": before, "reason": reason}),
+        );
+        // The summary request shares cancellation, transports and accounting with the real agent,
+        // with its own cfg/items/prompt/tools/request_ends swapped in (compaction.SummaryRequest).
+        let saved = (
+            std::mem::replace(&mut self.cfg, original_cfg.clone()),
+            std::mem::replace(&mut self.prompt, compaction::SYSTEM.to_string()),
+            std::mem::take(&mut self.items),
+            std::mem::take(&mut self.tools),
+            std::mem::take(&mut self.request_ends),
+        );
+        self.compacting = true;
+        self.shared.stream.lock().unwrap().compacting = true;
+        let summary_result = self.summarize(&prepared, &original_cfg).await;
+        self.compacting = false;
+        self.shared.stream.lock().unwrap().compacting = false;
+        self.cfg = saved.0;
+        self.prompt = saved.1;
+        self.items = saved.2;
+        self.tools = saved.3;
+        self.request_ends = saved.4;
+        self.meta
+            .insert("last_context_tokens".into(), json!(last_context));
+        self.context_est = context_est;
+        self.save_meta();
+        let summary = match summary_result {
+            Ok(summary) => summary,
+            Err(CallFailure::Cancelled) => return Err(AgentError::Cancelled),
+            Err(CallFailure::Model(exc)) => {
+                let error = self.failure_text(&exc);
+                self.compaction_event("compaction_failed", obj(json!({"error": error})));
+                return Ok(false);
+            }
+            Err(CallFailure::NeedLogin(m)) => {
+                self.compaction_event("compaction_failed", obj(json!({"error": m})));
+                return Ok(false);
+            }
+            Err(CallFailure::Other(exc)) => {
+                self.compaction_event("compaction_failed", obj(json!({"error": exc.to_string()})));
+                return Ok(false);
+            }
+        };
+        self.check_cancel()?;
+        let mut replacement = vec![self.provider_user(vec![json!({
+            "type": "input_text",
+            "text": format!("{}{summary}{}", compaction::PREFIX, compaction::SUFFIX)
+        })])];
+        replacement.extend(prepared.kept.iter().cloned());
+        if summary.is_empty()
+            || compaction::estimate(&Value::Array(replacement.clone()))
+                >= compaction::estimate(&Value::Array(original.clone()))
+        {
+            self.compaction_event(
+                "compaction_failed",
+                obj(json!({"error": "the summary would not reduce the context"})),
+            );
+            return Ok(false);
+        }
+        // A concurrent transcript edit must win over the summary of the old version.
+        self.load_transcript_if_edited("before the call");
+        if self.transcript_sha != original_sha {
+            self.compaction_event(
+                "compaction_failed",
+                obj(json!({"error": "the transcript changed while summarizing; kept the edit"})),
+            );
+            return Ok(false);
+        }
+        let archive = self.out_dir.join(format!(
+            "compaction-{:04}-{}.json",
+            self.meta_i64("turn"),
+            &uuid_hex()[..8]
+        ));
+        let _ = write_json(&archive, &json!({"items": original}));
+        if let Some(trace) = self.shared.trace.lock().unwrap().as_mut() {
+            trace.edit(self.meta_i64("turn"), "compaction", &original, &replacement);
+        }
+        let old_items = original.len();
+        let new_items = replacement.len();
+        self.items = replacement;
+        self.request_ends = Vec::new();
+        self.meta.remove("compaction_usage");
+        self.context_est = Some(compaction::context_tokens(
+            &self.items,
+            &self.cfg,
+            self.provider.name(),
+            &self.prompt,
+            &self.tools,
+            &self.meta,
+        ));
+        self.edited_pending = true;
+        self.save_transcript(true);
+        self.save_meta();
+        self.compaction_event(
+            "compaction",
+            obj(json!({
+                "tokens_before": before, "estimated_tokens_after": self.context_est,
+                "old_items": old_items, "new_items": new_items,
+                "archive": archive.to_string_lossy(), "reason": reason, "fallback": !enabled
+            })),
+        );
+        Ok(true)
+    }
+
+    async fn summarize(
+        &mut self,
+        prepared: &compaction::Prepared,
+        original_cfg: &Map<String, Value>,
+    ) -> Result<String, CallFailure> {
+        let mut parts: Vec<String> = Vec::new();
+        let mut tasks: Vec<(&[Value], &str, bool)> =
+            vec![(&prepared.history, &prepared.previous, false)];
+        if !prepared.prefix.is_empty() {
+            tasks.push((&prepared.prefix, "", true));
+        }
+        for (messages, previous, split) in tasks {
+            if messages.is_empty() && previous.is_empty() {
+                continue;
+            }
+            let content = compaction::prompt(messages, self.provider.name(), previous, split);
+            self.items = vec![self.provider_user(vec![json!({
+                "type": "input_text", "text": content
+            })])];
+            let mut cap = py_int(original_cfg.get("max_output_tokens"), 0);
+            if cap == 0 {
+                cap = 16384;
+            }
+            if let Some(window) = original_cfg
+                .get("context_window")
+                .filter(|v| truthy(Some(v)))
+            {
+                cap = cap.min(
+                    py_int(Some(window), 0)
+                        - compaction::estimate(&Value::Array(self.items.clone()))
+                        - compaction::estimate(&Value::String(self.prompt.clone()))
+                        - 1024,
+                );
+            }
+            if cap < 256 {
+                return Err(CallFailure::Other(ProviderError::Other(
+                    "not enough context space to generate a summary".to_string(),
+                )));
+            }
+            let mut extra = match original_cfg.get("request_extra") {
+                Some(Value::Object(o)) => o.clone(),
+                _ => Map::new(),
+            };
+            for key in [
+                "tools",
+                "tool_choice",
+                "parallel_tool_calls",
+                "messages",
+                "input",
+                "system",
+                "instructions",
+                "max_tokens",
+                "max_completion_tokens",
+                "max_output_tokens",
+                "response_format",
+                "text",
+            ] {
+                extra.remove(key);
+            }
+            let mut cfg = original_cfg.clone();
+            cfg.insert("max_output_tokens".into(), json!(cap));
+            cfg.insert("mid_turn_steering".into(), json!("off"));
+            cfg.insert("parallel_tool_calls".into(), json!(true));
+            cfg.insert("request_extra".into(), Value::Object(extra));
+            self.cfg = cfg;
+            let resp = self.call_model().await?;
+            self.account(&resp);
+            let (_, calls, reply) = self.provider_digest(&resp, false);
+            let refused = resp.get("refusal").is_some_and(|v| truthy(Some(v)))
+                || resp.get("stop_reason").and_then(Value::as_str) == Some("refusal")
+                || resp
+                    .get("output")
+                    .and_then(Value::as_array)
+                    .is_some_and(|output| {
+                        output.iter().any(|item| {
+                            item.get("content")
+                                .and_then(Value::as_array)
+                                .is_some_and(|parts| {
+                                    parts.iter().any(|p| {
+                                        p.get("type").and_then(Value::as_str) == Some("refusal")
+                                    })
+                                })
+                        })
+                    });
+            if resp.get("status").and_then(Value::as_str) != Some("completed")
+                || !calls.is_empty()
+                || reply.trim().is_empty()
+                || refused
+            {
+                return Err(CallFailure::Other(ProviderError::Other(
+                    "the summary was empty, incomplete, refused, or contained tool calls"
+                        .to_string(),
+                )));
+            }
+            parts.push(
+                (if split {
+                    "## Current Task (Early Messages)\n"
+                } else {
+                    ""
+                })
+                .to_string()
+                    + reply.trim(),
+            );
+        }
+        Ok(parts.join("\n\n"))
+    }
+
+    fn provider_user(&self, parts: Vec<Value>) -> Value {
+        match self.provider {
+            Provider::Responses => Responses::user(parts),
+            Provider::Chat => Chat::user(&parts),
+            Provider::Anthropic => Anthropic::user(&parts),
+            Provider::Copilot => Copilot::user(&parts),
+        }
+    }
+
+    fn provider_digest(
+        &self,
+        resp: &Value,
+        keep_reasoning: bool,
+    ) -> (Vec<Value>, Vec<Value>, String) {
+        match self.provider {
+            Provider::Responses => Responses::digest(resp, keep_reasoning),
+            Provider::Chat => Chat::digest(resp, keep_reasoning),
+            Provider::Anthropic => Anthropic::digest(resp, keep_reasoning),
+            Provider::Copilot => Copilot::digest(resp, keep_reasoning),
+        }
+    }
+
+    fn provider_tool_result(&self, call_id: &Value, output: &str) -> Value {
+        let id = py_str(Some(call_id));
+        match self.provider {
+            Provider::Responses => Responses::tool_result(&id, output),
+            Provider::Chat => Chat::tool_result(&id, output),
+            Provider::Anthropic => Anthropic::tool_result(&id, output),
+            Provider::Copilot => Copilot::tool_result(&id, output),
+        }
+    }
+
+    fn provider_open_calls(&self) -> Vec<Value> {
+        match self.provider {
+            Provider::Responses => Responses::open_calls(&self.items),
+            Provider::Chat => Chat::open_calls(&self.items),
+            Provider::Anthropic => Anthropic::open_calls(&self.items),
+            Provider::Copilot => Copilot::open_calls(&self.items),
+        }
+    }
+
+    fn provider_strip_images(&mut self) -> usize {
+        match self.provider {
+            Provider::Responses => Responses::strip_images(&mut self.items),
+            Provider::Chat => Chat::strip_images(&mut self.items),
+            Provider::Anthropic => Anthropic::strip_images(&mut self.items),
+            Provider::Copilot => Copilot::strip_images(&mut self.items),
+        }
+    }
+
+    fn provider_strip_reasoning(&mut self) -> usize {
+        match self.provider {
+            Provider::Responses => Responses::strip_reasoning(&mut self.items),
+            Provider::Chat => Chat::strip_reasoning(&mut self.items),
+            Provider::Anthropic => Anthropic::strip_reasoning(&mut self.items),
+            Provider::Copilot => Copilot::strip_reasoning(&mut self.items),
+        }
+    }
+}
+
+impl Agent {
+    // ---- tools --------------------------------------------------------------------------------------------------- //
+    pub fn out_path(&self, k: usize) -> PathBuf {
+        self.out_dir
+            .join(format!("t{:03}_c{k}.txt", self.meta_i64("turn")))
+    }
+
+    pub async fn tool_bash(&mut self, args: &Map<String, Value>, k: usize) -> AgentResult<String> {
+        if let Some(gate) = self.tools_gate.clone() {
+            while !gate.load(Ordering::SeqCst) {
+                self.check_cancel()?;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        let cmd = py_str(args.get("command"));
+        let raw_timeout = match args.get("timeout_s").filter(|v| !v.is_null()) {
+            Some(v) => v.clone(),
+            None => self
+                .cfg
+                .get("bash_timeout_s")
+                .filter(|v| truthy(Some(v)))
+                .cloned()
+                .unwrap_or_else(|| json!(120)),
+        };
+        let timeout = match &raw_timeout {
+            Value::Number(n) => n.as_f64().map(|f| f as i64),
+            Value::String(s) => s.trim().parse::<f64>().ok().map(|f| f as i64),
+            _ => None,
+        };
+        let Some(timeout) = timeout else {
+            return Ok(format!(
+                "bash: timeout_s must be a number of seconds, got {}; the command was not run",
+                json_dumps_py(&raw_timeout, true)
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+            ));
+        };
+        if !(1..=86400).contains(&timeout) {
+            return Ok(format!(
+                "bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
+            ));
+        }
+        let cwd = self
+            .cfg
+            .get("workdir")
+            .filter(|v| truthy(Some(v)))
+            .map(|v| py_str(Some(v)))
+            .unwrap_or_else(|| "/app".to_string());
+        let _ = std::fs::create_dir_all(&cwd);
+        let outfile = self.out_path(k);
+        let base_env: Vec<(String, String)> = std::env::vars_os()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        let mut env = shellenv::filter_env(base_env, self.cfg.get("shell_environment_policy"));
+        env.retain(|(k, _)| k != "FREEHAND_SESSION");
+        env.push((
+            "FREEHAND_SESSION".into(),
+            self.h.to_string_lossy().into_owned(),
+        ));
+        if let Some(hook) = self.pre_bash_hook.as_mut() {
+            if let Some(blocked) = hook(&cmd) {
+                return Ok(format!("bash: blocked by hook: {blocked}"));
+            }
+        }
+        let t1 = Instant::now();
+        let shell = which("bash")
+            .or_else(|| which("sh"))
+            .unwrap_or_else(|| "bash".to_string());
+        let mut file = std::fs::File::create(&outfile)?;
+        writeln!(file, "$ {cmd}")?;
+        file.flush()?;
+        let stdout = file.try_clone()?;
+        let stderr = file.try_clone()?;
+        let mut command = std::process::Command::new(&shell);
+        command
+            .arg("-lc")
+            .arg(&cmd)
+            .current_dir(&cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr)
+            .env_clear()
+            .envs(env);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // start_new_session: the command gets its own process group, killed as a group.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut child = command.spawn()?;
+        let pid = child.id() as i32;
+        *self.shared.proc_pid.lock().unwrap() = Some(pid);
+        if self.shared.is_cancelled() {
+            kill_group(pid);
+        }
+        let deadline = Instant::now() + Duration::from_secs(timeout as u64);
+        let mut killed = false;
+        let rc = loop {
+            match child.try_wait()? {
+                Some(status) => break status.code().unwrap_or(-signal_of(&status)),
+                None => {
+                    if Instant::now() >= deadline {
+                        killed = true;
+                        kill_group(pid);
+                        let status = child.wait()?;
+                        break status.code().unwrap_or(-signal_of(&status));
+                    }
+                    if self.shared.is_cancelled() {
+                        kill_group(pid);
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+        *self.shared.proc_pid.lock().unwrap() = None;
+        drop(file);
+        self.check_cancel()?; // cancel() killed it: the turn ends, output is not shown
+        let dur = t1.elapsed().as_secs_f64();
+        if let Some(hook) = self.post_bash_hook.as_mut() {
+            hook(&cmd, rc, dur);
+        }
+        let size = std::fs::metadata(&outfile).map(|m| m.len()).unwrap_or(0);
+        let raw = if size <= 4_000_000 {
+            std::fs::read(&outfile).unwrap_or_default()
+        } else {
+            let all = std::fs::read(&outfile).unwrap_or_default();
+            let mut raw = all[..2_000_000].to_vec();
+            raw.extend_from_slice(
+                format!(
+                    "\n\u{2026}[{} bytes omitted here; full output: {}]\u{2026}\n",
+                    size - 4_000_000,
+                    outfile.display()
+                )
+                .as_bytes(),
+            );
+            raw.extend_from_slice(&all[all.len() - 2_000_000..]);
+            raw
+        };
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let prefix = format!("$ {cmd}\n");
+        let text = text.strip_prefix(&prefix).unwrap_or(&text).to_string();
+        self.meta_inc("bash_calls", 1);
+        self.journal(
+            "tool_result",
+            obj(json!({
+                "tool": "bash", "exit_code": rc, "killed": killed,
+                "duration_s": (dur * 10.0).round() / 10.0,
+                "chars": text.chars().count(), "output": outfile.to_string_lossy()
+            })),
+        );
+        let limit = self
+            .cfg
+            .get("tool_output_max_chars")
+            .filter(|v| truthy(Some(v)))
+            .map(|v| py_int(Some(v), 40000))
+            .unwrap_or(40000);
+        let shown = truncate_middle(&text, limit, Some(&outfile.to_string_lossy()));
+        let tail = if killed {
+            format!("[killed after {timeout}s timeout]")
+        } else {
+            format!("[exit {rc}, {dur:.1}s]")
+        };
+        Ok(if shown.trim().is_empty() {
+            tail
+        } else {
+            format!("{}\n{tail}", shown.trim_end_matches('\n'))
+        })
+    }
+
+    fn session_lock(&self) -> AgentResult<SessionLock> {
+        let _ = std::fs::create_dir_all(&self.state_dir);
+        SessionLock::acquire(&self.state_dir.join("session.lock"), &self.h)
+    }
+
+    // ---- loop ---------------------------------------------------------------------------------------------------- //
+    pub fn status_line(&self) -> String {
+        let cost = if self.meta.get("cost_known") != Some(&Value::Bool(false)) {
+            format!(" | ${:.2}", self.meta_f64("cost_usd"))
+        } else {
+            String::new()
+        };
+        let window = match self.cfg.get("context_window").filter(|v| truthy(Some(v))) {
+            Some(w) => format!(" / {}", py_commas(py_int(Some(w), 0))),
+            None => String::new(),
+        };
+        format!(
+            "[harness] turn {} | context {}{window} tokens | total in {} (cached {}) out {}{cost} | {:.1} min elapsed",
+            self.meta_i64("turn"),
+            py_commas(self.meta_i64("last_context_tokens")),
+            py_commas(self.meta_i64("input_tokens")),
+            py_commas(self.meta_i64("cached_tokens")),
+            py_commas(self.meta_i64("output_tokens")),
+            (now() - self.meta_f64("t0")) / 60.0
+        )
+    }
+
+    pub fn finish(&mut self, status: &str, summary: &str) {
+        self.meta.insert("status".into(), json!(status));
+        self.meta.insert("finish_summary".into(), json!(summary));
+        let _ = std::fs::write(
+            self.log_dir.join("result.md"),
+            format!("# {status}\n\n{summary}\n"),
+        );
+        self.journal(
+            "finish",
+            obj(json!({"status": status,
+                       "summary": summary.chars().take(2000).collect::<String>()})),
+        );
+        self.save_transcript(true);
+        self.save_meta();
+        let cost = if self.meta.get("cost_known") != Some(&Value::Bool(false)) {
+            format!("${:.2}", self.meta_f64("cost_usd"))
+        } else {
+            "cost unknown".to_string()
+        };
+        self.log(&format!(
+            "finished: {status} after {} turns, {cost}",
+            self.meta_i64("turn")
+        ));
+    }
+
+    pub fn start(&mut self) -> Result<bool, String> {
+        let resumed = self.load_state();
+        self.state_loaded = true;
+        self.load_config();
+        self.provider = providers::get_provider(self.cfg.get("provider").and_then(Value::as_str))?;
+        self.load_prompt();
+        // The code running now is what is on disk (no runtime source tree in the Rust build).
+        self.meta.insert(
+            "src_hash".into(),
+            json!(sha_hex(format!("{VERSION}\n{PROMPT_MD}").as_bytes())),
+        );
+        if resumed {
+            self.repair_tool_pairs();
+        }
+        Ok(resumed)
+    }
+
+    /// Headless: work on task.md until the model replies without a tool call or a stop condition.
+    pub async fn run(&mut self) -> AgentResult<i32> {
+        let _lock = self.session_lock()?;
+        let resumed = self.start().map_err(AgentError::Other)?;
+        if !resumed {
+            let task = std::fs::read_to_string(self.h.join("task.md"))
+                .unwrap_or_else(|_| "No task given.".to_string());
+            self.items = vec![self.provider_user(vec![json!({
+                "type": "input_text", "text": task
+            })])];
+            self.save_transcript(true);
+            self.log(&format!(
+                "start: model={} effort={} api={}",
+                py_str_always(self.cfg.get("model")),
+                py_str_always(self.cfg.get("reasoning_effort")),
+                py_str_always(self.cfg.get("api_base"))
+            ));
+        } else {
+            self.log(&format!(
+                "resumed at turn {} ({} items)",
+                self.meta_i64("turn"),
+                self.items.len()
+            ));
+        }
+        let (status, summary) = self.run_turn(false).await?;
+        self.finish(&status, &summary);
+        Ok(
+            if matches!(status.as_str(), "error" | "stopped_usage_limit") {
+                1
+            } else {
+                0
+            },
+        )
+    }
+
+    pub fn add_user_context(&mut self, text: &str) -> AgentResult<()> {
+        let _lock = self.session_lock()?;
+        self.sync();
+        self.load_transcript_if_edited("between turns");
+        let item = self.provider_user(vec![json!({"type": "input_text", "text": text})]);
+        self.items.push(item);
+        self.journal("user", obj(json!({"text": text, "context_only": true})));
+        self.save_transcript(true);
+        Ok(())
+    }
+
+    pub async fn submit(
+        &mut self,
+        text: &str,
+        images: Vec<Value>,
+        clear_cancel: bool,
+    ) -> AgentResult<(String, String)> {
+        self.submit_on_cancel(text, images, clear_cancel, None)
+            .await
+    }
+
+    /// submit() with control.py's on_cancel: a turn the person stops is tidied by the
+    /// callback (which keeps the partial reply, then calls interrupted()) while the
+    /// session lock is still held, before Cancelled goes on to the caller.
+    pub async fn submit_on_cancel(
+        &mut self,
+        text: &str,
+        images: Vec<Value>,
+        clear_cancel: bool,
+        on_cancel: Option<&mut (dyn FnMut(&mut Agent) + Send)>,
+    ) -> AgentResult<(String, String)> {
+        let _lock = self.session_lock()?;
+        let outcome = self.submit_locked(text, images, clear_cancel).await;
+        match outcome {
+            Ok((status, summary)) => {
+                let idle = matches!(status.as_str(), "replied" | "done");
+                self.meta
+                    .insert("status".into(), json!(if idle { "idle" } else { &status }));
+                self.meta.insert(
+                    "finish_summary".into(),
+                    if idle { Value::Null } else { json!(summary) },
+                );
+                if status == "error" {
+                    self.journal(
+                        "turn_end",
+                        obj(json!({"status": status, "summary": summary})),
+                    );
+                }
+                self.save_meta();
+                Ok((status, summary))
+            }
+            Err(e) => {
+                // Saved while the lock is still held (see agent.py submit).
+                if matches!(e, AgentError::Cancelled) {
+                    match on_cancel {
+                        Some(on_cancel) => on_cancel(self),
+                        None => self.interrupted(),
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn submit_locked(
+        &mut self,
+        text: &str,
+        images: Vec<Value>,
+        clear_cancel: bool,
+    ) -> AgentResult<(String, String)> {
+        self.sync();
+        if clear_cancel {
+            self.reset_cancel();
+        }
+        self.check_cancel()?;
+        self.load_transcript_if_edited("between turns");
+        self.flush_notes();
+        let mut parts = vec![json!({"type": "input_text", "text": text})];
+        let image_count = images.len();
+        parts.extend(images);
+        let item = self.provider_user(parts);
+        self.items.push(item);
+        self.journal("user", obj(json!({"text": text, "images": image_count})));
+        self.meta.insert("status".into(), json!("running"));
+        self.save_transcript(true);
+        self.run_turn(true).await
+    }
+
+    pub fn interrupted(&mut self) {
+        for call_id in self.provider_open_calls() {
+            let item = self
+                .provider_tool_result(&call_id, "[interrupted by the user before this finished]");
+            self.items.push(item);
+        }
+        self.notes
+            .push("[harness] the user interrupted your previous turn.".to_string());
+        self.journal("interrupt", Map::new());
+        self.meta.insert("status".into(), json!("idle"));
+        self.reset_cancel();
+        self.save_transcript(true);
+        self.save_meta();
+    }
+
+    pub async fn run_turn(&mut self, interactive: bool) -> AgentResult<(String, String)> {
+        // Keep session-wide turn numbers while giving each run its own loop budget.
+        let start_turn = self.meta_i64("turn");
+        let mut empty_replies = 0i64;
+        let mut progress = if self.cfg.get("progress_updates") == Some(&Value::Bool(true)) {
+            Some(progress::Reminder::new())
+        } else {
+            None
+        };
+        let mut overflow_compacted = false;
+        loop {
+            let max_turns = self
+                .cfg
+                .get("max_turns")
+                .filter(|v| truthy(Some(v)))
+                .map(|v| py_int(Some(v), 1_000_000_000))
+                .unwrap_or(1_000_000_000);
+            if self.meta_i64("turn") - start_turn >= max_turns {
+                return Ok((
+                    "stopped_max_turns".into(),
+                    format!(
+                        "max_turns={} reached",
+                        py_str_always(self.cfg.get("max_turns"))
+                    ),
+                ));
+            }
+            if let Some(max_cost) = self.cfg.get("max_cost_usd").filter(|v| truthy(Some(v))) {
+                if self.meta_f64("cost_usd") >= py_float(Some(max_cost), 0.0) {
+                    return Ok((
+                        "stopped_max_cost".into(),
+                        format!(
+                            "max_cost_usd={} reached",
+                            py_str_always(self.cfg.get("max_cost_usd"))
+                        ),
+                    ));
+                }
+            }
+            self.check_cancel()?;
+            self.load_transcript_if_edited("before the call");
+            self.flush_notes();
+            for (text, images) in self.take_pending(None) {
+                let mut parts = vec![json!({"type": "input_text", "text": text})];
+                let image_count = images.len();
+                parts.extend(images);
+                let item = self.provider_user(parts);
+                self.items.push(item);
+                self.journal(
+                    "user",
+                    obj(json!({"text": text, "queued": true, "images": image_count})),
+                );
+                self.observe("delivered", json!({"text": text, "images": image_count}));
+            }
+            self.meta_inc("turn", 1);
+            if !overflow_compacted {
+                self.compact_context(false).await?;
+            }
+            if let Some(max_cost) = self.cfg.get("max_cost_usd").filter(|v| truthy(Some(v))) {
+                if self.meta_f64("cost_usd") >= py_float(Some(max_cost), 0.0) {
+                    return Ok((
+                        "stopped_max_cost".into(),
+                        format!(
+                            "max_cost_usd={} reached",
+                            py_str_always(self.cfg.get("max_cost_usd"))
+                        ),
+                    ));
+                }
+            }
+            if let Some(reminder) = progress.as_mut() {
+                if let Some(note) = reminder.note() {
+                    let sent = reminder.sent;
+                    self.append_note(note);
+                    self.journal("progress_reminder", obj(json!({"count": sent})));
+                    self.save_transcript(true);
+                }
+            }
+            self.observe(
+                "model_call",
+                json!({"turn": self.meta_i64("turn"), "items": self.items.len()}),
+            );
+            let checkpoint = match compaction::settings(&self.cfg) {
+                Ok(opts) if opts.get("enabled") == Some(&Value::Bool(true)) => {
+                    Some(compaction::usage_checkpoint(
+                        &self.items,
+                        &self.cfg,
+                        self.provider.name(),
+                        &self.prompt,
+                        &self.tools,
+                    ))
+                }
+                _ => None,
+            };
+            let resp = match self.call_model().await {
+                Ok(resp) => resp,
+                Err(CallFailure::Cancelled) => return Err(AgentError::Cancelled),
+                Err(CallFailure::NeedLogin(m)) => return Ok(("error".into(), m)),
+                Err(CallFailure::Other(exc)) => return Err(AgentError::Other(exc.to_string())),
+                Err(CallFailure::Model(exc)) => {
+                    // An effort validation error cannot be repaired by rewriting the conversation.
+                    if exc.status == 400
+                        && (word_ci(&exc.body, "effort") || word_ci(&exc.body, "reasoning_effort"))
+                    {
+                        return Ok(("error".into(), self.failure_text(&exc)));
+                    }
+                    if compaction::overflow(Some(exc.status), exc.code.as_deref(), &exc.body) {
+                        if !overflow_compacted && self.compact_context(true).await? {
+                            overflow_compacted = true;
+                            continue;
+                        }
+                        return Ok(("context_full".into(), self.context_full_text()));
+                    }
+                    let last_good = self.state_dir.join("transcript.last_good.json");
+                    if self.edited_pending && exc.rejects_transcript_edit() && last_good.is_file() {
+                        let good = read_json(&last_good, json!({"items": []}));
+                        self.items = good
+                            .get("items")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let reason = if matches!(exc.status, 400 | 422) {
+                            format!("HTTP {}", exc.status)
+                        } else {
+                            "stream validation".to_string()
+                        };
+                        self.append_note(&format!(
+                            "[harness] the API rejected your edited transcript ({reason}); the last accepted transcript was restored. Error: {}",
+                            exc.body.chars().take(1500).collect::<String>()
+                        ));
+                        self.journal(
+                            "transcript_revert",
+                            obj(json!({"error": exc.body.chars().take(1500).collect::<String>()})),
+                        );
+                        self.edited_pending = false;
+                        self.save_transcript(true);
+                        self.save_meta();
+                        continue;
+                    }
+                    if exc.status == 400 && unpaired_in(&exc.body) && self.repair_tool_pairs() > 0 {
+                        continue;
+                    }
+                    let image_rejected = (matches!(exc.status, 400 | 422)
+                        && (["image", "vision", "multimodal"]
+                            .iter()
+                            .any(|w| word_ci(&exc.body, w))
+                            || image_input_error(&exc.body)))
+                        || (exc.status == 200 && image_input_error(&exc.body));
+                    if image_rejected && self.provider_strip_images() > 0 {
+                        if matches!(exc.status, 400 | 422) {
+                            self.append_note(&format!(
+                                "[harness] the API rejected an attached image (HTTP {}), so every image attached so far was removed from your transcript. Inspect such files with bash before viewing them. Error: {}",
+                                exc.status,
+                                exc.body.chars().take(1000).collect::<String>()
+                            ));
+                        }
+                        self.journal(
+                            "image_strip",
+                            obj(json!({"error": exc.body.chars().take(1000).collect::<String>()})),
+                        );
+                        self.save_transcript(true);
+                        self.save_meta();
+                        continue;
+                    }
+                    if exc.status == 400
+                        && ["reasoning", "encrypted", "thinking", "signature", "thought"]
+                            .iter()
+                            .any(|w| word_ci(&exc.body, w))
+                        && self.provider_strip_reasoning() > 0
+                    {
+                        self.append_note(&format!(
+                            "[harness] the API rejected earlier reasoning items (HTTP 400), so they were removed from your transcript. Error: {}",
+                            exc.body.chars().take(1000).collect::<String>()
+                        ));
+                        self.journal(
+                            "reasoning_strip",
+                            obj(json!({"error": exc.body.chars().take(1000).collect::<String>()})),
+                        );
+                        self.save_transcript(true);
+                        self.save_meta();
+                        continue;
+                    }
+                    if exc.code.as_deref() == Some(USAGE_LIMIT_CODE) {
+                        return Ok((
+                            "stopped_usage_limit".into(),
+                            format!(
+                                "Usage limit reached on your ChatGPT plan (or on Freehand's share of it). Manage usage: {}",
+                                auth::USAGE_URL
+                            ),
+                        ));
+                    }
+                    if exc.code.as_deref() == Some("context_length_exceeded")
+                        || contains_ci(&exc.body, "context length")
+                        || contains_ci(&exc.body, "context window")
+                        || contains_ci(&exc.body, "maximum context")
+                        || contains_ci(&exc.body, "prompt is too long")
+                        || (contains_ci(&exc.body, "input token count")
+                            && contains_ci(&exc.body, "exceeds"))
+                        || contains_ci(&exc.body, "exceeded the model's context size")
+                    {
+                        return Ok(("context_full".into(), self.context_full_text()));
+                    }
+                    return Ok(("error".into(), self.failure_text(&exc)));
+                }
+            };
+            self.edited_pending = false; // the API accepted what we sent
+            if let Some(Value::Array(steered)) = resp.get("_steered") {
+                let texts: Vec<String> = steered.iter().map(|t| py_str(Some(t))).collect();
+                self.steered(&texts);
+            }
+            self.account(&resp);
+            overflow_compacted = false;
+            if let Some(mut checkpoint) = checkpoint {
+                if let Some(obj) = checkpoint.as_object_mut() {
+                    obj.insert("tokens".into(), json!(self.meta_i64("last_context_tokens")));
+                }
+                self.meta.insert("compaction_usage".into(), checkpoint);
+            }
+            if let Some(refused) = self.handle_refusal(&resp) {
+                self.save_transcript(true);
+                self.save_meta();
+                return Ok(("stopped_refusal".into(), refused));
+            }
+            let keep_reasoning = self
+                .cfg
+                .get("keep_reasoning_items")
+                .map(|v| truthy(Some(v)))
+                .unwrap_or(true);
+            let (new_items, calls, reply) = self.provider_digest(&resp, keep_reasoning);
+            let incomplete = resp.get("status").and_then(Value::as_str) == Some("incomplete");
+            if calls.is_empty() && reply.trim().is_empty() && !incomplete {
+                empty_replies += 1;
+                self.items.extend(
+                    new_items
+                        .into_iter()
+                        .filter(|item| item.get("role").and_then(Value::as_str) == Some("user")),
+                );
+                self.save_transcript(true);
+                self.save_meta();
+                if empty_replies >= 3 {
+                    return Ok((
+                        "error".into(),
+                        "the model returned no assistant text or tool calls in 3 consecutive responses; no final answer was received"
+                            .into(),
+                    ));
+                }
+                self.log(&format!(
+                    "model returned no assistant text or tool calls; retrying in {}s ({empty_replies}/2)",
+                    py_g(RETRY_DELAY_S)
+                ));
+                self.observe(
+                    "retry",
+                    json!({"reason": "the model sent an empty reply", "status": null,
+                           "wait_s": RETRY_DELAY_S, "attempt": empty_replies,
+                           "max_retries": 2, "layer": "empty"}),
+                );
+                self.sleep(RETRY_DELAY_S).await?;
+                continue;
+            }
+            empty_replies = 0;
+            if let Some(reminder) = progress.as_mut() {
+                reminder.observe(&reply);
+            }
+            self.items.extend(new_items);
+            if incomplete {
+                self.notes.push(format!(
+                    "[harness] the model response was cut off: {}",
+                    json_dumps_py(resp.get("incomplete_details").unwrap_or(&Value::Null), true)
+                ));
+            }
+            if !reply.is_empty() {
+                self.journal("assistant", obj(json!({"text": reply})));
+            }
+            if truthy(resp.get("input_transformations")) {
+                self.journal(
+                    "input_transformations",
+                    obj(json!({"entries": resp["input_transformations"]})),
+                );
+            }
+            for (index, call) in calls.iter().enumerate() {
+                let k = index + 1;
+                self.check_cancel()?;
+                let name = call.get("name").and_then(Value::as_str).map(str::to_string);
+                let (args, mut result) = match call.get("arguments") {
+                    Some(Value::String(s)) if !s.is_empty() => {
+                        match serde_json::from_str::<Value>(s) {
+                            Ok(args) => (args, None),
+                            Err(exc) => (
+                                json!({}),
+                                Some(format!(
+                                    "{}: arguments are not valid JSON ({exc})",
+                                    name.as_deref().unwrap_or("None")
+                                )),
+                            ),
+                        }
+                    }
+                    Some(Value::Object(_)) => (call["arguments"].clone(), None),
+                    _ => (json!({}), None),
+                };
+                if result.is_none() {
+                    result = call
+                        .get("invalid")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| invalid_arguments(name.as_deref(), &args));
+                }
+                self.meta_inc("tool_calls", 1);
+                self.journal(
+                    "tool_call",
+                    obj(json!({"tool": name,
+                               "args": json_dumps_py(&args, false)})),
+                );
+                self.observe(
+                    "tool_start",
+                    json!({"name": name, "args": args,
+                    "output": if name.as_deref() == Some("bash") && result.is_none() {
+                        json!(self.out_path(k).to_string_lossy())
+                    } else {
+                        Value::Null
+                    }}),
+                );
+                let result = match result {
+                    Some(result) => result,
+                    None => {
+                        if name.as_deref() == Some("bash") {
+                            let args_obj = obj(args.clone());
+                            match self.tool_bash(&args_obj, k).await {
+                                Ok(result) => result,
+                                Err(AgentError::Cancelled) => return Err(AgentError::Cancelled),
+                                Err(e) => {
+                                    let result = format!("bash: the tool call failed (Error: {e})");
+                                    self.journal(
+                                        "tool_error",
+                                        obj(json!({"tool": "bash",
+                                                   "error": result.chars().take(3000).collect::<String>()})),
+                                    );
+                                    result
+                                }
+                            }
+                        } else {
+                            format!("unknown tool {}", name.as_deref().unwrap_or("None"))
+                        }
+                    }
+                };
+                let call_id = call.get("call_id").cloned().unwrap_or(Value::Null);
+                let item = self.provider_tool_result(&call_id, &result);
+                self.items.push(item);
+                self.observe(
+                    "tool_end",
+                    json!({"name": name, "args": args, "result": result}),
+                );
+            }
+            self.load_transcript_if_edited("mid-turn");
+            self.flush_notes();
+            if self
+                .cfg
+                .get("status_line")
+                .map(|v| truthy(Some(v)))
+                .unwrap_or(true)
+            {
+                let line = self.status_line();
+                self.append_note(&line);
+            }
+            self.save_transcript(true);
+            self.save_meta();
+            let line = self.status_line();
+            self.log(&format!(
+                "{} | {} tool calls | {} items",
+                &line[10.min(line.len())..],
+                calls.len(),
+                self.items.len()
+            ));
+            // A reply cut off by the output limit is not the model's decision to stop.
+            if calls.is_empty() && !incomplete {
+                return Ok((if interactive { "replied" } else { "done" }.into(), reply));
+            }
+        }
+    }
+
+    fn context_full_text(&self) -> String {
+        let window = match self.cfg.get("context_window").filter(|v| truthy(Some(v))) {
+            Some(w) => format!(" of {}", py_commas(py_int(Some(w), 0))),
+            None => String::new(),
+        };
+        format!(
+            "the context no longer fits the model's window{window} tokens (last request: {} tokens before this turn)",
+            py_commas(self.meta_i64("last_context_tokens"))
+        )
+    }
+}
+
+fn which(program: &str) -> Option<String> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if candidate
+                    .metadata()
+                    .map(|m| m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false)
+                {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
+            }
+            #[cfg(not(unix))]
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn signal_of(status: &std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal().unwrap_or(0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        0
+    }
+}
+
+/// Advisory lock per session directory (agent.py `_session_lock`).
+struct SessionLock {
+    #[allow(dead_code)]
+    file: std::fs::File,
+}
+
+impl SessionLock {
+    fn acquire(path: &Path, root: &Path) -> AgentResult<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let name = root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                return Err(AgentError::SessionBusy(format!(
+                    "session {name} is already running in another Freehand process"
+                )));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = root;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::HttpStatusError;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "freehand-agent-test-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn usage() -> Value {
+        json!({"input_tokens": 1000, "output_tokens": 50,
+               "input_tokens_details": {"cached_tokens": 900},
+               "output_tokens_details": {"reasoning_tokens": 10}})
+    }
+
+    fn say(text: &str) -> Value {
+        json!({"status": "completed", "model": "fake", "usage": usage(),
+        "output": [
+            {"type": "reasoning", "id": "r0", "encrypted_content": "enc0"},
+            {"type": "message", "id": "m0", "role": "assistant",
+             "content": [{"type": "output_text", "text": text}]}
+        ]})
+    }
+
+    fn call_bash(id: &str, command: &str) -> Value {
+        json!({"status": "completed", "model": "fake", "usage": usage(),
+        "output": [
+            {"type": "reasoning", "id": "r0", "encrypted_content": "enc0"},
+            {"type": "function_call", "id": "f0", "call_id": id, "name": "bash",
+             "arguments": json!({"command": command, "description": "run it"}).to_string()}
+        ]})
+    }
+
+    type Script = Arc<Mutex<VecDeque<Result<Value, ProviderError>>>>;
+    type Seen = Arc<Mutex<Vec<Value>>>;
+
+    fn scripted(agent: &mut Agent, script: Vec<Result<Value, ProviderError>>) -> (Script, Seen) {
+        let script: Script = Arc::new(Mutex::new(script.into()));
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let (s, seen2) = (script.clone(), seen.clone());
+        agent.send_override = Some(Box::new(move |agent, _token, _kind| {
+            seen2.lock().unwrap().push(json!({
+                "prompt": agent.prompt, "tools": agent.tools, "items": agent.items,
+                "model": agent.cfg.get("model").cloned().unwrap_or(Value::Null)
+            }));
+            s.lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(say("done")))
+        }));
+        (script, seen)
+    }
+
+    fn session(tag: &str, extra_cfg: Value) -> (PathBuf, PathBuf) {
+        let base = temp_dir(tag);
+        let h = base.join("session");
+        let work = base.join("work");
+        std::fs::create_dir_all(&h).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(h.join("prompt.md"), PROMPT_MD).unwrap();
+        std::fs::write(h.join("task.md"), "Create hello.txt containing hello.\n").unwrap();
+        let mut cfg = json!({
+            "api_base": "http://127.0.0.1:9/v1", "model": "fake",
+            "workdir": work.to_string_lossy(), "bash_timeout_s": 20,
+            "api_key_env": null,
+            "pricing_per_token": {"input": 1e-5, "cached_input": 1e-6, "output": 5e-5}
+        });
+        if let (Value::Object(cfg), Value::Object(extra)) = (&mut cfg, extra_cfg) {
+            cfg.extend(extra);
+        }
+        std::fs::write(h.join("config.json"), cfg.to_string()).unwrap();
+        (h, work)
+    }
+
+    fn agent_at(h: &Path) -> Agent {
+        let mut agent = Agent::new(h.to_path_buf());
+        agent.log_to_stderr = false;
+        agent.retry_delay_scale = 0.0;
+        agent
+    }
+
+    fn transcript(h: &Path) -> Vec<Value> {
+        let data: Value =
+            serde_json::from_str(&std::fs::read_to_string(h.join("transcript.json")).unwrap())
+                .unwrap();
+        data["items"].as_array().unwrap().clone()
+    }
+
+    fn meta(h: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(h.join(".state").join("meta.json")).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn truncate_middle_keeps_head_and_tail() {
+        let s = truncate_middle(
+            &("a".repeat(100) + &"b".repeat(100)),
+            50,
+            Some("/x/out.txt"),
+        );
+        assert!(s.starts_with(&"a".repeat(25)) && s.ends_with(&"b".repeat(25)));
+        assert!(s.contains("150 chars truncated; full output: /x/out.txt"));
+        assert_eq!(truncate_middle("short", 50, None), "short");
+    }
+
+    #[test]
+    fn tool_specs_name_the_user_and_require_a_description() {
+        let specs = tool_specs("root");
+        assert_eq!(specs[0]["name"], "bash");
+        assert!(specs[0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("as root in the workdir"));
+        assert_eq!(
+            specs[0]["parameters"]["required"],
+            json!(["command", "description"])
+        );
+        assert!(
+            specs[0]["parameters"]["properties"]["description"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("Required: a clear, concise description")
+        );
+    }
+
+    #[test]
+    fn gateway_model_names_get_the_builtin_price() {
+        assert_eq!(base_model(Some(&json!("gw-gpt-6-astra"))), "gpt-6-astra");
+        assert_eq!(
+            base_model(Some(&json!("my-gateway-claude-opus-5-5"))),
+            "claude-opus-5-5"
+        );
+        assert_eq!(base_model(Some(&json!("gpt-6.1-sol"))), "gpt-6.1-sol");
+        assert_eq!(base_model(Some(&json!("mystery"))), "mystery");
+        assert_eq!(
+            base_model(Some(&json!("deepseek/deepseek-reasoner"))),
+            "deepseek-reasoner"
+        );
+    }
+
+    #[tokio::test]
+    async fn loop_runs_bash_then_finishes_and_carries_reasoning() {
+        let (h, work) = session("loop", json!({}));
+        let mut agent = agent_at(&h);
+        let (_script, seen) = scripted(
+            &mut agent,
+            vec![
+                Ok(call_bash(
+                    "c1",
+                    "echo hello > hello.txt && cat hello.txt && ls",
+                )),
+                Ok(say("hello.txt written")),
+            ],
+        );
+        assert_eq!(agent.run().await.unwrap(), 0);
+        assert_eq!(
+            std::fs::read_to_string(work.join("hello.txt")).unwrap(),
+            "hello\n"
+        );
+        let items = transcript(&h);
+        assert_eq!(items[0]["role"], "user");
+        assert!(items.iter().any(|i| i["type"] == "reasoning"));
+        assert!(items.iter().any(|i| i["type"] == "function_call"));
+        let out = items
+            .iter()
+            .find(|i| i["type"] == "function_call_output")
+            .unwrap();
+        assert!(out["output"].as_str().unwrap().contains("hello"));
+        assert!(out["output"].as_str().unwrap().contains("[exit 0"));
+        let status: Vec<&str> = items
+            .iter()
+            .filter(|i| i["role"] == "developer")
+            .filter_map(|i| i["content"][0]["text"].as_str())
+            .filter(|t| t.contains("[harness] turn 1"))
+            .collect();
+        assert!(status[0].contains("context 1,000 tokens"), "{}", status[0]);
+        assert!(status[0].contains("$0.0"), "{}", status[0]);
+        // The prompt names the real transcript path and the image part for this API.
+        let seen = seen.lock().unwrap();
+        let prompt = seen[0]["prompt"].as_str().unwrap();
+        assert!(!prompt.contains("{transcript_path}") && !prompt.contains("{image_part}"));
+        assert!(prompt.contains(&format!(
+            "Your editable context is stored in {}.",
+            h.join("transcript.json").display()
+        )));
+        assert!(prompt.contains("add it as an input_image part to"));
+        assert_eq!(seen[0]["tools"][0]["name"], "bash");
+        let m = meta(&h);
+        assert_eq!(m["status"], "done");
+        assert_eq!(m["turn"], 2);
+        assert_eq!(m["model_calls"], 2);
+        assert_eq!(m["bash_calls"], 1);
+        assert_eq!(m["finish_summary"], "hello.txt written");
+        assert_eq!(m["version"], VERSION);
+        assert_eq!(m["cost_known"], true);
+        assert!(h.join("log").join("result.md").exists());
+        assert!(h.join("log").join("journal.jsonl").exists());
+    }
+
+    #[tokio::test]
+    async fn max_turns_limits_each_run_and_each_submission() {
+        let (h, _work) = session("maxturns", json!({"max_turns": 2}));
+        let mut agent = agent_at(&h);
+        scripted(
+            &mut agent,
+            vec![
+                Ok(call_bash("c1", "true")),
+                Ok(call_bash("c2", "true")),
+                Ok(call_bash("c3", "true")),
+                Ok(call_bash("c4", "true")),
+                Ok(say("done")),
+            ],
+        );
+        agent.start().unwrap();
+        for total in [2, 4] {
+            assert_eq!(
+                agent.submit("keep going", vec![], true).await.unwrap(),
+                ("stopped_max_turns".into(), "max_turns=2 reached".into())
+            );
+            assert_eq!(meta(&h)["turn"], total);
+            assert_eq!(meta(&h)["model_calls"], total);
+        }
+        assert_eq!(
+            agent.submit("finish", vec![], true).await.unwrap(),
+            ("replied".into(), "done".into())
+        );
+        assert_eq!(meta(&h)["status"], "idle");
+    }
+
+    #[tokio::test]
+    async fn unknown_model_shows_no_cost() {
+        let (h, _work) = session("nocost", json!({"pricing_per_token": null}));
+        let mut agent = agent_at(&h);
+        scripted(&mut agent, vec![Ok(call_bash("c1", "true")), Ok(say("ok"))]);
+        assert_eq!(agent.run().await.unwrap(), 0);
+        let items = transcript(&h);
+        let status = items
+            .iter()
+            .filter(|i| i["role"] == "developer")
+            .filter_map(|i| i["content"][0]["text"].as_str())
+            .find(|t| t.contains("[harness] turn 1"))
+            .unwrap();
+        assert!(!status.contains('$'), "{status}");
+        assert_eq!(meta(&h)["cost_known"], false);
+        assert_eq!(meta(&h)["cost_usd"], 0.0);
+    }
+
+    #[tokio::test]
+    async fn bash_timeout_kills_the_process_group() {
+        let (h, work) = session("timeout", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let args = obj(json!({"command": "sleep 30 & echo $! > pid.txt; wait",
+                              "timeout_s": 1, "description": "sleep"}));
+        let out = agent.tool_bash(&args, 1).await.unwrap();
+        assert!(out.contains("[killed after 1s timeout]"), "{out}");
+        let pid: i32 = std::fs::read_to_string(work.join("pid.txt"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(!alive, "sleep process {pid} survived the timeout kill");
+        // The full output is on disk with the command header.
+        let saved = std::fs::read_to_string(agent.out_path(1)).unwrap();
+        assert!(saved.starts_with("$ sleep 30"));
+    }
+
+    #[tokio::test]
+    async fn bash_output_truncates_in_the_middle_and_saves_the_full_text() {
+        let (h, _work) = session("truncate", json!({"tool_output_max_chars": 100}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let args = obj(json!({"command": "python3 -c \"print('x'*500)\"",
+                              "description": "print"}));
+        let out = agent.tool_bash(&args, 1).await.unwrap();
+        assert!(out.contains("chars truncated; full output:"), "{out}");
+        assert!(out.contains("[exit 0"), "{out}");
+        let saved = std::fs::read_to_string(agent.out_path(1)).unwrap();
+        assert!(saved.contains(&"x".repeat(500)));
+    }
+
+    #[tokio::test]
+    async fn invalid_and_unknown_tool_calls_answer_the_model() {
+        let (h, _work) = session("badcall", json!({}));
+        let mut agent = agent_at(&h);
+        let bad_args = json!({"status": "completed", "model": "fake", "usage": usage(),
+            "output": [{"type": "function_call", "call_id": "c1", "name": "bash",
+                        "arguments": "{\"timeout_s\": 5}"}]});
+        let unknown = json!({"status": "completed", "model": "fake", "usage": usage(),
+            "output": [{"type": "function_call", "call_id": "c2", "name": "view_image",
+                        "arguments": "{}"}]});
+        scripted(&mut agent, vec![Ok(bad_args), Ok(unknown), Ok(say("ok"))]);
+        assert_eq!(agent.run().await.unwrap(), 0);
+        let items = transcript(&h);
+        let outputs: Vec<&str> = items
+            .iter()
+            .filter(|i| i["type"] == "function_call_output")
+            .filter_map(|i| i["output"].as_str())
+            .collect();
+        assert!(
+            outputs[0].contains("missing or invalid argument(s) command"),
+            "{outputs:?}"
+        );
+        assert_eq!(outputs[1], "unknown tool view_image");
+        assert_eq!(meta(&h)["bash_calls"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_reply_cut_off_by_the_output_limit_does_not_end_the_run() {
+        let (h, _work) = session("incomplete", json!({}));
+        let mut agent = agent_at(&h);
+        let mut cut = say("partial");
+        cut["status"] = json!("incomplete");
+        cut["incomplete_details"] = json!({"reason": "max_output_tokens"});
+        scripted(&mut agent, vec![Ok(cut), Ok(say("finished"))]);
+        assert_eq!(agent.run().await.unwrap(), 0);
+        assert_eq!(meta(&h)["finish_summary"], "finished");
+        assert!(transcript(&h).iter().any(|i| {
+            i["content"][0]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("the model response was cut off"))
+        }));
+    }
+
+    #[tokio::test]
+    async fn empty_replies_retry_then_give_up() {
+        let (h, _work) = session("empty", json!({}));
+        let mut agent = agent_at(&h);
+        let empty = json!({"status": "completed", "model": "fake", "usage": usage(),
+                           "output": []});
+        scripted(
+            &mut agent,
+            vec![Ok(empty.clone()), Ok(empty.clone()), Ok(empty)],
+        );
+        agent.start().unwrap();
+        let (status, summary) = agent.submit("hi", vec![], true).await.unwrap();
+        assert_eq!(status, "error");
+        assert!(summary.contains("3 consecutive responses"), "{summary}");
+        assert_eq!(meta(&h)["model_calls"], 3);
+    }
+
+    #[tokio::test]
+    async fn http_500_and_stream_failure_retry_with_backoff() {
+        let (h, _work) = session("retry", json!({}));
+        let mut agent = agent_at(&h);
+        scripted(
+            &mut agent,
+            vec![
+                Err(ProviderError::HttpStatus(HttpStatusError {
+                    status: 500,
+                    body: "{\"error\": {\"message\": \"boom\"}}".into(),
+                    retry_after: Some(0.0),
+                })),
+                Err(ProviderError::StreamFailure(providers::StreamFailure::new(
+                    Some("server_overloaded".into()),
+                    "{\"error\": {\"message\": \"busy\"}}".into(),
+                    Some(0.0),
+                ))),
+                Ok(say("recovered")),
+            ],
+        );
+        agent.start().unwrap();
+        assert_eq!(
+            agent.submit("hi", vec![], true).await.unwrap(),
+            ("replied".into(), "recovered".into())
+        );
+        assert_eq!(meta(&h)["throttle_waits"], 1);
+    }
+
+    #[tokio::test]
+    async fn non_retryable_error_ends_the_turn_with_failure_text() {
+        let (h, _work) = session("autherr", json!({}));
+        let mut agent = agent_at(&h);
+        scripted(
+            &mut agent,
+            vec![Err(ProviderError::HttpStatus(HttpStatusError {
+                status: 401,
+                body: "{\"error\": {\"code\": \"invalid_api_key\", \"message\": \"bad key\"}}"
+                    .into(),
+                retry_after: None,
+            }))],
+        );
+        agent.start().unwrap();
+        let (status, summary) = agent.submit("hi", vec![], true).await.unwrap();
+        assert_eq!(status, "error");
+        assert!(summary.contains("HTTP 401"), "{summary}");
+        assert!(summary.contains("bad key"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn edited_transcript_is_adopted_and_invalid_json_keeps_the_previous() {
+        let (h, _work) = session("edit", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = vec![agent.provider_user(vec![json!({
+            "type": "input_text", "text": "original"
+        })])];
+        agent.save_transcript(true);
+        std::fs::write(h.join("transcript.json"), "not json").unwrap();
+        agent.load_transcript_if_edited("before the call");
+        assert_eq!(agent.items.len(), 1);
+        assert!(agent.notes[0].contains("could not be loaded"));
+        agent.notes.clear();
+        let edited = json!({"items": [
+            {"type": "message", "role": "user",
+             "content": [{"type": "input_text", "text": "edited"}]}
+        ]});
+        std::fs::write(h.join("transcript.json"), edited.to_string()).unwrap();
+        agent.load_transcript_if_edited("before the call");
+        assert_eq!(agent.items[0]["content"][0]["text"], "edited");
+        assert!(agent.edited_pending);
+        assert!(agent.notes[0].contains("loaded your edited transcript.json (1 -> 1 items)"));
+    }
+
+    #[tokio::test]
+    async fn tool_calls_without_a_result_are_repaired_on_resume() {
+        let (h, _work) = session("repair", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = vec![
+            agent.provider_user(vec![json!({"type": "input_text", "text": "hi"})]),
+            json!({"type": "function_call", "call_id": "c1", "name": "bash",
+                   "arguments": "{\"command\": \"true\"}"}),
+        ];
+        agent.save_transcript(true);
+        agent.save_meta();
+        let mut resumed = agent_at(&h);
+        assert!(resumed.start().unwrap());
+        assert!(resumed
+            .items
+            .iter()
+            .any(|i| { i["type"] == "function_call_output" && i["output"] == NO_RESULT }));
+    }
+
+    #[tokio::test]
+    async fn compaction_summarizes_and_keeps_recent_items() {
+        let (h, _work) = session(
+            "compact",
+            json!({"compaction": {"enabled": true, "threshold_tokens": 10,
+                                  "keep_recent_tokens": 5}}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = vec![
+            agent.provider_user(vec![json!({
+                "type": "input_text", "text": "old task ".repeat(50)
+            })]),
+            json!({"type": "message", "role": "assistant",
+                   "content": [{"type": "output_text", "text": "old answer ".repeat(50)}]}),
+            agent.provider_user(vec![json!({
+                "type": "input_text", "text": "recent question"
+            })]),
+        ];
+        agent.save_transcript(true);
+        let (_script, seen) = scripted(&mut agent, vec![Ok(say("the summary"))]);
+        assert!(agent.compact_context(false).await.unwrap());
+        assert!(agent.items[0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(compaction::PREFIX));
+        assert!(agent.items[0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("the summary"));
+        assert!(agent
+            .items
+            .iter()
+            .any(|i| { i["content"][0]["text"].as_str() == Some("recent question") }));
+        // The summary request ran with no tools and the summarizer system prompt.
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0]["tools"], json!([]));
+        assert_eq!(seen[0]["prompt"], compaction::SYSTEM);
+        let outputs: Vec<_> = std::fs::read_dir(h.join("log").join("outputs"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(outputs
+            .iter()
+            .any(|e| e.file_name().to_string_lossy().starts_with("compaction-")));
+    }
+
+    #[test]
+    fn queue_unqueue_and_pending_keep_images_paired() {
+        let (h, _work) = session("inbox", json!({}));
+        let agent = agent_at(&h);
+        agent.queue_message("one", vec![]);
+        agent.queue_message("two", vec![json!({"type": "input_image"})]);
+        assert!(agent.unqueue("one"));
+        assert!(!agent.unqueue("missing"));
+        let pending = agent.take_pending(None);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, "two");
+        assert_eq!(pending[0].1.len(), 1);
+    }
+
+    #[test]
+    fn viewed_images_and_estimate_count_images_not_bytes() {
+        let before = vec![json!({"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": "look"}]})];
+        let after = vec![json!({"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": "look"},
+                        {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}]})];
+        let viewed = viewed_images(&before, &after).unwrap();
+        assert_eq!(viewed.len(), 1);
+        assert!(viewed_images(&after, &before).is_none());
+        let (est, bi, ai) = estimate_tokens(1000, &before, &after);
+        assert_eq!((bi, ai), (0, 1));
+        assert!(est.unwrap() > 1000);
+    }
+
+    #[test]
+    fn invalid_config_keeps_previous_settings_and_notes_it() {
+        let (h, _work) = session("badcfg", json!({}));
+        std::fs::write(h.join("config.json"), "{oops").unwrap();
+        let mut agent = agent_at(&h);
+        agent.load_config();
+        assert_eq!(agent.cfg["model"], "gpt-6-astra");
+        assert!(agent.notes[0].contains("config.json is not valid JSON"));
+    }
+
+    #[test]
+    fn error_detail_and_failure_text_read_service_bodies() {
+        assert_eq!(
+            error_detail("{\"error\": {\"message\": \"quota gone\"}}"),
+            "quota gone"
+        );
+        assert_eq!(
+            error_detail("<html><head><title>502 Bad Gateway</title></head>"),
+            "502 Bad Gateway"
+        );
+        assert!(image_input_error("invalid_image: bad data"));
+        assert!(unpaired_in("No tool output found for function call call_1"));
+    }
+}

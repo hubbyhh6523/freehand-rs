@@ -1,0 +1,46 @@
+[package]
+name = "freehand"
+version = "0.1.5"
+edition = "2021"
+license = "MIT"
+description = "Rust rewrite of microsoft/FreeHand (parity port, see REWRITE.md)"
+
+[[bin]]
+name = "freehand"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+futures-util = "0.3"
+tokio-util = "0.7"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+tokio-rustls = "0.26"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+webpki-roots = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+thiserror = "2"
+tracing = "0.1"
+sha2 = "0.10"
+base64 = "0.22"
+ring = "0.17"
+rust-embed = { version = "8", features = ["debug-embed"] }
+rusqlite = { version = "0.32", default-features = false, features = ["bundled"] }
+ratatui = "0.30.2"
+crossterm = "0.29.0"
+unicode-width = "0.2.3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+portable-pty = "0.9"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[target.'cfg(unix)'.dev-dependencies]
+portable-pty = "0.9"
