@@ -1226,7 +1226,7 @@ fn py_str_or_empty(v: Option<&Value>) -> String {
 }
 
 /// `str(value)` where a missing key takes *default* and None stays "None".
-fn py_str_always(v: Option<&Value>, default: &str) -> String {
+pub(crate) fn py_str_always(v: Option<&Value>, default: &str) -> String {
     match v {
         None => default.to_string(),
         Some(Value::Null) => "None".to_string(),

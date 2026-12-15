@@ -13,7 +13,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -3534,6 +3534,323 @@ impl SubagentSlots {
         *self.running.lock().unwrap() -= 1;
         self.freed.notify_all();
     }
+}
+
+pub fn clip(text: &str, limit: usize) -> String {
+    // Count and cut by char_indices; no Vec<char> copy of the whole text.
+    let count = text.bytes().filter(|b| b & 0xC0 != 0x80).count();
+    if count <= limit {
+        return text.to_string();
+    }
+    let half = limit / 2;
+    let head = text.char_indices().nth(half).map_or(text.len(), |(i, _)| i);
+    let tail = match half {
+        0 => text.len(),
+        _ => text
+            .char_indices()
+            .rev()
+            .nth(half - 1)
+            .map_or(0, |(i, _)| i),
+    };
+    format!(
+        "{}\n… {} characters …\n{}",
+        &text[..head],
+        thousands(count - limit),
+        &text[tail..]
+    )
+}
+
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Accumulates `clip(text.trim_end_matches('\n'), limit)` while text
+/// streams past, materializing only the first *limit* chars and the
+/// last limit/2..=limit chars. Trailing newlines stay pending
+/// until non-newline text commits them.
+struct ClipSink {
+    limit: usize,
+    head: String,
+    tail: String,
+    tail_chars: usize,
+    total: usize,
+    pending: usize,
+}
+
+impl ClipSink {
+    fn new(limit: usize) -> Self {
+        ClipSink {
+            limit,
+            head: String::new(),
+            tail: String::new(),
+            tail_chars: 0,
+            total: 0,
+            pending: 0,
+        }
+    }
+
+    fn feed(&mut self, s: &str) {
+        let body = s.trim_end_matches('\n');
+        if !body.is_empty() {
+            if self.pending > 0 {
+                let pending = std::mem::take(&mut self.pending);
+                self.commit_run(pending);
+            }
+            self.commit(body);
+        }
+        self.pending += s.len() - body.len();
+    }
+
+    fn commit(&mut self, s: &str) {
+        let chars = s.bytes().filter(|b| b & 0xC0 != 0x80).count();
+        if self.total < self.limit {
+            let take = (self.limit - self.total).min(chars);
+            let end = s.char_indices().nth(take).map_or(s.len(), |(i, _)| i);
+            self.head.push_str(&s[..end]);
+        }
+        self.tail.push_str(s);
+        self.tail_chars += chars;
+        self.total += chars;
+        self.trim_tail();
+    }
+
+    fn commit_run(&mut self, n: usize) {
+        // A run of newlines between body text.
+        if self.total < self.limit {
+            let take = (self.limit - self.total).min(n);
+            self.head.extend(std::iter::repeat_n('\n', take));
+        }
+        self.tail
+            .extend(std::iter::repeat_n('\n', n.min(self.limit)));
+        self.tail_chars += n.min(self.limit);
+        self.total += n;
+        self.trim_tail();
+    }
+
+    fn trim_tail(&mut self) {
+        if self.tail_chars > self.limit {
+            let at = self
+                .tail
+                .char_indices()
+                .nth(self.tail_chars - self.limit / 2)
+                .map_or(self.tail.len(), |(i, _)| i);
+            self.tail.drain(..at);
+            self.tail_chars = self.limit / 2;
+        }
+    }
+
+    fn finish(self) -> String {
+        if self.total <= self.limit {
+            return self.head;
+        }
+        let half = self.limit / 2;
+        let head = self
+            .head
+            .char_indices()
+            .nth(half)
+            .map_or(self.head.len(), |(i, _)| i);
+        let tail = self
+            .tail
+            .char_indices()
+            .nth(self.tail_chars - half)
+            .map_or(0, |(i, _)| i);
+        format!(
+            "{}\n… {} characters …\n{}",
+            &self.head[..head],
+            thousands(self.total - self.limit),
+            &self.tail[tail..]
+        )
+    }
+}
+
+/// The first-line strip of `export::bash_output` as a streaming state
+/// machine: match "$ {command}\n" if there is a command, else (or on a
+/// mismatch, replaying what matched) drop through the first newline; a
+/// text with no newline is kept whole, so the first line accumulates
+/// speculatively in the sink until a newline discards it.
+struct BashClip {
+    prefix: Option<String>,
+    phase: BashPhase,
+    sink: ClipSink,
+}
+
+enum BashPhase {
+    Match(usize),
+    FirstLine,
+    Keep,
+}
+
+impl BashClip {
+    fn new(command: Option<&str>, limit: usize) -> Self {
+        match command {
+            Some(command) => BashClip {
+                prefix: Some(format!("$ {command}\n")),
+                phase: BashPhase::Match(0),
+                sink: ClipSink::new(limit),
+            },
+            None => BashClip {
+                prefix: None,
+                phase: BashPhase::FirstLine,
+                sink: ClipSink::new(limit),
+            },
+        }
+    }
+
+    fn feed(&mut self, mut s: &str) {
+        loop {
+            match self.phase {
+                BashPhase::Keep => {
+                    self.sink.feed(s);
+                    return;
+                }
+                BashPhase::FirstLine => match s.find('\n') {
+                    Some(at) => {
+                        self.sink = ClipSink::new(self.sink.limit);
+                        self.phase = BashPhase::Keep;
+                        s = &s[at + 1..];
+                    }
+                    None => {
+                        self.sink.feed(s);
+                        return;
+                    }
+                },
+                BashPhase::Match(at) => {
+                    let prefix = self.prefix.as_deref().unwrap_or_default();
+                    let want = &prefix[at..];
+                    let mut matched = 0;
+                    for (a, b) in s.chars().zip(want.chars()) {
+                        if a != b {
+                            break;
+                        }
+                        matched += a.len_utf8();
+                    }
+                    if matched == want.len() {
+                        self.phase = BashPhase::Keep;
+                        s = &s[matched..];
+                    } else if matched == s.len() {
+                        self.phase = BashPhase::Match(at + matched);
+                        return;
+                    } else {
+                        let bad = s[matched..].chars().next().unwrap_or_default();
+                        let replay = format!("{}{bad}", &prefix[..at + matched]);
+                        let rest = &s[matched + bad.len_utf8()..];
+                        self.phase = BashPhase::FirstLine;
+                        self.feed(&replay);
+                        self.feed(rest);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> String {
+        if let BashPhase::Match(at) = self.phase {
+            let replay = self.prefix.as_deref().unwrap_or_default()[..at].to_string();
+            self.phase = BashPhase::FirstLine;
+            self.feed(&replay);
+        }
+        self.sink.finish()
+    }
+}
+
+/// `clip(bash_output(...).trim_end_matches('\n'), limit)` for one
+/// output file, reading it bounded: at most *small* bytes are held whole,
+/// larger files stream through BashClip in 64 KB chunks with the lossy
+/// UTF-8 conversion carried across chunk boundaries exactly as
+/// `String::from_utf8_lossy` segments the whole file.
+pub(crate) fn bash_output_clipped_at(
+    path: &str,
+    command: Option<&str>,
+    small: u64,
+    limit: usize,
+) -> String {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    // Size the first read from fstat, as fs::read does; take().read_to_end
+    // probed and regrew the buffer for every one of tens of thousands of
+    // small output files.
+    let len = file
+        .metadata()
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len());
+    let mut first = vec![0; len.map_or(small + 1, |len| len.min(small + 1)) as usize];
+    let mut filled = 0;
+    while filled < first.len() {
+        match file.read(&mut first[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => return String::new(),
+        }
+    }
+    first.truncate(filled);
+    if len.is_none() && (first.len() as u64) > small {
+        // Not a regular file and larger than the small bound: the bytes
+        // already read are the first streaming chunk.
+    } else if (first.len() as u64) <= small {
+        let text = String::from_utf8_lossy(&first);
+        let rest = match command.and_then(|c| text.strip_prefix(&format!("$ {c}\n"))) {
+            Some(rest) => rest,
+            None => match text.split_once('\n') {
+                Some((_, rest)) => rest,
+                None => &text,
+            },
+        };
+        return clip(rest.trim_end_matches('\n'), limit);
+    }
+    let mut machine = BashClip::new(command, limit);
+    let mut carry: Vec<u8> = Vec::new();
+    let mut chunk = first;
+    loop {
+        let mut buf = std::mem::take(&mut carry);
+        buf.extend_from_slice(&chunk);
+        let mut rest = &buf[..];
+        while !rest.is_empty() {
+            match std::str::from_utf8(rest) {
+                Ok(s) => {
+                    machine.feed(s);
+                    break;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        machine.feed(std::str::from_utf8(&rest[..valid]).unwrap_or_default());
+                    }
+                    match e.error_len() {
+                        Some(n) => {
+                            machine.feed("\u{fffd}");
+                            rest = &rest[valid + n..];
+                        }
+                        None => {
+                            carry = rest[valid..].to_vec();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        chunk.clear();
+        chunk.resize(65_536, 0);
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => chunk.truncate(n),
+            Err(_) => return String::new(),
+        }
+    }
+    if !carry.is_empty() {
+        machine.feed("\u{fffd}");
+    }
+    machine.finish()
 }
 
 impl Agent {

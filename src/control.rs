@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
-use crate::agent::{self, Agent, AgentError, Shared};
+use crate::agent::{self, clip, Agent, AgentError, Shared};
 use crate::mcp::truthy;
 
 /// Python `str(value or "")`: a missing or null value is empty, as the original's
@@ -67,31 +67,6 @@ impl std::fmt::Display for ControlError {
 }
 
 impl std::error::Error for ControlError {}
-
-pub fn clip(text: &str, limit: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= limit {
-        return text.to_string();
-    }
-    let head: String = chars[..limit / 2].iter().collect();
-    let tail: String = chars[chars.len() - limit / 2..].iter().collect();
-    format!(
-        "{head}\n… {} characters …\n{tail}",
-        thousands(chars.len() - limit)
-    )
-}
-
-fn thousands(n: usize) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
 
 pub fn edit_event(data: &Map<String, Value>, you: bool) -> Map<String, Value> {
     if truthy(data.get("viewed")) {
@@ -191,6 +166,8 @@ pub(crate) fn history_each(d: &Path, emit: &mut dyn FnMut(Map<String, Value>)) {
             }
         }
     }
+    // Consuming iteration: timeline entries drop as they are transformed,
+    // instead of staying resident beside the growing reply buffer.
     for e in export::timeline_events(events, &mut known) {
         let Some(e) = e.as_object() else { continue };
         let kind = e.get("kind").and_then(Value::as_str).unwrap_or_default();
@@ -287,10 +264,21 @@ pub(crate) fn history_each(d: &Path, emit: &mut dyn FnMut(Map<String, Value>)) {
                         let took = format!("{:.1}s", py_float(result.get("duration_s")));
                         let ok =
                             py_int(result.get("exit_code")) == 0 && !truthy(result.get("killed"));
-                        let output = export::bash_output(&Value::Object(e.clone()));
+                        // Bounded read, on demand: prefetching outputs in
+                        // parallel batches measured slower on this CPU
+                        // quota and raised the peak by ~22 MB, so each
+                        // output is read where it is consumed.
+                        let command = e
+                            .get("args")
+                            .and_then(Value::as_object)
+                            .and_then(|a| a.get("command"))
+                            .and_then(Value::as_str);
+                        let path = export::py_str_always(result.get("output"), "None");
                         entry.insert(
                             "output".into(),
-                            json!(clip(output.trim_end_matches('\n'), OUTPUT_MAX)),
+                            json!(agent::bash_output_clipped_at(
+                                &path, command, 65_536, OUTPUT_MAX
+                            )),
                         );
                         entry.insert("ok".into(), json!(ok));
                         entry.insert(
@@ -3228,6 +3216,109 @@ mod tests {
         let retrying = doing(&obj(json!({"type": "retry"})), Some(&command)).unwrap();
         assert_eq!(retrying["kind"], json!("retrying"));
         assert_eq!(retrying["label"], json!("List files"));
+    }
+
+    #[test]
+    fn clip_boundaries_and_bash_output_clipped_match_the_old_path() {
+        assert_eq!(clip(&"é".repeat(10), 10), "é".repeat(10));
+        assert_eq!(
+            clip(&"é".repeat(11), 10),
+            format!("{}\n… 1 characters …\n{}", "é".repeat(5), "é".repeat(5))
+        );
+        assert_eq!(clip("abcdefghij", 5), "ab\n… 5 characters …\nij");
+        assert_eq!(clip("", 0), "");
+        assert_eq!(clip("abc", 0), "\n… 3 characters …\n");
+        assert_eq!(clip("abc", 2), "a\n… 1 characters …\nc");
+        // The bounded reader must equal clip(trim(bash_output(entry))) at
+        // every size threshold, streaming included (small = 0/7).
+        let root = temp_root("bashclip");
+        let file = root.join("out.txt");
+        let path = file.to_string_lossy().into_owned();
+        let mut random: Vec<u8> = Vec::new();
+        let mut seed = 0x2545_u32;
+        for _ in 0..70_000 {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            random.push(
+                b"ab\n\xff\xc3\xa9\xe4\xb8\xad\xf0\x9f\x99\x82\xe2\x82"[(seed >> 16) as usize % 15],
+            );
+        }
+        let cases: Vec<(Vec<u8>, Option<&str>)> = vec![
+            (b"$ ls\nhello\nworld\n".to_vec(), Some("ls")),
+            (b"first\nrest\n\n\n".to_vec(), None),
+            (b"no newline at all".to_vec(), None),
+            (b"no newline".to_vec(), Some("x")),
+            (b"$ a\nb\nrest\n".to_vec(), Some("a\nb")),
+            (b"$ a\nbX\nrest\n".to_vec(), Some("a\nb")),
+            (b"$ a".to_vec(), Some("abc")),
+            (b"$ abc\n".to_vec(), Some("abc")),
+            (Vec::new(), Some("x")),
+            (b"\n\n\n".to_vec(), None),
+            (
+                format!("$ c\n{}\n", "x".repeat(OUTPUT_MAX)).into_bytes(),
+                Some("c"),
+            ),
+            (
+                format!("$ c\n{}", "x".repeat(OUTPUT_MAX + 1)).into_bytes(),
+                Some("c"),
+            ),
+            (
+                format!(
+                    "$ c\n{}{}{}",
+                    "a".repeat(10_000),
+                    "b".repeat(5_000),
+                    "c".repeat(10_000)
+                )
+                .into_bytes(),
+                Some("c"),
+            ),
+            (
+                format!("$ c\n{}", "é".repeat(OUTPUT_MAX + 1)).into_bytes(),
+                Some("c"),
+            ),
+            (
+                format!("$ c\n{}{}", "中".repeat(10_000), "😀".repeat(10_001)).into_bytes(),
+                Some("c"),
+            ),
+            (
+                b"$ c\n\xff\xfe hello \xe2\x82 world \xf0\x9f\x99 end\n".to_vec(),
+                Some("c"),
+            ),
+            (
+                format!(
+                    "$ c\n{}{}y{}",
+                    "x".repeat(21_000),
+                    "\n".repeat(5_000),
+                    "\n".repeat(3_000)
+                )
+                .into_bytes(),
+                Some("c"),
+            ),
+            ("z".repeat(30_000).into_bytes(), None),
+            (format!("{}\nrest", "z".repeat(30_000)).into_bytes(), None),
+            (random, Some("c")),
+        ];
+        for (bytes, command) in &cases {
+            std::fs::write(&file, bytes).unwrap();
+            let entry = json!({"args": {"command": command},
+                               "result": {"output": path}});
+            let expected = clip(
+                export::bash_output(&entry).trim_end_matches('\n'),
+                OUTPUT_MAX,
+            );
+            for small in [0, 7, 65_536] {
+                assert_eq!(
+                    agent::bash_output_clipped_at(&path, *command, small, OUTPUT_MAX),
+                    expected,
+                    "small={small} command={command:?} len={}",
+                    bytes.len()
+                );
+            }
+        }
+        assert_eq!(
+            agent::bash_output_clipped_at("/nonexistent/out.txt", Some("x"), 0, OUTPUT_MAX),
+            ""
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
