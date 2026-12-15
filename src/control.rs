@@ -150,6 +150,21 @@ fn now_s() -> f64 {
 /// each happened, where the journal says: how long a turn took is read from it.
 pub fn history(d: &Path) -> Vec<Map<String, Value>> {
     let mut out: Vec<Map<String, Value>> = Vec::new();
+    history_each(d, &mut |entry| out.push(entry));
+    out
+}
+
+pub(crate) fn history_each(d: &Path, emit: &mut dyn FnMut(Map<String, Value>)) {
+    // One entry is held back: an interrupt marks the previous assistant
+    // entry "cut", so it cannot be emitted before the next entry is known.
+    let mut pending: Option<Map<String, Value>> = None;
+    macro_rules! push {
+        ($entry:expr) => {
+            if let Some(prev) = pending.replace($entry) {
+                emit(prev);
+            }
+        };
+    }
     let mut asked = 0i64;
     // the images sent with each message, stored in order: matched to the messages by when
     // they were sent (a rewound message keeps its images in the folder, so counting the
@@ -196,19 +211,19 @@ pub fn history(d: &Path) -> Vec<Map<String, Value>> {
                     entry.insert("n".into(), json!(asked)); // which of the person's messages this is: what a rewind names
                     asked += 1;
                 }
-                out.push(entry);
+                push!(entry);
             }
-            "shared" => out.push(obj(json!({
+            "shared" => push!(obj(json!({
                 "type": "shared",
                 "text": clip(e.get("text").and_then(Value::as_str).unwrap_or_default(), OUTPUT_MAX),
             }))),
-            "assistant" => out.push(obj(json!({
+            "assistant" => push!(obj(json!({
                 "type": "assistant", "text": get("text"), "at": get("ts"),
             }))),
-            "reasoning" => out.push(obj(json!({
+            "reasoning" => push!(obj(json!({
                 "type": "thought", "text": get("text"), "at": get("ts"),
             }))),
-            "finish" => out.push(obj(json!({
+            "finish" => push!(obj(json!({
                 "type": "finish", "summary": get("summary"), "at": get("ts"),
             }))),
             "edit" => {
@@ -224,27 +239,27 @@ pub fn history(d: &Path) -> Vec<Map<String, Value>> {
                 ] {
                     data.insert(key.into(), get(key));
                 }
-                out.push(edit_event(&data, truthy(e.get("you"))));
+                push!(edit_event(&data, truthy(e.get("you"))));
             }
-            "compaction" | "compaction_failed" => out.push(obj(json!({
+            "compaction" | "compaction_failed" => push!(obj(json!({
                 "type": "compaction", "note": ui::compaction_note(e),
             }))),
             "interrupt" => {
-                if let Some(last) = out.last_mut() {
+                if let Some(last) = pending.as_mut() {
                     if last.get("type").and_then(Value::as_str) == Some("assistant") {
                         last.insert("cut".into(), json!(true)); // what the model was writing when it was stopped
                     }
                 }
-                out.push(obj(json!({"type": "interrupt", "at": get("ts")})));
+                push!(obj(json!({"type": "interrupt", "at": get("ts")})));
             }
-            "refusal" => out.push(obj(json!({
+            "refusal" => push!(obj(json!({
                 "type": "turn_end", "status": "stopped_refusal", "summary": "",
             }))),
-            "turn_end" => out.push(obj(json!({
+            "turn_end" => push!(obj(json!({
                 "type": "turn_end", "status": get("status"),
                 "summary": get("summary"), "at": get("ts"),
             }))),
-            "changes" => out.push(obj(json!({
+            "changes" => push!(obj(json!({
                 "type": "changes", "files": get("files"),
                 "commit": get("commit"), "to": get("to"),
             }))),
@@ -321,12 +336,14 @@ pub fn history(d: &Path) -> Vec<Map<String, Value>> {
                         }),
                     );
                 }
-                out.push(entry);
+                push!(entry);
             }
             _ => {}
         }
     }
-    out
+    if let Some(prev) = pending.take() {
+        emit(prev);
+    }
 }
 
 /// What a turn is at after *event*: thinking, writing, running a command (its first line)

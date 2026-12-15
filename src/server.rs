@@ -34,7 +34,7 @@ use serde_json::{json, Map, Value};
 
 use crate::agent::{plan_signs, VERSION};
 use crate::auth;
-use crate::control::{history, ControlError, Controller, IMAGES_MAX};
+use crate::control::{history, history_each, ControlError, Controller, IMAGES_MAX};
 use crate::html_preview::{HtmlPreviews, HTML_FILES};
 use crate::workbench::{self, Failure as WorkbenchFailure, Workbench, WorkbenchError};
 use crate::{
@@ -2413,6 +2413,28 @@ enum Reply {
     Events(Arc<Controller>, Option<i64>),
 }
 
+/// A session's history serialized straight into *out* as a JSON array,
+/// entry by entry: a large session's history never exists as a Vec, a root
+/// Value, and a 100 MB String at once. Bytes are identical to serializing
+/// `history(dir)`.
+fn history_json(dir: &Path, out: &mut Vec<u8>) {
+    // History runs larger than the journal (bash outputs join it); reserve
+    // roughly that much so the buffer does not grow by copying.
+    if let Ok(meta) = std::fs::metadata(dir.join("log").join("journal.jsonl")) {
+        out.reserve((meta.len() as usize).saturating_mul(13) / 8 + 4096);
+    }
+    out.push(b'[');
+    let mut first = true;
+    history_each(dir, &mut |entry| {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        let _ = serde_json::to_writer(&mut *out, &entry);
+    });
+    out.push(b']');
+}
+
 fn json_reply(payload: Map<String, Value>) -> Reply {
     Reply::Json(Value::Object(payload), 200)
 }
@@ -2674,12 +2696,27 @@ impl Hub {
         }
         if parts.len() == 3 && parts[..2] == ["api", "sessions"] {
             let controller = self.controller(parts[2])?;
-            return Ok(json_reply(obj(json!({
-                "state": controller.state(),
-                "history": history(controller.dir()),
-                "asset_ticket": self.issue_ticket(&format!("/api/sessions/{}/", parts[2]), ""),
-                "asset_ticket_expires_in": TICKET_TTL_S,
-            }))));
+            // Streamed into one preallocated buffer (Content-Length is kept):
+            // no root Value tree and no second 100 MB String for a large
+            // session. The bytes are the same object json_reply produced —
+            // same key order, same serializer for every part.
+            let mut body = Vec::new();
+            body.extend_from_slice(b"{\"state\":");
+            let _ = serde_json::to_writer(&mut body, &controller.state());
+            body.extend_from_slice(b",\"history\":");
+            history_json(controller.dir(), &mut body);
+            body.extend_from_slice(b",\"asset_ticket\":");
+            let ticket = self.issue_ticket(&format!("/api/sessions/{}/", parts[2]), "");
+            let _ = serde_json::to_writer(&mut body, &ticket);
+            body.extend_from_slice(b",\"asset_ticket_expires_in\":");
+            let _ = serde_json::to_writer(&mut body, &TICKET_TTL_S);
+            body.push(b'}');
+            return Ok(Reply::Bytes {
+                status: 200,
+                body,
+                content_type: "application/json; charset=utf-8".into(),
+                headers: Vec::new(),
+            });
         }
         if parts.len() == 5
             && parts[..2] == ["api", "sessions"]
@@ -3996,6 +4033,46 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn history_json_matches_history_bytes() {
+        // The streamed form must be byte-identical to serializing history(),
+        // including the interrupt "cut" mark on the previous assistant entry,
+        // string escapes, and number formatting.
+        let root = std::env::temp_dir().join(format!("freehand-histjson-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let log = root.join("log");
+        std::fs::create_dir_all(&log).unwrap();
+        let lines = [
+            json!({"kind": "user", "text": "héllo \"q\" \\ \n\t\u{1}", "ts": 1.50}),
+            json!({"kind": "assistant", "text": "part\u{1}ial", "ts": 2}),
+            json!({"kind": "interrupt", "ts": 3.25}),
+            json!({"kind": "assistant", "text": "whole", "ts": 4}),
+            json!({"kind": "turn_end", "status": "replied", "summary": "s", "ts": 5}),
+        ];
+        std::fs::write(
+            log.join("journal.jsonl"),
+            lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let mut streamed = Vec::new();
+        history_json(&root, &mut streamed);
+        assert_eq!(streamed, serde_json::to_vec(&history(&root)).unwrap());
+        assert!(String::from_utf8(streamed)
+            .unwrap()
+            .contains("\"cut\":true"));
+        // An empty journal streams an empty array.
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let mut streamed = Vec::new();
+        history_json(&empty, &mut streamed);
+        assert_eq!(streamed, b"[]");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     struct Fixture {
         root: PathBuf,
