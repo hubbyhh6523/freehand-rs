@@ -3383,6 +3383,88 @@ mod tests {
     }
 
     #[test]
+    fn timeline_field_defaults_for_missing_and_odd_types() {
+        // The defaults every entry kind takes when journal fields are
+        // missing or of unexpected types; the transform must not drift.
+        let dir = tempdir("defaults");
+        let journal: Vec<Value> = serde_json::from_str(
+            r#"[{"kind":"user"},
+            {"kind":"user","text":null,"ts":"t","images":"2","queued":"yes"},
+            {"kind":"user","text":42,"context_only":1},
+            {"kind":"user","text":true},
+            {"kind":"assistant"},
+            {"kind":"assistant","text":null,"ts":1.5},
+            {"kind":"reasoning","text":[1,"a"]},
+            {"kind":"tool_call"},
+            {"kind":"interrupt"},
+            {"kind":"tool_call","tool":null,"args":5},
+            {"kind":"tool_result","tool":null,"exit_code":0},
+            {"kind":"tool_call","tool":"bash","args":{"command":"ls"}},
+            {"kind":"tool_result","tool":"bash","exit_code":0},
+            {"kind":"tool_call","tool":"finish","args":"{}"},
+            {"kind":"tool_call","tool":"finish",
+             "args":"{\"summary\": 42, \"_partial\": true}"},
+            {"kind":"transcript_edit"},
+            {"kind":"compaction"},
+            {"kind":"compaction_failed","error":"x"},
+            {"kind":"changes","files":0},
+            {"kind":"changes","files":"f","commit":"c"},
+            {"kind":"refusal"},
+            {"kind":"turn_end"},
+            {"kind":"turn_end","summary":null,"status":"ok"},
+            {"kind":"model_call"},
+            {"kind":"whatever","text":"dropped"},
+            123,"str"]"#,
+        )
+        .unwrap();
+        write_journal(&dir, &journal);
+        let expected: Vec<Value> = serde_json::from_str(
+            r#"[{"kind":"user","text":"","queued":false,"images":0,"ts":null},
+            {"kind":"user","text":"None","queued":true,"images":2,"ts":"t"},
+            {"kind":"shared","text":"42"},
+            {"kind":"user","text":"True","queued":false,"images":0,"ts":null},
+            {"kind":"assistant","text":"","partial":false,"ts":null},
+            {"kind":"assistant","text":"None","partial":false,"ts":1.5},
+            {"kind":"reasoning","text":"[1, 'a']","ts":null},
+            {"kind":"None","args":{},"result":null,"stopped":true},
+            {"kind":"interrupt","ts":null},
+            {"kind":"None","args":{},"result":null},
+            {"kind":"bash","args":{"_truncated":"{'command': 'ls'}"},
+             "result":{"kind":"tool_result","tool":"bash","exit_code":0}},
+            {"kind":"finish","summary":"","partial":false,"ts":null},
+            {"kind":"finish","summary":"42","partial":true,"ts":null},
+            {"kind":"edit","you":false,"before":null,"after":null,
+             "tokens_before":null,"tokens_after_est":null,"images_before":null,
+             "images_after":null,"viewed":null},
+            {"kind":"compaction","tokens_before":null,
+             "estimated_tokens_after":null,"error":null,"archive":null},
+            {"kind":"compaction_failed","tokens_before":null,
+             "estimated_tokens_after":null,"error":"x","archive":null},
+            {"kind":"changes","files":[],"commit":null,"to":null},
+            {"kind":"changes","files":"f","commit":"c","to":null},
+            {"kind":"refusal","details":null},
+            {"kind":"turn_end","status":null,"summary":"","ts":null},
+            {"kind":"turn_end","status":"ok","summary":null,"ts":null},
+            {"kind":"step","model":null,"input_tokens":null,
+             "cached_tokens":null,"output_tokens":null}]"#,
+        )
+        .unwrap();
+        assert_eq!(timeline(&dir), expected);
+
+        // A rewind with a missing users count rewinds to the first message.
+        write_journal(
+            &dir,
+            &[
+                json!({"kind": "user", "text": "one"}),
+                json!({"kind": "assistant", "text": "a"}),
+                json!({"kind": "rewind"}),
+            ],
+        );
+        assert!(timeline(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn user_text_keeps_a_pasted_context_tag() {
         assert_eq!(user_text("<context>x</context>\n\nhello"), "hello");
         assert_eq!(user_text("<context>never closed"), "");

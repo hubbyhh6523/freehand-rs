@@ -3306,6 +3306,103 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn history_pictures_and_field_defaults_byte_exact() {
+        // Image pairing by ts (first match wins; 1 and 1.0 are different
+        // timestamps) and the defaults for missing/odd fields, serialized
+        // exactly as before.
+        let root = temp_root("picdefaults");
+        let log = root.join("log");
+        let images = root.join("images");
+        std::fs::create_dir_all(&log).unwrap();
+        std::fs::create_dir_all(&images).unwrap();
+        for name in ["0001.png", "0002.png", "0003.png"] {
+            std::fs::write(images.join(name), b"x").unwrap();
+        }
+        std::fs::write(log.join("out.txt"), "$ ls\nfile\n").unwrap();
+        let lines = [
+            json!({"kind": "user", "text": "a", "ts": 1, "images": 1}),
+            json!({"kind": "user", "text": "b", "ts": 1.0, "images": 1}),
+            json!({"kind": "user", "text": "c", "ts": 1, "images": 1}),
+            json!({"kind": "user", "text": "d", "ts": "s", "images": 5}),
+            json!({"kind": "user", "text": "e", "images": 1}),
+            json!({"kind": "assistant", "text": "hi", "ts": 2}),
+            json!({"kind": "interrupt", "ts": 3}),
+            json!({"kind": "tool_call", "tool": "bash",
+                   "args": "{\"command\": \"ls\"}"}),
+            json!({"kind": "tool_result", "tool": "bash", "exit_code": "0",
+                   "duration_s": "1.26",
+                   "output": log.join("out.txt").to_string_lossy(), "ts": 4}),
+            json!({"kind": "tool_call", "tool": "bash",
+                   "args": "{\"command\": \"ec"}),
+            json!({"kind": "user", "text": "again", "ts": 5}),
+            json!({"kind": "tool_call", "tool": "apply_patch", "args": "{}"}),
+            json!({"kind": "assistant", "text": "ok", "ts": 6}),
+            json!({"kind": "tool_call", "tool": "spawn_subagent", "args": "{}"}),
+            json!({"kind": "tool_result", "tool": "spawn_subagent",
+                   "output": "sub out", "duration_s": 2}),
+            json!({"kind": "transcript_edit", "tokens_before": 10,
+                   "tokens_after_est": 5, "items_before": 3, "items_after": 2}),
+            json!({"kind": "compaction", "tokens_before": 1000,
+                   "estimated_tokens_after": 10}),
+            json!({"kind": "refusal"}),
+            json!({"kind": "changes", "files": ["f.rs"], "commit": "abc"}),
+            json!({"kind": "turn_end", "status": "ok"}),
+        ];
+        std::fs::write(
+            log.join("journal.jsonl"),
+            lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let shown = serde_json::to_string(&history(&root)).unwrap();
+        let expected = concat!(
+            "[{\"type\":\"user\",\"text\":\"a\",\"queued\":false,\"images\":1,",
+            "\"at\":1,\"pictures\":[\"0001.png\"],\"n\":0},",
+            "{\"type\":\"user\",\"text\":\"b\",\"queued\":false,\"images\":1,",
+            "\"at\":1.0,\"pictures\":[\"0002.png\"],\"n\":1},",
+            "{\"type\":\"user\",\"text\":\"c\",\"queued\":false,\"images\":1,",
+            "\"at\":1,\"pictures\":[\"0001.png\"],\"n\":2},",
+            "{\"type\":\"user\",\"text\":\"d\",\"queued\":false,\"images\":5,",
+            "\"at\":\"s\",\"pictures\":[],\"n\":3},",
+            "{\"type\":\"user\",\"text\":\"e\",\"queued\":false,\"images\":1,",
+            "\"at\":null,\"pictures\":[],\"n\":4},",
+            "{\"type\":\"assistant\",\"text\":\"hi\",\"at\":2,\"cut\":true},",
+            "{\"type\":\"interrupt\",\"at\":3},",
+            "{\"type\":\"tool\",\"name\":\"bash\",\"args\":{\"command\":\"ls\"},",
+            "\"done\":true,\"ok\":true,\"status\":\"1.3s\",\"at\":4,",
+            "\"output\":\"file\"},",
+            "{\"type\":\"tool\",\"name\":\"bash\",",
+            "\"args\":{\"command\":\"ec\",\"_partial\":true},",
+            "\"done\":false,\"ok\":true,\"status\":\"\",\"at\":null},",
+            "{\"type\":\"user\",\"text\":\"again\",\"queued\":false,\"images\":0,",
+            "\"at\":5,\"pictures\":[],\"n\":5},",
+            "{\"type\":\"tool\",\"name\":\"apply_patch\",\"args\":{},",
+            "\"done\":false,\"ok\":false,\"status\":\"no result\",\"at\":null},",
+            "{\"type\":\"assistant\",\"text\":\"ok\",\"at\":6},",
+            "{\"type\":\"tool\",\"name\":\"spawn_subagent\",\"args\":{},",
+            "\"done\":true,\"ok\":true,\"status\":\"2.0s\",\"at\":null,",
+            "\"output\":\"sub out\"},",
+            "{\"type\":\"context_edit\",\"you\":false,",
+            "\"note\":\"10 → ≈5 tokens (-50%)\",",
+            "\"tokens_before\":10,\"tokens_after\":5},",
+            "{\"type\":\"compaction\",",
+            "\"note\":\"Context compacted: 1,000 → ~10 tokens; ",
+            "original transcript archived\"},",
+            "{\"type\":\"turn_end\",\"status\":\"stopped_refusal\",",
+            "\"summary\":\"\"},",
+            "{\"type\":\"changes\",\"files\":[\"f.rs\"],\"commit\":\"abc\",",
+            "\"to\":null},",
+            "{\"type\":\"turn_end\",\"status\":\"ok\",\"summary\":\"\",",
+            "\"at\":null}]"
+        );
+        assert_eq!(shown, expected);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn locked_elsewhere_sees_another_processs_lock() {
