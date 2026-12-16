@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -46,6 +46,14 @@ const PING_S: f64 = 15.0; // a comment line this often keeps an idle event strea
 const TICKET_TTL_S: f64 = 1800.0; // a short-lived, path-scoped ticket for URLs without headers
 const TICKET_ROUTES: [&str; 5] = ["images", "queued-images", "file", "pdf", "events"];
 const BODY_MAX: i64 = 64_000_000; // a message may carry a few images
+                                  // Bounds on unauthenticated connections, checked before any auth: a peer that
+                                  // connects and then dribbles or floods a request head must not pin a thread or
+                                  // grow memory without limit (the container deployment listens on 0.0.0.0).
+const MAX_CONNECTIONS: usize = 256; // concurrent connection threads; excess is dropped
+const READ_TIMEOUT: Duration = Duration::from_secs(30); // per-read; SSE only writes
+const REQUEST_LINE_MAX: usize = 16 * 1024;
+const HEADER_LINE_MAX: usize = 16 * 1024;
+const HEADERS_TOTAL_MAX: usize = 64 * 1024; // all header lines together, CRLFs included
 const IMAGE_MAX: usize = attachments::OUTPUT_MAX; // prepared attachments and file previews
 const FILES_MAX: usize = 20000; // files looked through for an @ mention
 const MAX_LISTED: usize = 60; // projects in the sidebar, and sessions sent for each, at first
@@ -3368,6 +3376,7 @@ pub struct Server {
     port: u16,
     shutdown: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
+    connections: Arc<AtomicUsize>, // live connection threads, capped at MAX_CONNECTIONS
 }
 
 pub fn make_server(cwd: &Path, port: u16) -> std::io::Result<Arc<Server>> {
@@ -3386,6 +3395,7 @@ pub fn make_server_on(cwd: &Path, host: &str, port: u16) -> std::io::Result<Arc<
         port,
         shutdown: Arc::new(AtomicBool::new(false)),
         closed: Arc::new(AtomicBool::new(false)),
+        connections: Arc::new(AtomicUsize::new(0)),
     }))
 }
 
@@ -3403,7 +3413,8 @@ impl Server {
     }
 
     /// Serve until [`shutdown`](Self::shutdown): a thread per connection, as
-    /// ThreadingHTTPServer does.
+    /// ThreadingHTTPServer does, but never more than MAX_CONNECTIONS at once —
+    /// a connection past the cap is dropped on accept, before it costs a thread.
     pub fn serve_forever(self: &Arc<Self>) {
         let listener = self
             .listener
@@ -3417,10 +3428,19 @@ impl Server {
         while !self.shutdown.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    let Some(slot) = ConnectionSlot::acquire(&self.connections, MAX_CONNECTIONS)
+                    else {
+                        drop(stream); // at capacity: refuse before spawning a thread
+                        continue;
+                    };
                     let server = Arc::clone(self);
+                    // If the spawn itself fails the closure (and its slot) is dropped.
                     let _ = std::thread::Builder::new()
                         .name("freehand-http".into())
-                        .spawn(move || handle_connection(&server, stream));
+                        .spawn(move || {
+                            let _slot = slot; // released when the connection ends
+                            handle_connection(&server, stream);
+                        });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(25));
@@ -3484,6 +3504,7 @@ impl crate::daemon::BackgroundServer for Server {
             port: self.port,
             shutdown: Arc::clone(&self.shutdown),
             closed: Arc::clone(&self.closed),
+            connections: Arc::clone(&self.connections),
         });
         server.serve_forever();
     }
@@ -3498,6 +3519,27 @@ impl crate::daemon::BackgroundServer for Server {
 
     fn join_workers(&self, timeout_s: f64) {
         Server::join_workers(self, timeout_s);
+    }
+}
+
+/// One admitted connection, counted against the cap until dropped.
+struct ConnectionSlot(Arc<AtomicUsize>);
+
+impl ConnectionSlot {
+    fn acquire(counter: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        // Claim first, then check: racing accepts may push the counter past max
+        // briefly, but never the number of admitted connections.
+        if counter.fetch_add(1, Ordering::SeqCst) >= max {
+            counter.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self(Arc::clone(counter)))
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -3539,21 +3581,39 @@ fn parse_query(query: &str) -> Map<String, Value> {
     out
 }
 
-fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Request> {
-    let mut line = String::new();
-    if reader.read_line(&mut line).ok()? == 0 {
+/// One line of at most `max` bytes (newline included), or None on EOF, a read
+/// error/timeout, or a longer line. Reads at most max+1 bytes, so an endless
+/// line is refused without buffering it.
+fn read_capped_line<R: BufRead>(reader: &mut R, max: usize) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    let read = reader
+        .by_ref()
+        .take(max as u64 + 1)
+        .read_until(b'\n', &mut buf)
+        .ok()?;
+    if read == 0 || buf.len() > max {
         return None;
     }
+    Some(buf)
+}
+
+fn read_request<R: BufRead>(reader: &mut R) -> Option<Request> {
+    // Parsed before auth, so every line is byte-capped; over the cap the
+    // connection is simply dropped (None), as for a malformed request.
+    let line = String::from_utf8(read_capped_line(reader, REQUEST_LINE_MAX)?).ok()?;
     let mut fields = line.split_whitespace();
     let method = fields.next()?.to_string();
     let target = fields.next()?.to_string();
     let version = fields.next().unwrap_or("HTTP/1.1").to_string();
     let mut headers = Vec::new();
+    let mut headers_total = 0usize;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).ok()? == 0 {
+        let raw = read_capped_line(reader, HEADER_LINE_MAX)?;
+        headers_total += raw.len();
+        if headers_total > HEADERS_TOTAL_MAX {
             return None;
         }
+        let line = String::from_utf8(raw).ok()?;
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             break;
@@ -3708,6 +3768,11 @@ impl Server {
 
 fn handle_connection(server: &Arc<Server>, stream: TcpStream) {
     let _ = stream.set_nodelay(true);
+    // A peer that stalls mid-request (or idles on keep-alive) loses the
+    // connection instead of pinning this thread. This bounds reads only: the
+    // event stream writes on this socket without reading, so SSE is unaffected,
+    // and a body that keeps arriving resets the clock on every read.
+    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let Ok(read_half) = stream.try_clone() else {
         return;
     };
@@ -5614,5 +5679,86 @@ mod tests {
             std::fs::write(&p, raw).unwrap();
             assert_eq!(session::transcript_scan(&p).0, expected, "{raw}");
         }
+    }
+
+    #[test]
+    fn request_head_is_byte_capped() {
+        use std::io::Cursor;
+        let parse = |raw: Vec<u8>| read_request(&mut Cursor::new(raw));
+
+        // A normal request still parses.
+        let request = parse(b"GET /api/ping?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_vec())
+            .expect("normal request");
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/api/ping");
+        assert_eq!(request.header("host"), Some("127.0.0.1"));
+
+        // An endless request line is refused at the cap, not buffered whole.
+        let mut raw = b"GET /".to_vec();
+        raw.extend(vec![b'a'; REQUEST_LINE_MAX]);
+        assert!(parse(raw).is_none(), "oversized request line");
+
+        // A single oversized header line.
+        let mut raw = b"GET / HTTP/1.1\r\nX-Flood: ".to_vec();
+        raw.extend(vec![b'a'; HEADER_LINE_MAX]);
+        raw.extend_from_slice(b"\r\n\r\n");
+        assert!(parse(raw).is_none(), "oversized header line");
+
+        // Many individually legal headers past the total cap (count under 200).
+        let mut raw = b"GET / HTTP/1.1\r\n".to_vec();
+        for _ in 0..100 {
+            raw.extend_from_slice(b"X-Pad: ");
+            raw.extend(vec![b'a'; 1024]);
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(b"\r\n");
+        assert!(parse(raw).is_none(), "headers over the total cap");
+
+        // The pre-existing header-count cap still applies.
+        let mut raw = b"GET / HTTP/1.1\r\n".to_vec();
+        for i in 0..201 {
+            raw.extend_from_slice(format!("X-{i}: v\r\n").as_bytes());
+        }
+        raw.extend_from_slice(b"\r\n");
+        assert!(parse(raw).is_none(), "too many headers");
+
+        // Large but legal headers still parse.
+        let mut raw = b"GET / HTTP/1.1\r\nX-Pad: ".to_vec();
+        raw.extend(vec![b'a'; 15 * 1024]);
+        raw.extend_from_slice(b"\r\n\r\n");
+        assert!(parse(raw).is_some(), "large but legal headers");
+    }
+
+    #[test]
+    fn connection_slots_cap_and_release() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let first = ConnectionSlot::acquire(&counter, 2).expect("first");
+        let second = ConnectionSlot::acquire(&counter, 2).expect("second");
+        assert!(ConnectionSlot::acquire(&counter, 2).is_none(), "at cap");
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+        drop(first);
+        let third = ConnectionSlot::acquire(&counter, 2).expect("after release");
+        drop((second, third));
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn oversized_request_line_over_a_socket_is_dropped() {
+        // The cap bites on a real stream without waiting for a newline or EOF:
+        // the server side refuses after REQUEST_LINE_MAX+1 bytes while the peer
+        // still holds the connection open.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut reader = BufReader::new(stream);
+            read_request(&mut reader).is_none()
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = client.set_write_timeout(Some(Duration::from_secs(10)));
+        let flood = vec![b'a'; REQUEST_LINE_MAX * 4];
+        let _ = client.write_all(&flood); // may break once the server drops us
+        assert!(server.join().unwrap(), "oversized line refused");
     }
 }

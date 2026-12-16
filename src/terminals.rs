@@ -46,6 +46,9 @@ pub struct Terminal {
     pub name: Mutex<String>,
     started: f64,
     buffer: std::sync::Arc<Mutex<Buffer>>,
+    /// Serializes whole writes: a large paste can write partially and then wait
+    /// for the PTY to drain, and a concurrent write must not interleave into it.
+    write_lock: Mutex<()>,
     #[cfg(unix)]
     pty: Pty,
 }
@@ -106,6 +109,7 @@ impl Terminal {
                 name: Mutex::new(String::new()),
                 started: now_s(),
                 buffer,
+                write_lock: Mutex::new(()),
                 pty: Pty {
                     master: Mutex::new(pair.master),
                     child: Mutex::new(child),
@@ -183,6 +187,12 @@ impl Terminal {
     }
 
     pub fn write(&self, text: &str) -> Result<(), String> {
+        // Held for the whole write, including any wait for the PTY to drain, so
+        // concurrent writes land one after another instead of interleaving. The
+        // 2s deadline below starts only once the lock is held, so a queued write
+        // still gets its full budget. Nothing else takes this lock, and poll()
+        // under it only takes the child/exit locks, so there is no lock cycle.
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.poll().is_some() {
             return Err("This terminal has exited. Start a new terminal.".to_string());
         }
@@ -427,5 +437,78 @@ mod tests {
         term.close();
         assert!(term.poll().is_some());
         assert!(term.write("x").is_err());
+    }
+
+    #[test]
+    fn concurrent_writes_do_not_interleave() {
+        // Raw mode + cat: whatever is written to the PTY comes back verbatim,
+        // with no echo or line discipline in between. The marker is computed by
+        // the shell so it cannot match the echo of the command line itself;
+        // seeing it means stty has already run.
+        let term = std::sync::Arc::new(Terminal::new(&std::env::temp_dir(), "owner-2").unwrap());
+        term.write("stty raw -echo; echo freehand-raw-$((40+2))-ready; cat\r")
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let cursor = loop {
+            let read = term.read(0);
+            if read["output"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("freehand-raw-42-ready")
+            {
+                break read["cursor"].as_i64().unwrap();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shell did not reach cat"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        // Let cat become the reader; input written before that would still
+        // queue in the tty, so this is belt and braces, not load-bearing.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let cursor = term.read(0)["cursor"].as_i64().unwrap().max(cursor);
+
+        // Each chunk is near the 64 KB write limit and far past the PTY buffer,
+        // so an unserialized write would partial-write, wait for drain, and let
+        // the other writer interleave into it.
+        let chunk = 60_000usize;
+        let mut writers = Vec::new();
+        for fill in ['A', 'B'] {
+            let term = std::sync::Arc::clone(&term);
+            writers.push(std::thread::spawn(move || {
+                term.write(&fill.to_string().repeat(chunk))
+            }));
+        }
+        for writer in writers {
+            writer.join().unwrap().unwrap();
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let output = loop {
+            let output: String = term.read(cursor)["output"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .filter(|ch| *ch == 'A' || *ch == 'B')
+                .collect();
+            if output.len() >= chunk * 2 {
+                break output;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cat output incomplete: {} of {}",
+                output.len(),
+                chunk * 2
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let a_then_b = format!("{}{}", "A".repeat(chunk), "B".repeat(chunk));
+        let b_then_a = format!("{}{}", "B".repeat(chunk), "A".repeat(chunk));
+        assert!(
+            output == a_then_b || output == b_then_a,
+            "writes interleaved"
+        );
+        term.close();
     }
 }
