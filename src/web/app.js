@@ -334,6 +334,9 @@ const guard = (fn, scoped = false) => async (...args) => {
 };
 
 window.addEventListener("error", (event) => {
+  // Cross-origin scripts (e.g. a CDN-injected analytics beacon blocked by CSP)
+  // surface as a sanitized "Script error." with no error object; not our bug.
+  if (!event.error && event.message === "Script error.") return;
   recordDiag("error", event.error?.stack || event.message);
   notice(`Unexpected interface error: ${event.message || "unknown"}`, { copyDiag: true });
 });
