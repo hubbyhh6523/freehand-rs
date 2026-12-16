@@ -2935,6 +2935,16 @@ impl Hub {
             let cfg = controller.agent_cfg();
             return Ok(json_reply(models_reply(&cfg)?));
         }
+        if parts.len() == 4 && parts[..2] == ["api", "sessions"] && parts[3] == "state" {
+            // The page asks when its event stream may have missed the turn's
+            // end (a half-open connection on a phone): the state alone, and
+            // the newest event's seq, so it can tell a missed idle from
+            // missed content. The history is not resent.
+            let controller = self.controller(parts[2])?;
+            return Ok(json_reply(obj(json!({
+                "state": controller.state(), "seq": controller.seq(),
+            }))));
+        }
         Err(ApiError::new(404, "Not found.").into())
     }
 
@@ -4453,6 +4463,14 @@ mod tests {
         assert!(projects
             .iter()
             .any(|p| { p["path"] == json!(fx.project.to_string_lossy()) }));
+        // The state alone, for a page whose stream missed the turn's end:
+        // busy and the newest seq, without the history.
+        let (status, body) = fx.get(&format!("/api/sessions/{sid}/state"));
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["state"]["id"], json!(sid));
+        assert_eq!(body["state"]["busy"], json!(false));
+        assert!(body["seq"].is_i64(), "{body}");
+        assert!(body.get("history").is_none(), "{body}");
         // Title, pin, archive, search.
         let (status, body) = fx.post(
             &format!("/api/sessions/{sid}/title"),

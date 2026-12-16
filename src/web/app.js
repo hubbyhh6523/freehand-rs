@@ -91,7 +91,7 @@ const view = {
   editing: null, popupItems: [], popupAt: 0, popupPick: null, drawer: null,
   userMessages: new Set(), sending: false, diag: [], sent: [], files: [], commands: [], projectsShown: 0,
   busyIds: null, changes: null, retry: null, retryTimer: null, callNodes: new Set(), assetTicket: "",
-  assetTimer: null,
+  assetTimer: null, lastSeq: null, healAt: 0,
 };
 // What only this browser needs to remember (which projects are folded): gone in a private window, and that is fine.
 const recall = (key, fallback) => {
@@ -1695,6 +1695,9 @@ const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "assistant", "c
   "retry_end", "transport_fallback"]);
 
 function show(ev) {
+  if (Number.isSafeInteger(ev.seq)) {
+    view.lastSeq = view.lastSeq === null ? ev.seq : Math.max(view.lastSeq, ev.seq);
+  }
   if (ev.type === "user") {
     // History and a live echo can name the same message; identical text in another turn is still a new one.
     const key = !ev.queued && Number.isSafeInteger(ev.n) ? `turn:${ev.n}`
@@ -2936,6 +2939,37 @@ function sessionGroups(data) {
   return [...(data?.no_project ? [data.no_project] : []), ...(data?.projects || [])];
 }
 
+// The open session's busy clears on the stream's idle event, and only there: turn_end carries no state. A
+// half-open stream (a phone changing networks) can lose that one event without an error, and the send button
+// then stays a stop button for a turn that is long done. The overview poll is a second witness: when it no
+// longer calls the open session busy, ask the server for the state alone and take it. A seq past the last
+// event seen by more than the idle means content was missed too, and the session is reopened for its history;
+// the idle alone missed leaves the page as it is, reading position and draft untouched.
+function healStuckBusy(rows) {
+  const id = view.session;
+  if (!id || !view.state?.busy) return;
+  const row = rows.find((r) => r.id === id);
+  if (row?.busy) return;                             // the server still works: nothing to heal
+  const now = Date.now();
+  if (now - view.healAt < 10000) return;
+  view.healAt = now;
+  const load = sessionLoad, lastSeq = view.lastSeq;
+  api(`/api/sessions/${id}/state`).then((data) => {
+    if (load !== sessionLoad || view.session !== id || !view.state?.busy) return;
+    if (atWork(data.state)) return;                  // a new turn meanwhile: it is really running
+    if (Number.isSafeInteger(data.seq)
+        && (data.seq > (lastSeq ?? -1) + 1 || (lastSeq !== null && data.seq < lastSeq))) {
+      guard(openSession)(id);                        // more than the idle was missed (or a restart): history again
+      return;
+    }
+    view.retry = null;
+    drawRetry();
+    setState(data.state);
+    refreshChanged();
+    loadOverview().catch(() => {});
+  }).catch(() => {});                                // unreachable: the next overview asks again
+}
+
 // Sessions that worked when the sidebar was last drawn and do not now: finished, here or elsewhere. The open one
 // says so itself (its turn_end); the others, with notifications on, through the system.
 function noticeFinished(data) {
@@ -2943,6 +2977,7 @@ function noticeFinished(data) {
   const busy = new Set(rows.filter((r) => r.busy).map((r) => r.id));
   const before = view.busyIds;
   view.busyIds = busy;
+  healStuckBusy(rows);
   if (!before) return;
   for (const id of before) {
     const row = rows.find((r) => r.id === id);
@@ -3534,6 +3569,7 @@ let sessionReady = null;
 
 function stopListening() {
   sessionLoad += 1;                                  // even two loads of the same session can finish out of order
+  view.lastSeq = null;                               // the next stream's hello says where it stands
   clearTimeout(view.assetTimer);
   view.assetTimer = null;
   view.assetTicket = "";
@@ -6587,7 +6623,11 @@ if (desktop && desktop.onCommand) {                   // the application menu's 
 
 // Back to the page: the session open is seen now (the tab's mark goes), and what changed meanwhile is drawn.
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && view.overview) drawSessions();
+  if (document.hidden || !view.overview) return;
+  drawSessions();
+  // Back in sight after the stream may have died unseen: the overview is the
+  // witness that heals a busy the idle event never cleared (healStuckBusy).
+  if (view.state?.busy) loadOverview().catch(() => {});
 });
 
 // A session's address pasted into a tab that has the page open, or Back and Forward, change the hash: that session
@@ -6621,7 +6661,8 @@ window.addEventListener("hashchange", () => {
   // (and, while one works, in a tab out of sight too: its end is what a notification says)
   let last = Date.now();
   setInterval(() => {
-    const working = sessionGroups(view.overview).some((p) => p.sessions.some((s) => s.busy));
+    const working = atWork(view.state)
+      || sessionGroups(view.overview).some((p) => p.sessions.some((s) => s.busy));
     if (document.hidden && !working) return;
     if (!document.hidden && ($("sessions").contains(document.activeElement) || document.querySelector(".pop"))) return;
     if (!working && Date.now() - last < 20000) return;
