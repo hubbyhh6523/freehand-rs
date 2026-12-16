@@ -1072,6 +1072,29 @@ pub fn truncate_middle(text: &str, limit: i64, full_path: Option<&str>) -> Strin
     )
 }
 
+/// Cap raw bash output at 4 MB (first + last 2 MB) for the model. Slices by
+/// the bytes actually read, never by a size stat'ed before the read: a
+/// background process may truncate the file in between, and slicing by the
+/// stale size would panic / underflow.
+fn cap_bash_output(all: Vec<u8>, outfile: &Path) -> Vec<u8> {
+    const LIMIT: usize = 4_000_000;
+    const HALF: usize = LIMIT / 2;
+    if all.len() <= LIMIT {
+        return all;
+    }
+    let mut raw = all[..HALF].to_vec();
+    raw.extend_from_slice(
+        format!(
+            "\n\u{2026}[{} bytes omitted here; full output: {}]\u{2026}\n",
+            all.len() - LIMIT,
+            outfile.display()
+        )
+        .as_bytes(),
+    );
+    raw.extend_from_slice(&all[all.len() - HALF..]);
+    raw
+}
+
 // ---- errors ----------------------------------------------------------------------------------------------------- //
 
 /// An API call that failed for good. status 0: no answer at all (the connection, not the service).
@@ -2199,23 +2222,55 @@ impl Agent {
         )
     }
 
-    pub fn save_transcript(&mut self, good: bool) {
+    /// Persist the transcript; returns whether it actually landed on disk.
+    /// A failure must never be silent (the in-memory items would be lost on
+    /// exit while everything reported success), so it is logged, journaled
+    /// and flagged in meta, and the saved_* bookkeeping is left untouched.
+    /// Callers that cannot recover may ignore the bool; the log/observer
+    /// event is the user-visible report.
+    pub fn save_transcript(&mut self, good: bool) -> bool {
         self.ensure_items();
         self.meta
             .insert("transcript_edit_pending".into(), json!(self.edited_pending));
         let data = json!({"items": self.items});
-        if let Ok(raw) = write_json(&self.h.join("transcript.json"), &data) {
-            self.saved_bytes = raw.len();
-            self.transcript_sha = sha_hex(&raw);
-            self.saved_len = self.items.len();
-            self.meta
-                .insert("transcript_sha".into(), json!(self.transcript_sha));
-            // An edited transcript becomes "last good" only once the API has accepted it.
-            if good && !self.edited_pending {
-                let _ = std::fs::copy(
-                    self.h.join("transcript.json"),
-                    self.state_dir.join("transcript.last_good.json"),
+        let path = self.h.join("transcript.json");
+        match write_json(&path, &data) {
+            Ok(raw) => {
+                self.saved_bytes = raw.len();
+                self.transcript_sha = sha_hex(&raw);
+                self.saved_len = self.items.len();
+                self.meta
+                    .insert("transcript_sha".into(), json!(self.transcript_sha));
+                self.meta.remove("transcript_save_failed");
+                // An edited transcript becomes "last good" only once the API has accepted it.
+                if good && !self.edited_pending {
+                    if let Err(e) =
+                        std::fs::copy(&path, self.state_dir.join("transcript.last_good.json"))
+                    {
+                        self.log(&format!(
+                            "ERROR: saved {} but could not update transcript.last_good.json: {e}",
+                            path.display()
+                        ));
+                    }
+                }
+                true
+            }
+            Err(e) => {
+                self.meta
+                    .insert("transcript_save_failed".into(), json!(true));
+                self.log(&format!(
+                    "ERROR: failed to save transcript to {}: {e}; the in-memory transcript ({} items) is NOT persisted and will be lost if the process exits",
+                    path.display(),
+                    self.items.len()
+                ));
+                self.journal(
+                    "transcript_save_failed",
+                    obj(
+                        json!({"path": path.to_string_lossy(), "error": e.to_string(),
+                               "items": self.items.len()}),
+                    ),
                 );
+                false
             }
         }
     }
@@ -3388,7 +3443,17 @@ impl Agent {
             self.meta_i64("turn"),
             &uuid_hex()[..8]
         ));
-        let _ = write_json(&archive, &json!({"items": original}));
+        // The archive is the only copy of the history being removed: if it
+        // cannot be written, keep the original items and do not commit.
+        if let Err(e) = write_json(&archive, &json!({"items": original})) {
+            let error = format!(
+                "could not archive the original transcript to {}: {e}; kept the original items",
+                archive.display()
+            );
+            self.log(&format!("ERROR: compaction aborted: {error}"));
+            self.compaction_event("compaction_failed", obj(json!({"error": error})));
+            return Ok(false);
+        }
         if let Some(trace) = self.shared.trace.lock().unwrap().as_mut() {
             trace.edit(self.meta_i64("turn"), "compaction", &original, &replacement);
         }
@@ -4078,23 +4143,7 @@ impl Agent {
         if let Some(hook) = self.post_bash_hook.as_mut() {
             hook(&cmd, rc, dur);
         }
-        let size = std::fs::metadata(&outfile).map(|m| m.len()).unwrap_or(0);
-        let raw = if size <= 4_000_000 {
-            std::fs::read(&outfile).unwrap_or_default()
-        } else {
-            let all = std::fs::read(&outfile).unwrap_or_default();
-            let mut raw = all[..2_000_000].to_vec();
-            raw.extend_from_slice(
-                format!(
-                    "\n\u{2026}[{} bytes omitted here; full output: {}]\u{2026}\n",
-                    size - 4_000_000,
-                    outfile.display()
-                )
-                .as_bytes(),
-            );
-            raw.extend_from_slice(&all[all.len() - 2_000_000..]);
-            raw
-        };
+        let raw = cap_bash_output(std::fs::read(&outfile).unwrap_or_default(), &outfile);
         let text = String::from_utf8_lossy(&raw).into_owned();
         let prefix = format!("$ {cmd}\n");
         let text = text.strip_prefix(&prefix).unwrap_or(&text).to_string();
@@ -5585,6 +5634,110 @@ mod tests {
         assert!(outputs
             .iter()
             .any(|e| e.file_name().to_string_lossy().starts_with("compaction-")));
+    }
+
+    #[test]
+    fn save_transcript_failure_is_reported_and_keeps_saved_state() {
+        let (h, _work) = session("savefail", json!({}));
+        let mut agent = agent_at(&h);
+        agent.items = vec![agent.provider_user(vec![json!({
+            "type": "input_text", "text": "hi"
+        })])];
+        assert!(agent.save_transcript(true));
+        let (bytes, sha, len) = (
+            agent.saved_bytes,
+            agent.transcript_sha.clone(),
+            agent.saved_len,
+        );
+        assert!(bytes > 0 && !sha.is_empty() && len == 1);
+
+        // transcript.json as a directory: the tmp write succeeds but the
+        // rename over it fails, like a disk/permission error would.
+        agent.items.push(agent.provider_user(vec![json!({
+            "type": "input_text", "text": "unsaved"
+        })]));
+        std::fs::remove_file(h.join("transcript.json")).unwrap();
+        std::fs::create_dir(h.join("transcript.json")).unwrap();
+        assert!(!agent.save_transcript(true));
+        // Saved bookkeeping must not claim the new items are on disk.
+        assert_eq!(agent.saved_bytes, bytes);
+        assert_eq!(agent.transcript_sha, sha);
+        assert_eq!(agent.saved_len, len);
+        assert_eq!(agent.meta.get("transcript_save_failed"), Some(&json!(true)));
+        let log = std::fs::read_to_string(h.join("log").join("harness.log")).unwrap();
+        assert!(log.contains("failed to save transcript"), "{log}");
+        assert!(log.contains("NOT persisted"), "{log}");
+        let journal = std::fs::read_to_string(h.join("log").join("journal.jsonl")).unwrap();
+        assert!(journal.contains("\"transcript_save_failed\""), "{journal}");
+
+        // Once writable again the save lands and the flag clears.
+        std::fs::remove_dir(h.join("transcript.json")).unwrap();
+        assert!(agent.save_transcript(true));
+        assert_eq!(agent.saved_len, 2);
+        assert!(!agent.meta.contains_key("transcript_save_failed"));
+        assert_eq!(transcript(&h).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn compaction_archive_failure_keeps_original_items() {
+        let (h, _work) = session(
+            "compactfail",
+            json!({"compaction": {"enabled": true, "threshold_tokens": 10,
+                                  "keep_recent_tokens": 5}}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = vec![
+            agent.provider_user(vec![json!({
+                "type": "input_text", "text": "old task ".repeat(50)
+            })]),
+            json!({"type": "message", "role": "assistant",
+                   "content": [{"type": "output_text", "text": "old answer ".repeat(50)}]}),
+            agent.provider_user(vec![json!({
+                "type": "input_text", "text": "recent question"
+            })]),
+        ];
+        agent.save_transcript(true);
+        let original = agent.items.clone();
+        // Make the archive unwritable: out_dir replaced by a plain file.
+        let out_dir = h.join("log").join("outputs");
+        std::fs::remove_dir_all(&out_dir).unwrap();
+        std::fs::write(&out_dir, "not a directory").unwrap();
+        scripted(&mut agent, vec![Ok(say("the summary"))]);
+        assert!(!agent.compact_context(false).await.unwrap());
+        // Nothing committed: items and the on-disk transcript are untouched.
+        assert_eq!(agent.items, original);
+        assert_eq!(transcript(&h).len(), original.len());
+        let journal = std::fs::read_to_string(h.join("log").join("journal.jsonl")).unwrap();
+        assert!(journal.contains("\"compaction_failed\""), "{journal}");
+        assert!(journal.contains("could not archive"), "{journal}");
+        assert!(!journal.contains("\"kind\": \"compaction\""), "{journal}");
+    }
+
+    #[test]
+    fn cap_bash_output_uses_actual_length_not_stale_size() {
+        let out = Path::new("/x/out.txt");
+        // Truncated after a >4 MB stat: the short read passes through whole
+        // (previously all[..2_000_000] panicked and size-4M underflowed).
+        assert_eq!(cap_bash_output(b"short".to_vec(), out), b"short".to_vec());
+        assert_eq!(cap_bash_output(Vec::new(), out), Vec::<u8>::new());
+        let exact = vec![b'a'; 4_000_000];
+        assert_eq!(cap_bash_output(exact.clone(), out), exact);
+        // Over the cap: head + omitted-count marker + tail, count from len.
+        let mut all = vec![b'a'; 2_000_000];
+        all.extend_from_slice(&[b'b'; 123]);
+        all.extend_from_slice(&vec![b'c'; 2_000_000]);
+        let capped = cap_bash_output(all, out);
+        let marker = "\n\u{2026}[123 bytes omitted here; full output: /x/out.txt]\u{2026}\n";
+        assert_eq!(capped.len(), 4_000_000 + marker.len());
+        assert!(capped[..2_000_000].iter().all(|&b| b == b'a'));
+        assert_eq!(
+            &capped[2_000_000..2_000_000 + marker.len()],
+            marker.as_bytes()
+        );
+        assert!(capped[2_000_000 + marker.len()..]
+            .iter()
+            .all(|&b| b == b'c'));
     }
 
     #[test]
