@@ -402,12 +402,19 @@ pub fn tool_specs(user: &str) -> Vec<Value> {
 }
 
 pub fn tool_specs_for(user: &str, subagents: bool) -> Vec<Value> {
+    let bash_description = if cfg!(windows) {
+        format!(
+            "Run a shell command (cmd.exe /D /S /C by default, or the shell configured as shell in config.json, e.g. bash or PowerShell) as {user} in the workdir from config.json. Returns combined stdout+stderr and the exit code; the process tree is killed after timeout_s seconds (default from config.json). For a job that should keep running, start it detached and redirect output to a file, then read the file later."
+        )
+    } else {
+        format!(
+            "Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr and the exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
+        )
+    };
     let mut specs = vec![json!({
         "type": "function",
         "name": "bash",
-        "description": format!(
-            "Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr and the exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
-        ),
+        "description": bash_description,
         "parameters": {
             "type": "object",
             "properties": {
@@ -426,7 +433,11 @@ pub fn tool_specs_for(user: &str, subagents: bool) -> Vec<Value> {
         specs.push(json!({
             "type": "function",
             "name": "spawn_subagent",
-            "description": "Delegate self-contained work to subagents and get their final replies back as this tool's result. Each subagent runs in its own fresh context (it cannot see this conversation, so put everything it needs in the task), in the same workdir, with the same provider and settings; it has bash only and cannot spawn subagents of its own. Give one task, or several independent tasks to run in parallel. Use it for work that would flood this context with detail (searching, reading many files, running long checks) when only the conclusion matters here.",
+            "description": if cfg!(windows) {
+                "Delegate self-contained work to subagents and get their final replies back as this tool's result. Each subagent runs in its own fresh context (it cannot see this conversation, so put everything it needs in the task), in the same workdir, with the same provider and settings; it has the shell tool only and cannot spawn subagents of its own. Give one task, or several independent tasks to run in parallel. Use it for work that would flood this context with detail (searching, reading many files, running long checks) when only the conclusion matters here."
+            } else {
+                "Delegate self-contained work to subagents and get their final replies back as this tool's result. Each subagent runs in its own fresh context (it cannot see this conversation, so put everything it needs in the task), in the same workdir, with the same provider and settings; it has bash only and cannot spawn subagents of its own. Give one task, or several independent tasks to run in parallel. Use it for work that would flood this context with detail (searching, reading many files, running long checks) when only the conclusion matters here."
+            },
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1979,8 +1990,100 @@ fn kill_group(pid: i32) {
     unsafe {
         libc::killpg(pid, libc::SIGKILL);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::process::{Command, Stdio};
+        // `/T` kills the child and every process it spawned; killing only cmd.exe can
+        // leave the actual command running with the output file held open.
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = pid;
+}
+
+/// Choose the shell used by the bash tool. Unix keeps `bash -lc`; Windows defaults
+/// to `%COMSPEC% /D /S /C` and honours `shell` in config.json or FREEHAND_SHELL
+/// (`cmd`, `powershell`, or a bash path such as Git Bash).
+fn shell_invocation(cfg: &Map<String, Value>) -> (String, Vec<String>, &'static str) {
+    #[cfg(not(windows))]
+    {
+        let _ = cfg;
+        let shell = which("bash")
+            .or_else(|| which("sh"))
+            .unwrap_or_else(|| "bash".to_string());
+        (shell, vec!["-lc".to_string()], "bash -lc")
+    }
+    #[cfg(windows)]
+    {
+        let configured = cfg
+            .get("shell")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                std::env::var("FREEHAND_SHELL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        let resolve = |choice: &str| -> String {
+            if Path::new(choice).is_file() {
+                choice.to_string()
+            } else {
+                which(choice).unwrap_or_else(|| choice.to_string())
+            }
+        };
+        if let Some(choice) = configured {
+            let leaf = Path::new(&choice)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if leaf.contains("bash") || leaf == "sh" {
+                let program = if Path::new(&choice).is_file() {
+                    choice.clone()
+                } else {
+                    which("bash")
+                        .or_else(|| which("sh"))
+                        .unwrap_or_else(|| choice.clone())
+                };
+                return (program, vec!["-lc".to_string()], "bash -lc");
+            }
+            if leaf.contains("pwsh") || leaf.contains("powershell") {
+                return (
+                    resolve(&choice),
+                    vec![
+                        "-NoProfile".to_string(),
+                        "-NonInteractive".to_string(),
+                        "-Command".to_string(),
+                    ],
+                    "PowerShell",
+                );
+            }
+            if leaf.contains("cmd") {
+                return (
+                    resolve(&choice),
+                    vec!["/D".to_string(), "/S".to_string(), "/C".to_string()],
+                    "cmd.exe /D /S /C",
+                );
+            }
+        }
+        let comspec = std::env::var("COMSPEC")
+            .ok()
+            .filter(|s| Path::new(s).is_file())
+            .or_else(|| which("cmd"))
+            .unwrap_or_else(|| "cmd.exe".to_string());
+        (
+            comspec,
+            vec!["/D".to_string(), "/S".to_string(), "/C".to_string()],
+            "cmd.exe /D /S /C",
+        )
+    }
 }
 
 impl Agent {
@@ -4052,12 +4155,19 @@ impl Agent {
                 "bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
             ));
         }
+        let default_cwd = if cfg!(windows) {
+            std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| ".".to_string())
+        } else {
+            "/app".to_string()
+        };
         let cwd = self
             .cfg
             .get("workdir")
             .filter(|v| truthy(Some(v)))
             .map(|v| py_str(Some(v)))
-            .unwrap_or_else(|| "/app".to_string());
+            .unwrap_or(default_cwd);
         let _ = std::fs::create_dir_all(&cwd);
         let outfile = self.out_path(k);
         let base_env: Vec<(String, String)> = std::env::vars_os()
@@ -4080,9 +4190,7 @@ impl Agent {
             }
         }
         let t1 = Instant::now();
-        let shell = which("bash")
-            .or_else(|| which("sh"))
-            .unwrap_or_else(|| "bash".to_string());
+        let (shell, shell_args, _shell_label) = shell_invocation(&self.cfg);
         let mut file = std::fs::File::create(&outfile)?;
         writeln!(file, "$ {cmd}")?;
         file.flush()?;
@@ -4090,7 +4198,7 @@ impl Agent {
         let stderr = file.try_clone()?;
         let mut command = std::process::Command::new(&shell);
         command
-            .arg("-lc")
+            .args(&shell_args)
             .arg(&cmd)
             .current_dir(&cwd)
             .stdin(std::process::Stdio::null())
@@ -4114,8 +4222,10 @@ impl Agent {
         let mut child = command.spawn()?;
         let pid = child.id() as i32;
         *self.shared.proc_pid.lock().unwrap() = Some(pid);
+        let mut cancel_killed = false;
         if self.shared.is_cancelled() {
             kill_group(pid);
+            cancel_killed = true;
         }
         let deadline = Instant::now() + Duration::from_secs(timeout as u64);
         let mut killed = false;
@@ -4129,8 +4239,9 @@ impl Agent {
                         let status = child.wait()?;
                         break status.code().unwrap_or(-signal_of(&status));
                     }
-                    if self.shared.is_cancelled() {
+                    if self.shared.is_cancelled() && !cancel_killed {
                         kill_group(pid);
+                        cancel_killed = true;
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -4957,22 +5068,37 @@ impl Agent {
 
 fn which(program: &str) -> Option<String> {
     let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join(program);
-        if candidate.is_file() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if candidate
-                    .metadata()
-                    .map(|m| m.permissions().mode() & 0o111 != 0)
-                    .unwrap_or(false)
-                {
-                    return Some(candidate.to_string_lossy().into_owned());
-                }
+    #[cfg(windows)]
+    let names: Vec<String> = {
+        let mut names = vec![program.to_string()];
+        if Path::new(program).extension().is_none() {
+            let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+            for ext in pathext.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+                names.push(format!("{program}{ext}"));
             }
-            #[cfg(not(unix))]
-            return Some(candidate.to_string_lossy().into_owned());
+        }
+        names
+    };
+    #[cfg(not(windows))]
+    let names: Vec<String> = vec![program.to_string()];
+    for dir in std::env::split_paths(&path) {
+        for name in &names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if candidate
+                        .metadata()
+                        .map(|m| m.permissions().mode() & 0o111 != 0)
+                        .unwrap_or(false)
+                    {
+                        return Some(candidate.to_string_lossy().into_owned());
+                    }
+                }
+                #[cfg(not(unix))]
+                return Some(candidate.to_string_lossy().into_owned());
+            }
         }
     }
     None
@@ -5137,6 +5263,43 @@ mod tests {
     fn meta(h: &Path) -> Value {
         serde_json::from_str(&std::fs::read_to_string(h.join(".state").join("meta.json")).unwrap())
             .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_bash_timeout_kills_the_process_tree() {
+        let (h, work) = session("timeout-win", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let args = obj(json!({
+            "command": "echo started& ping -n 30 127.0.0.1 >nul & echo bad>should-not-exist.txt",
+            "timeout_s": 1, "description": "call ping"
+        }));
+        let out = agent.tool_bash(&args, 1).await.unwrap();
+        assert!(out.contains("[killed after 1s timeout]"), "{out}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !work.join("should-not-exist.txt").exists(),
+            "child process survived taskkill /T"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_defaults_to_cmd_and_honours_override() {
+        let cfg = Map::new();
+        let (shell, args, label) = shell_invocation(&cfg);
+        eprintln!("default shell: {shell} {args:?} {label}");
+        assert!(
+            shell.to_ascii_lowercase().ends_with("cmd.exe")
+                || shell.to_ascii_lowercase().ends_with("cmd"),
+            "{shell}"
+        );
+        assert_eq!(args, vec!["/D", "/S", "/C"]);
+        let cfg: Map<String, Value> = json!({"shell": "powershell"}).as_object().unwrap().clone();
+        let (_shell, args, label) = shell_invocation(&cfg);
+        assert_eq!(label, "PowerShell");
+        assert!(args.contains(&"-Command".to_string()));
     }
 
     #[test]

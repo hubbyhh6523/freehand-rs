@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -570,6 +570,26 @@ fn obj(v: Value) -> Map<String, Value> {
     }
 }
 
+/// Strip the `\\?\` verbatim prefix Windows canonicalize adds, so paths stored in
+/// config.json and handed to cmd.exe/PowerShell stay ordinary drive/UNC paths.
+fn normalize_windows_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+fn canonicalize_path(path: &Path) -> PathBuf {
+    normalize_windows_path(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
 fn uuid_hex() -> String {
     let mut bytes = [0u8; 16];
     if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
@@ -820,7 +840,7 @@ impl Server {
                 RpcError::new(-32602, "cwd must be an existing absolute directory.").into(),
             );
         }
-        let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+        let cwd = canonicalize_path(&cwd);
         let specs =
             acp_mcp::validate(params.get("mcpServers"), &cwd).map_err(|_| DispatchError::Value)?;
         let directory = if load {
@@ -841,7 +861,7 @@ impl Server {
                 .get("workdir")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let workdir = std::fs::canonicalize(workdir).unwrap_or_else(|_| PathBuf::from(workdir));
+            let workdir = canonicalize_path(Path::new(workdir));
             if workdir != cwd {
                 return Err(RpcError::new(
                     -32602,
@@ -1630,6 +1650,7 @@ mod tests {
         resumed.close();
     }
 
+    #[cfg(unix)]
     #[test]
     fn cancel_running_command_and_continue() {
         let (root, _guard) = home_root("cancel");
@@ -1677,6 +1698,74 @@ mod tests {
             peer.response(rid)
         };
         assert_eq!(reply["result"]["stopReason"], json!("end_turn"));
+        peer.close();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancel_running_cmd_on_windows_and_continue() {
+        let (root, _guard) = home_root("cancel-win");
+        let command = "echo started& ping -n 30 127.0.0.1 >nul & echo bad>should-not-exist.txt";
+        let srv = FakeResponses::new(vec![
+            vec![call("bash", 1, json!({"command": command}))],
+            vec![say("Again")],
+        ]);
+        srv.configure();
+        let mut peer = Peer::new();
+        peer.initialize();
+        let sid = peer.new_session(&root, json!([]));
+        let rid = peer.prompt(&sid, "wait");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !peer
+            .updates("tool_call_update")
+            .iter()
+            .any(|u| u["content"][0]["content"]["text"].as_str().map(str::trim) == Some("started"))
+        {
+            assert!(Instant::now() < deadline, "tool output did not arrive");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        peer.notify("session/cancel", json!({"sessionId": sid}));
+        let reply = peer.response(rid);
+        assert_eq!(reply["result"], json!({"stopReason": "cancelled"}));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!root.join("should-not-exist.txt").exists());
+        let reply = {
+            let rid = peer.prompt(&sid, "continue");
+            peer.response(rid)
+        };
+        assert_eq!(reply["result"]["stopReason"], json!("end_turn"));
+        peer.close();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prompt_bash_windows_defaults_to_cmd() {
+        let (root, _guard) = home_root("prompt-win");
+        let srv = FakeResponses::new(vec![
+            vec![call(
+                "bash",
+                1,
+                json!({"command": "echo hello>hello.txt & type hello.txt"}),
+            )],
+            vec![say("Done")],
+        ]);
+        srv.configure();
+        let mut peer = Peer::new();
+        peer.initialize();
+        let sid = peer.new_session(&root, json!([]));
+        let reply = {
+            let rid = peer.prompt(&sid, "write a file");
+            peer.response(rid)
+        };
+        assert_eq!(reply["result"], json!({"stopReason": "end_turn"}));
+        assert_eq!(
+            std::fs::read_to_string(root.join("hello.txt"))
+                .unwrap()
+                .trim(),
+            "hello"
+        );
+        let ends = peer.updates("tool_call_update");
+        assert_eq!(ends.last().unwrap()["status"], json!("completed"));
         peer.close();
     }
 

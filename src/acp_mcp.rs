@@ -649,6 +649,67 @@ fn worker_command() -> Vec<String> {
     ]
 }
 
+/// Write the session's ACP binding (`session.json` name history plus the transient
+/// marker with the endpoint). Used by Unix brokers and by the no-op non-Unix broker
+/// when the client supplied no MCP servers, so tombstones stay consistent everywhere.
+fn persist_binding(
+    directory: &Path,
+    specs: &[(String, Map<String, Value>)],
+    socket: &str,
+) -> Result<(), BrokerError> {
+    let old = binding(directory, true)
+        .map_err(|e| BrokerError::Other(e.0))?
+        .unwrap_or_default();
+    let old_names: Vec<String> = ["names", "removed"]
+        .iter()
+        .flat_map(|key| {
+            old.get(*key)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter_map(|n| n.as_str().map(str::to_string))
+        .collect();
+    let mut removed: Vec<String> = old_names
+        .into_iter()
+        .filter(|name| !specs.iter().any(|(n, _)| n == name))
+        .collect();
+    removed.sort();
+    removed.dedup();
+    // Keep names outside transient state too: losing the socket marker must
+    // not enable global fallback.
+    let mut info = match metadata(directory) {
+        Ok(info) => info,
+        Err(MetadataError::Value) => {
+            return Err(BrokerError::Value(
+                "Invalid session or MCP configuration.".into(),
+            ))
+        }
+        Err(MetadataError::Io(e)) => return Err(BrokerError::Other(e.to_string())),
+    };
+    let mut all_names: Vec<String> = removed
+        .iter()
+        .cloned()
+        .chain(specs.iter().map(|(name, _)| name.clone()))
+        .collect();
+    all_names.sort();
+    all_names.dedup();
+    info.insert(
+        "acp_mcp_names".into(),
+        Value::Array(all_names.into_iter().map(Value::String).collect()),
+    );
+    session::_atomic_write_json(&directory.join("session.json"), &Value::Object(info))
+        .map_err(|e| BrokerError::Other(e.to_string()))?;
+    let marker = json!({
+        "socket": socket,
+        "names": specs.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(),
+        "removed": removed,
+    });
+    session::_atomic_write_json(&directory.join(MARKER), &marker)
+        .map_err(|e| BrokerError::Other(e.to_string()))?;
+    Ok(())
+}
+
 impl Broker {
     pub fn new(
         directory: &Path,
@@ -659,14 +720,36 @@ impl Broker {
 
     #[cfg(not(unix))]
     fn with_worker(
-        _directory: &Path,
-        _specs: Vec<(String, Map<String, Value>)>,
+        directory: &Path,
+        specs: Vec<(String, Map<String, Value>)>,
         _worker_cmd: Vec<String>,
     ) -> Result<Self, BrokerError> {
-        // acp_mcp.py imports fcntl unconditionally: session MCP is POSIX-only upstream too.
-        Err(BrokerError::Other(
-            "session MCP requires Unix sockets".into(),
-        ))
+        // Native Windows has no Unix-socket broker yet. With no session MCP servers
+        // the broker is a no-op that still records the empty binding/tombstones, so
+        // `session/new` and `session/load` work for ordinary Mira sessions.
+        if !specs.is_empty() {
+            return Err(BrokerError::Other(
+                "session MCP requires named pipes or loopback TCP on Windows (not implemented)"
+                    .into(),
+            ));
+        }
+        let state = directory.join(".state");
+        std::fs::create_dir_all(&state).map_err(|e| BrokerError::Other(e.to_string()))?;
+        persist_binding(directory, &specs, "")?;
+        let inner = Arc::new(BrokerInner {
+            slots: HashMap::new(),
+            closed: AtomicBool::new(false),
+            epoch: AtomicU64::new(0),
+            capacity: Mutex::new(32),
+            lease: Mutex::new(None),
+            root: PathBuf::new(),
+        });
+        Ok(Broker {
+            inner,
+            directory: directory.to_path_buf(),
+            path: PathBuf::new(),
+            thread: Mutex::new(None),
+        })
     }
 
     #[cfg(unix)]
@@ -703,9 +786,6 @@ impl Broker {
             .collect();
         let setup =
             (|| -> Result<(PathBuf, PathBuf, std::os::unix::net::UnixListener), BrokerError> {
-                let old = binding(directory, true)
-                    .map_err(|e| BrokerError::Other(e.0))?
-                    .unwrap_or_default();
                 let root =
                     mkdtemp_tmp("freehand-acp-").map_err(|e| BrokerError::Other(e.to_string()))?;
                 let path = root.join("mcp.sock");
@@ -716,60 +796,7 @@ impl Broker {
                         return Err(BrokerError::Other(e.to_string()));
                     }
                 };
-                let written = (|| -> Result<(), BrokerError> {
-                    let old_names: Vec<String> = ["names", "removed"]
-                        .iter()
-                        .flat_map(|key| {
-                            old.get(*key)
-                                .and_then(Value::as_array)
-                                .cloned()
-                                .unwrap_or_default()
-                        })
-                        .filter_map(|n| n.as_str().map(str::to_string))
-                        .collect();
-                    let mut removed: Vec<String> = old_names
-                        .into_iter()
-                        .filter(|name| !specs.iter().any(|(n, _)| n == name))
-                        .collect();
-                    removed.sort();
-                    removed.dedup();
-                    // Keep names outside transient state too: losing the socket marker must
-                    // not enable global fallback.
-                    let mut info = match metadata(directory) {
-                        Ok(info) => info,
-                        Err(MetadataError::Value) => {
-                            return Err(BrokerError::Value(
-                                "Invalid session or MCP configuration.".into(),
-                            ))
-                        }
-                        Err(MetadataError::Io(e)) => return Err(BrokerError::Other(e.to_string())),
-                    };
-                    let mut all_names: Vec<String> = removed
-                        .iter()
-                        .cloned()
-                        .chain(specs.iter().map(|(name, _)| name.clone()))
-                        .collect();
-                    all_names.sort();
-                    all_names.dedup();
-                    info.insert(
-                        "acp_mcp_names".into(),
-                        Value::Array(all_names.into_iter().map(Value::String).collect()),
-                    );
-                    session::_atomic_write_json(
-                        &directory.join("session.json"),
-                        &Value::Object(info),
-                    )
-                    .map_err(|e| BrokerError::Other(e.to_string()))?;
-                    let marker = json!({
-                        "socket": path.to_string_lossy(),
-                        "names": specs.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(),
-                        "removed": removed,
-                    });
-                    session::_atomic_write_json(&directory.join(MARKER), &marker)
-                        .map_err(|e| BrokerError::Other(e.to_string()))?;
-                    Ok(())
-                })();
-                if let Err(e) = written {
+                if let Err(e) = persist_binding(directory, &specs, &path.to_string_lossy()) {
                     drop(listener);
                     let _ = std::fs::remove_dir_all(&root);
                     return Err(e);
@@ -821,7 +848,9 @@ impl Broker {
         if let Some(thread) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = thread.join();
         }
-        let _ = std::fs::remove_dir_all(&self.inner.root);
+        if !self.inner.root.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.inner.root);
+        }
         let mut lease = self.inner.lease.lock().unwrap_or_else(|e| e.into_inner());
         *lease = None;
     }
@@ -1167,6 +1196,7 @@ for line in sys.stdin:
             .unwrap()
     }
 
+    #[cfg(unix)]
     #[test]
     fn two_sessions_same_name_are_isolated_and_stale_fails() {
         let (root, _guard) = home_root("isolated");
@@ -1218,6 +1248,7 @@ for line in sys.stdin:
         assert!(error.0.contains("reconnect"), "{}", error.0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn rebinding_changes_endpoint_and_removed_name_never_falls_back() {
         let (root, _guard) = home_root("rebind");
@@ -1276,6 +1307,7 @@ for line in sys.stdin:
         unsafe { libc::close(dup) };
     }
 
+    #[cfg(unix)]
     #[test]
     fn missing_binding_fails_closed_and_can_be_reconnected() {
         let (root, _guard) = home_root("missing");
@@ -1296,6 +1328,7 @@ for line in sys.stdin:
         broker.close();
     }
 
+    #[cfg(unix)]
     #[test]
     fn cancel_stops_a_blocked_request_before_returning() {
         let (root, _guard) = home_root("cancel");
@@ -1325,6 +1358,7 @@ for line in sys.stdin:
         broker.close();
     }
 
+    #[cfg(unix)]
     #[test]
     fn owner_cannot_be_stolen_and_processes_are_reaped() {
         let (root, _guard) = home_root("owner");
@@ -1357,6 +1391,7 @@ for line in sys.stdin:
         broker.close();
     }
 
+    #[cfg(unix)]
     #[test]
     fn worker_io_serves_tools_and_call_over_the_pipe() {
         let (root, _guard) = home_root("worker");
@@ -1394,5 +1429,40 @@ for line in sys.stdin:
             .collect();
         assert_eq!(replies[0]["result"][0]["name"], json!("echo"));
         assert_eq!(replies[1]["result"]["content"][0]["text"], json!("hi"));
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn non_unix_empty_binding_works_and_keeps_tombstones() {
+        let (root, _guard) = home_root("non-unix");
+        // A session that once bound a client MCP server: dropping it must stay a tombstone.
+        std::fs::write(
+            root.join("session.json"),
+            json!({"id": "s", "acp_mcp_names": ["host"]}).to_string(),
+        )
+        .unwrap();
+        let broker = Broker::new(&root, Vec::new()).unwrap();
+        let marker: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join(MARKER)).unwrap()).unwrap();
+        assert_eq!(marker["socket"], json!(""));
+        assert_eq!(marker["names"], json!([]));
+        assert_eq!(marker["removed"], json!(["host"]));
+        let info = session::load_settings();
+        let known = servers(&info, &root).unwrap();
+        let (_, spec) = known.iter().find(|(n, _)| n == "host").unwrap();
+        assert_eq!(spec["_acp_removed"], json!(true));
+        broker.close();
+
+        let empty = temp_root("non-unix-empty");
+        Broker::new(&empty, Vec::new()).unwrap().close();
+        match Broker::new(&empty, vec![("host".into(), Map::new())]) {
+            Err(error) => assert!(
+                error
+                    .to_string()
+                    .contains("requires named pipes or loopback TCP"),
+                "{error}"
+            ),
+            Ok(_) => panic!("session MCP specs must be rejected on non-Unix"),
+        }
     }
 }

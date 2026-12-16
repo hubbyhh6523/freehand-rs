@@ -4289,20 +4289,47 @@ pub fn proxy_display(value: &str) -> String {
 
 fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|candidate| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::metadata(candidate)
-                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    let names = which_names(name);
+    for dir in std::env::split_paths(&path) {
+        for candidate_name in &names {
+            let candidate = dir.join(candidate_name);
+            let found = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::metadata(&candidate)
+                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                }
+                #[cfg(not(unix))]
+                {
+                    candidate.is_file()
+                }
+            };
+            if found {
+                return Some(candidate);
             }
-            #[cfg(not(unix))]
-            {
-                candidate.is_file()
-            }
-        })
+        }
+    }
+    None
+}
+
+// Windows executables carry an extension (`bash.exe`, `git.cmd`); PATH lookups have to
+// try PATHEXT entries for a bare name, the way CreateProcess/where.exe do.
+#[cfg(windows)]
+fn which_names(name: &str) -> Vec<String> {
+    let mut names = vec![name.to_string()];
+    if std::path::Path::new(name).extension().is_none() {
+        let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        for ext in pathext.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+            names.push(format!("{name}{ext}"));
+        }
+    }
+    names
+}
+
+#[cfg(not(windows))]
+fn which_names(name: &str) -> Vec<String> {
+    vec![name.to_string()]
 }
 
 /// Offline environment and security self-check: zero API calls, zero cost.
@@ -4343,6 +4370,12 @@ fn cmd_doctor(_ns: &Namespace) -> i32 {
         None => row(None, "git", "not found (/undo snapshots disabled)", &mut ok),
     }
     // 2. Shell
+    #[cfg(windows)]
+    let shell_bin = std::env::var_os("COMSPEC")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| which("cmd"));
+    #[cfg(not(windows))]
     let shell_bin = which("bash").or_else(|| which("sh"));
     row(
         Some(shell_bin.is_some()),
@@ -4351,7 +4384,11 @@ fn cmd_doctor(_ns: &Namespace) -> i32 {
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
             .as_deref()
-            .unwrap_or("neither bash nor sh found on PATH"),
+            .unwrap_or(if cfg!(windows) {
+                "cmd.exe not found on PATH"
+            } else {
+                "neither bash nor sh found on PATH"
+            }),
         &mut ok,
     );
     // 3. Credentials & private file permissions
@@ -4761,20 +4798,6 @@ pub fn main(argv: Vec<String>) -> i32 {
     // stdin pipe, never argv. The frozen desktop CLI takes the same hidden entry.
     if argv.first().map(String::as_str) == Some("__acp_mcp__") {
         return acp_mcp::worker();
-    }
-    if cfg!(target_os = "windows")
-        && !argv
-            .iter()
-            .any(|a| matches!(a.as_str(), "-h" | "--help" | "--version"))
-    {
-        eprintln!(
-            "Freehand does not run natively on Windows yet (it requires POSIX bash).\n\
-             Run Freehand inside WSL2 instead:\n\
-             \x20 1. PowerShell: wsl --install\n\
-             \x20 2. Inside WSL2: \
-             curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh"
-        );
-        return 2;
     }
     let parser = build_parser();
     let (rest, first) = first_message(&argv);
