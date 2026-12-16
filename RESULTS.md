@@ -79,6 +79,17 @@ open/read。HEAD 冷 p50 约 3.1–3.2 s 距理论下限 1.2–1.6 s 仍有
   既有并行时序 flaky，非本次改动引入。本阶段按验收规则只
   报告不修复；严格「20 次失败 0」未达成，修复该 flaky 后
   需重跑 20 次才能关闭此项。
+- **已修复（2026-12-16，验收后）**：根因是 broker 的 lease
+  flock 只靠 close fd 释放；broker 存活期间任何 fork 出的子
+  进程（并行测试的 subprocess、slot worker 本身）在 exec 前
+  都持有 lease fd 的副本，副本存在时 close 不释放 flock，
+  紧接着的 rebind 被误判「already connected」。修复为 lease
+  Drop 时显式 `LOCK_UN`（RAII 包装），并加确定性回归测试
+  `closing_broker_releases_lease_even_if_fd_was_duplicated`
+  （dup lease fd 模拟 fork 窗口，修复前稳定复现同一错误）。
+  验证：该用例单独连跑 30/30、`acp_mcp` 模块连跑 10/10、
+  全量连跑 3/3（477 单测 + 1 PTY），clippy/fmt 干净。严格
+  「20 次失败 0」仍需按原口径重跑 20 次关闭。
 - 另：`cargo clippy --all-targets --offline -- -D warnings`
   干净，`cargo fmt --check` 干净（本阶段复核）。
 
@@ -143,9 +154,8 @@ open/read。HEAD 冷 p50 约 3.1–3.2 s 距理论下限 1.2–1.6 s 仍有
 
 ## 6. 剩余风险与后续建议
 
-- **既有 flaky 测试**（§3）：`acp_mcp` rebinding 用例并行
-  时序竞争，建议单独修（绑定清理/重试或串行化该组用例），
-  修后重跑 20 次关闭稳定性项。
+- **既有 flaky 测试**（§3）：已修复（lease Drop 显式
+  `LOCK_UN`，见 §3 修复记录）；剩重跑 20 次关闭稳定性项。
 - **`session::info` 的 `first_user_text` 全解析**：无标题
   session 时 `info()` 全量解析 transcript 只为取首条 user
   文本，部分抵消 P6；建议流式/typed 早停扫描，单独一项。

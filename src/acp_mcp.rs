@@ -603,12 +603,30 @@ impl std::fmt::Display for BrokerError {
     }
 }
 
+/// The flocked `acp.lock` lease. Unlock explicitly on drop: closing the fd alone
+/// does not release a flock while a duplicate fd exists, and any subprocess forked
+/// while the broker is alive holds such a duplicate until it execs — without the
+/// explicit unlock an immediate rebind can be refused as already connected.
+struct Lease(std::fs::File);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
 struct BrokerInner {
     slots: HashMap<String, Arc<Slot>>,
     closed: AtomicBool,
     epoch: AtomicU64,
     capacity: Mutex<usize>,
-    lease: Mutex<Option<std::fs::File>>,
+    lease: Mutex<Option<Lease>>,
     root: PathBuf,
 }
 
@@ -673,6 +691,7 @@ impl Broker {
                 ));
             }
         }
+        let lease = Lease(lease);
         let slots: HashMap<String, Arc<Slot>> = specs
             .iter()
             .map(|(name, spec)| {
@@ -810,6 +829,19 @@ impl Broker {
     #[cfg(test)]
     fn root(&self) -> &Path {
         &self.inner.root
+    }
+
+    #[cfg(all(test, unix))]
+    fn lease_fd(&self) -> std::os::unix::io::RawFd {
+        use std::os::unix::io::AsRawFd;
+        self.inner
+            .lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .expect("lease held")
+            .0
+            .as_raw_fd()
     }
 
     #[cfg(test)]
@@ -1224,6 +1256,24 @@ for line in sys.stdin:
         let error = remote(&root, "host").tools().unwrap_err();
         assert!(error.0.contains("no longer"), "{}", error.0);
         broker.close();
+    }
+
+    /// A process forked while the broker holds its lease (any subprocess spawn in a
+    /// parallel test, or the slot worker itself) keeps a duplicate of the lease fd
+    /// until it execs. Closing the broker's own fd does not release the flock while
+    /// that duplicate exists, so close must unlock explicitly or an immediate
+    /// rebind is refused as "already connected".
+    #[cfg(unix)]
+    #[test]
+    fn closing_broker_releases_lease_even_if_fd_was_duplicated() {
+        let (root, _guard) = home_root("lease-dup");
+        let broker = broker_with_fake_worker(&root, Vec::new());
+        let dup = unsafe { libc::dup(broker.lease_fd()) };
+        assert!(dup >= 0);
+        broker.close();
+        let broker = broker_with_fake_worker(&root, Vec::new());
+        broker.close();
+        unsafe { libc::close(dup) };
     }
 
     #[test]
