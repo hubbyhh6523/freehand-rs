@@ -3335,15 +3335,27 @@ pub fn project_files(cwd: &Path) -> Vec<PathBuf> {
 
 pub fn environment(cwd: &Path) -> String {
     let os_name = platform_os_name();
-    let shell = Path::new(&std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string()))
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "sh".to_string());
+    let shell_line = if cfg!(windows) {
+        let shell_path = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
+        let shell = Path::new(&shell_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "cmd.exe".to_string());
+        format!(
+            "shell: {shell} (commands run via {shell} /D /S /C unless config.json shell overrides)"
+        )
+    } else {
+        let shell = Path::new(&std::env::var("SHELL").unwrap_or_else(|_| "sh".to_string()))
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "sh".to_string());
+        format!("shell: {shell} (commands run in bash -lc)")
+    };
     let t = local_time();
     let mut lines = vec![
         format!("cwd: {}", cwd.display()),
         format!("os: {os_name} ({})", platform_machine()),
-        format!("shell: {shell} (commands run in bash -lc)"),
+        shell_line,
         format!("date: {:04}-{:02}-{:02}", t.year, t.month, t.day),
     ];
     if let Some(root) = git_root(cwd) {

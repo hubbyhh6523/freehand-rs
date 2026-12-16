@@ -22,7 +22,7 @@
 //! runtime owned by the transport, as reqwest has no blocking build here.
 
 use std::collections::{HashSet, VecDeque};
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 use std::io::Read;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};

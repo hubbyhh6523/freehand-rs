@@ -634,7 +634,7 @@ pub fn read(service: &str, fresh: bool) -> Option<Value> {
     Some(value)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
