@@ -277,24 +277,70 @@ pub fn ensure(cwd: &Path) -> Result<Map<String, Value>, DaemonError> {
         call: &|state, path, body| call(state, path, body, 3.0),
         spawn: &spawn_daemon,
         start_timeout_s: START_TIMEOUT_S,
+        lock_path: auth::home().join("web.lock"),
     };
     ensure_with(cwd, &deps)
 }
 
 type CallFn<'a> =
-    dyn Fn(&Map<String, Value>, &str, Option<&Value>) -> Result<Value, DaemonError> + 'a;
+    dyn Fn(&Map<String, Value>, &str, Option<&Value>) -> Result<Value, DaemonError> + Sync + 'a;
 
 struct EnsureDeps<'a> {
     build: String,
     version: String,
-    read_state: &'a dyn Fn() -> Option<Map<String, Value>>,
-    ping: &'a dyn Fn(&Map<String, Value>) -> Option<Value>,
+    read_state: &'a (dyn Fn() -> Option<Map<String, Value>> + Sync),
+    ping: &'a (dyn Fn(&Map<String, Value>) -> Option<Value> + Sync),
     call: &'a CallFn<'a>,
-    spawn: &'a dyn Fn(&Path) -> Result<(), DaemonError>,
+    spawn: &'a (dyn Fn(&Path) -> Result<(), DaemonError> + Sync),
     start_timeout_s: f64,
+    /// The single-instance lock file (`~/.freehand/web.lock`; a temp path in tests).
+    lock_path: PathBuf,
+}
+
+/// The cross-process lock around [`ensure_with`]'s check-and-spawn (`web.lock`, flocked on
+/// Unix as auth.rs/connections.rs flock theirs; on Windows it does not serialize across
+/// processes, as theirs do not). Dropping releases it.
+struct EnsureLock {
+    _file: std::fs::File,
+}
+
+fn acquire_ensure_lock(path: &Path) -> Result<EnsureLock, DaemonError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            create_private_dir(parent)?;
+        }
+    }
+    // std opens files close-on-exec on Unix, so the daemon child spawn_daemon starts does
+    // not inherit this fd and cannot keep the lock held after ensure returns.
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        // SAFETY: flock on a live fd; LOCK_EX blocks until held, as fcntl.flock does.
+        // Closing the file (dropping the guard) releases it. A failure leaves the start
+        // unserialized, as in auth.rs/connections.rs; EINTR is retried so a signal does
+        // not silently drop the lock.
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+    }
+    Ok(EnsureLock { _file: file })
 }
 
 fn ensure_with(cwd: &Path, deps: &EnsureDeps<'_>) -> Result<Map<String, Value>, DaemonError> {
+    // One starter at a time across processes: without this, two clients could both find
+    // nothing running and both spawn, leaving one daemon untracked by web.json. The lock
+    // is held for the whole check/shutdown/spawn/wait, so the second starter re-reads the
+    // state the first one left and reuses its server.
+    let _lock = acquire_ensure_lock(&deps.lock_path)?;
     let build = &deps.build;
     let state = (deps.read_state)();
     let answer = state.as_ref().and_then(|s| (deps.ping)(s));
@@ -756,10 +802,10 @@ mod tests {
     }
 
     fn deps<'a>(
-        read_state: &'a dyn Fn() -> Option<Map<String, Value>>,
-        ping: &'a dyn Fn(&Map<String, Value>) -> Option<Value>,
+        read_state: &'a (dyn Fn() -> Option<Map<String, Value>> + Sync),
+        ping: &'a (dyn Fn(&Map<String, Value>) -> Option<Value> + Sync),
         call: &'a CallFn<'a>,
-        spawn: &'a dyn Fn(&Path) -> Result<(), DaemonError>,
+        spawn: &'a (dyn Fn(&Path) -> Result<(), DaemonError> + Sync),
     ) -> EnsureDeps<'a> {
         EnsureDeps {
             build: "build-b".into(),
@@ -769,6 +815,7 @@ mod tests {
             call,
             spawn,
             start_timeout_s: 2.0,
+            lock_path: tempdir("ensure-lock").join("web.lock"),
         }
     }
 
@@ -894,6 +941,55 @@ mod tests {
             .to_string()
             .starts_with("the background server did not start; see "));
         assert!(err.to_string().contains("web.log"));
+    }
+
+    // flock is the mechanism; on Windows the lock is a no-op (as auth.rs's is), so two
+    // starters there can still both spawn.
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_ensures_spawn_only_one_server() {
+        // Nothing running at first; spawn publishes the new server's state after a pause
+        // wide enough for the second ensure to race the first without the lock.
+        let current: Arc<Mutex<Option<Map<String, Value>>>> = Arc::new(Mutex::new(None));
+        let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let read = {
+            let current = Arc::clone(&current);
+            move || current.lock().unwrap().clone()
+        };
+        let ping = |s: &Map<String, Value>| {
+            (s.get("build").and_then(Value::as_str) == Some("build-b"))
+                .then(|| serde_json::json!({"build": "build-b", "busy": false}))
+        };
+        let call = |_: &Map<String, Value>, _: &str, _: Option<&Value>| Ok(Value::Null);
+        let spawn = {
+            let current = Arc::clone(&current);
+            let spawns = Arc::clone(&spawns);
+            move |_: &Path| {
+                spawns.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(150));
+                let mut new = state("http://127.0.0.1:2/?token=<redacted>");
+                new.insert("build".into(), Value::String("build-b".into()));
+                *current.lock().unwrap() = Some(new);
+                Ok(())
+            }
+        };
+        let mut d = deps(&read, &ping, &call, &spawn);
+        d.lock_path = tempdir("ensure-concurrent").join("web.lock");
+        let (first, second) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| ensure_with(Path::new("."), &d));
+            let b = scope.spawn(|| ensure_with(Path::new("."), &d));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_eq!(spawns.load(Ordering::SeqCst), 1, "only one server started");
+        // One starter spawned it; the other waited on the lock and reused it.
+        let reused = [&first, &second]
+            .iter()
+            .filter(|out| out["reused"] == true)
+            .count();
+        assert_eq!(reused, 1);
+        assert_eq!(first["url"], "http://127.0.0.1:2/?token=<redacted>");
+        assert_eq!(second["url"], "http://127.0.0.1:2/?token=<redacted>");
     }
 
     struct FakeServer {

@@ -2711,8 +2711,11 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
         } else if kind.is_symlink() {
             #[cfg(unix)]
             {
+                // Propagated, not ignored: move_path removes the source once the copy
+                // reports success, so a link that could not be recreated must fail the
+                // copy while the source is still there.
                 let target = std::fs::read_link(&src)?;
-                let _ = std::os::unix::fs::symlink(&target, &dst);
+                std::os::unix::fs::symlink(&target, &dst)?;
             }
             #[cfg(not(unix))]
             copy2(&src, &dst)?;
@@ -4488,5 +4491,25 @@ mod tests {
             json!("low high")
         );
         assert_eq!(sync_catalog(Some(""), 5.0).await.unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_fails_when_a_symlink_cannot_be_recreated() {
+        let root = temp_root("copy-tree-symlink");
+        let (from, to) = (root.join("from"), root.join("to"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("real.txt"), "real").unwrap();
+        std::os::unix::fs::symlink("real.txt", from.join("link.txt")).unwrap();
+        // A same-named file already at the destination makes symlink(2) fail.
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(to.join("link.txt"), "already here").unwrap();
+        assert!(copy_tree(&from, &to).is_err());
+        // The source is untouched, so move_path's remove-after-copy never runs on a
+        // copy that lost the link.
+        assert_eq!(
+            std::fs::read_link(from.join("link.txt")).unwrap(),
+            Path::new("real.txt")
+        );
     }
 }

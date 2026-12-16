@@ -771,7 +771,41 @@ impl Snapshots {
 
     fn save(&self, entries: &[Map<String, Value>]) {
         let value = Value::Array(entries.iter().cloned().map(Value::Object).collect());
-        let _ = std::fs::write(&self.index, format!("{}\n", dumps_indent1_ascii(&value)));
+        // Through a temporary file in the same directory, renamed over the index: truncating
+        // the index in place would leave a half-written file (and no undo entries) if the
+        // process dies or the write fails partway.
+        if let Err(e) = self.save_atomic(&format!("{}\n", dumps_indent1_ascii(&value))) {
+            eprintln!(
+                "freehand: could not save the snapshot index {}: {e}",
+                self.index.display()
+            );
+        }
+    }
+
+    fn save_atomic(&self, text: &str) -> std::io::Result<()> {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = self
+            .index
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let tmp = self.index.with_file_name(format!(
+            ".{name}.{}.{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let written = (|| {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&tmp, &self.index)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
     }
 
     fn commit(&self, message: &str) -> Result<String> {
@@ -1646,6 +1680,31 @@ impl Snapshots {
         };
         let mut checked: HashSet<PathBuf> = HashSet::new();
         for (_, path) in changes {
+            // A symlinked ancestor below the workdir would send the restore (write, checkout
+            // or removal alike) outside it. The workdir itself may be a link; only the
+            // components under it are checked.
+            let mut ancestor = self.workdir.clone();
+            let mut components = Path::new(path).components().peekable();
+            while let Some(component) = components.next() {
+                if components.peek().is_none() {
+                    break; // the file itself, not an ancestor
+                }
+                ancestor.push(component.as_os_str());
+                if std::fs::symlink_metadata(&ancestor)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    let shown = ancestor
+                        .strip_prefix(&self.workdir)
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|_| ancestor.display().to_string());
+                    return err(format!(
+                        "Cannot restore files: {shown} is a symbolic link, so restoring \
+                         {path} would write outside the working directory. No files were \
+                         changed; checkpoints were kept."
+                    ));
+                }
+            }
             let target = self.workdir.join(path);
             // Old file paths can now be inside a repository, even when that repository is
             // not selected.
@@ -2803,6 +2862,63 @@ mod tests {
             std::fs::read_to_string(sess.join("snapshots.json")).unwrap(),
             fixture
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_refuses_a_symlinked_ancestor() {
+        let (root, work, snaps, _env) = setup("symlink-ancestor");
+        std::fs::create_dir_all(work.join("link")).unwrap();
+        std::fs::write(work.join("link/file.txt"), "checkpointed\n").unwrap();
+        let commit = snaps.checkpoint("before the link").unwrap();
+        // The directory becomes a link out of the workdir, holding a same-named file.
+        std::fs::remove_dir_all(work.join("link")).unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("file.txt"), "outside\n").unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("link")).unwrap();
+        // Every restore shape goes through check_restore: writing the file back, and
+        // removing an added one under the link, are both refused.
+        for status in ["M", "D", "A"] {
+            let refused = snaps
+                .check_restore(&[(status.to_string(), "link/file.txt".to_string())])
+                .unwrap_err();
+            assert!(
+                refused.message().contains("link is a symbolic link"),
+                "{status}: {}",
+                refused.message()
+            );
+        }
+        let refused = snaps.restore(&commit).unwrap_err();
+        assert!(refused.message().contains("symbolic link"));
+        assert_eq!(
+            std::fs::read_to_string(outside.join("file.txt")).unwrap(),
+            "outside\n",
+            "the file outside the workdir was not written"
+        );
+        assert_eq!(snaps.entries().len(), 1, "the checkpoint is kept");
+    }
+
+    #[test]
+    fn saving_the_index_replaces_it_without_leaving_a_temporary_file() {
+        let (_root, _work, snaps, _env) = setup("save-atomic");
+        let entry = |commit: &str| {
+            let mut map = Map::new();
+            map.insert("commit".into(), json!(commit));
+            map.insert("label".into(), json!("turn"));
+            map
+        };
+        snaps.save_entries(&[entry("aaa")]);
+        assert_eq!(snaps.entries(), vec![entry("aaa")]);
+        // A second save replaces the first whole, as the rename does.
+        snaps.save_entries(&[entry("aaa"), entry("bbb")]);
+        assert_eq!(snaps.entries(), vec![entry("aaa"), entry("bbb")]);
+        let left: Vec<String> = std::fs::read_dir(snaps.index.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|item| item.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, vec!["snapshots.json".to_string()]);
     }
 
     #[test]
