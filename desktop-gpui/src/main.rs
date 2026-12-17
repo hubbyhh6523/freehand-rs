@@ -45,6 +45,8 @@ struct Root {
     notice: Option<String>,
     /// A folder waiting for the person to say whether they trust it.
     trust_ask: Option<String>,
+    /// Sessions made in this window that the server does not list yet (no message).
+    fresh: Vec<backend::Fresh>,
     settings: Option<Settings>,
     key_input: Entity<TextInput>,
     input: Entity<TextInput>,
@@ -94,6 +96,7 @@ impl Root {
             busy: false,
             notice: None,
             trust_ask: None,
+            fresh: Vec::new(),
             settings: None,
             key_input,
             input,
@@ -112,7 +115,9 @@ impl Root {
                 .spawn(async move { backend.projects() })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Ok(projects) = result {
+                if let Ok(mut projects) = result {
+                    let caught_up = backend::merge_fresh(&mut projects, &this.fresh);
+                    this.fresh.retain(|f| !caught_up.contains(&f.id));
                     this.load = Load::Ready(projects);
                     cx.notify();
                 }
@@ -321,6 +326,10 @@ impl Root {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(id) => {
+                        this.fresh.push(backend::Fresh {
+                            id: id.clone(),
+                            folder: folder.clone(),
+                        });
                         this.refresh_sidebar(cx);
                         this.open(id, cx);
                     }

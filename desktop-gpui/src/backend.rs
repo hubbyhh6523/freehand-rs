@@ -348,10 +348,13 @@ fn refusal_text(status: u16, body: &Value) -> String {
         .get("error")
         .or_else(|| body.get("message"))
         .and_then(Value::as_str)
-        .unwrap_or("request refused");
-    match body.get("code").and_then(Value::as_str) {
-        Some("needs_trust") => format!("needs_trust: {message}"),
-        _ => format!("{message} (HTTP {status})"),
+        .filter(|m| !m.is_empty());
+    match (body.get("code").and_then(Value::as_str), message) {
+        (Some("needs_trust"), m) => format!("needs_trust: {}", m.unwrap_or("untrusted folder")),
+        // The server's own words are for the person; the status number is only for
+        // the case where it said nothing.
+        (_, Some(m)) => m.to_string(),
+        (_, None) => format!("request refused (HTTP {status})"),
     }
 }
 
@@ -481,6 +484,46 @@ fn parse_sessions(rows: Option<&Value>) -> Vec<Session> {
         .unwrap_or_default()
 }
 
+/// A session just made in this window. The server lists a session only once it has a
+/// message, so until then the window keeps it in the sidebar itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fresh {
+    pub id: String,
+    pub folder: String,
+}
+
+/// Puts each session in `fresh` into its project's list, unless the server already lists
+/// it. Returns the ids the server has caught up on, which can leave `fresh`.
+pub fn merge_fresh(projects: &mut [Project], fresh: &[Fresh]) -> Vec<String> {
+    let listed: std::collections::HashSet<String> = projects
+        .iter()
+        .flat_map(|p| p.sessions.iter().map(|s| s.id.clone()))
+        .collect();
+    let mut caught_up = Vec::new();
+    for item in fresh {
+        if listed.contains(&item.id) {
+            caught_up.push(item.id.clone());
+            continue;
+        }
+        if let Some(project) = projects
+            .iter_mut()
+            .find(|p| p.path.as_deref() == Some(item.folder.as_str()))
+        {
+            project.sessions.insert(
+                0,
+                Session {
+                    id: item.id.clone(),
+                    title: String::new(),
+                    busy: false,
+                    pinned: false,
+                },
+            );
+            project.count += 1;
+        }
+    }
+    caught_up
+}
+
 pub fn parse_projects(state: &Value) -> Vec<Project> {
     let mut out: Vec<Project> = state
         .get("projects")
@@ -572,10 +615,8 @@ mod tests {
     fn refusals_name_the_trust_question() {
         let body = json!({"error": "Do you trust the files in this folder?", "code": "needs_trust"});
         assert!(refusal_text(409, &body).starts_with("needs_trust:"));
-        assert_eq!(
-            refusal_text(500, &json!({"error": "boom"})),
-            "boom (HTTP 500)"
-        );
+        assert_eq!(refusal_text(500, &json!({"error": "boom"})), "boom");
+        assert_eq!(refusal_text(502, &json!({})), "request refused (HTTP 502)");
     }
 
     #[test]
@@ -617,6 +658,26 @@ mod tests {
         assert_eq!(h[0].kind, Kind::User);
         assert_eq!(h[1].text, "bash dir");
         assert_eq!(h[2].kind, Kind::Assistant);
+    }
+
+    #[test]
+    fn a_new_empty_session_shows_until_the_server_lists_it() {
+        let state = json!({"projects": [
+            {"name": "app", "path": "C:\\app", "count": 1, "sessions": [{"id": "old"}]}
+        ]});
+        let fresh = vec![
+            Fresh { id: "new".into(), folder: "C:\\app".into() },
+            Fresh { id: "old".into(), folder: "C:\\app".into() },
+            Fresh { id: "lost".into(), folder: "C:\\gone".into() },
+        ];
+        let mut projects = parse_projects(&state);
+        let caught_up = merge_fresh(&mut projects, &fresh);
+        let ids: Vec<_> = projects[0].sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["new", "old"]);
+        assert_eq!(projects[0].count, 2);
+        // Only the one the server now lists can leave the list; one whose folder is not
+        // shown stays (it is not lost, just not on screen).
+        assert_eq!(caught_up, vec!["old".to_string()]);
     }
 
     #[test]
