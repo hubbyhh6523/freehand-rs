@@ -111,16 +111,34 @@ fn start_server() -> Result<Backend, String> {
 
 impl Backend {
     pub fn connect() -> Result<Backend, String> {
-        let saved = std::fs::read_to_string(home().join("web.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|state| backend_from_state(&state));
+        let saved = Self::saved();
         if let Some(backend) = saved {
             if backend.get("/api/ping").is_ok() {
                 return Ok(backend);
             }
         }
         start_server()
+    }
+
+    /// The server recorded in `web.json`, if any (not checked to be alive).
+    fn saved() -> Option<Backend> {
+        std::fs::read_to_string(home().join("web.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|state| backend_from_state(&state))
+    }
+
+    /// For a dropped connection: the server may have ended and come back on another port
+    /// with another token. Returns the one that answers now, if it is not this one.
+    pub fn rediscover(&self) -> Option<Backend> {
+        if self.get("/api/ping").is_ok() {
+            return None;
+        }
+        let found = Self::saved().filter(|b| b.base != self.base || b.token != self.token);
+        match found {
+            Some(b) if b.get("/api/ping").is_ok() => Some(b),
+            _ => start_server().ok().filter(|b| b.base != self.base || b.token != self.token),
+        }
     }
 
     /// Asks the background server to end. Used by the uninstaller so its file can be removed.
@@ -265,17 +283,24 @@ impl Backend {
     }
 
     /// Blocks reading the session's event stream, calling `on_event` for each event,
-    /// until the connection ends or `on_event` returns false.
+    /// until the connection ends or `on_event` returns false. `after` is the last
+    /// sequence number already seen: the server then replays what came after it.
     pub fn stream(
         &self,
         id: &str,
-        mut on_event: impl FnMut(Event) -> bool,
+        after: Option<i64>,
+        mut on_event: impl FnMut(Seen) -> bool,
     ) -> Result<(), String> {
         use std::io::{BufRead, BufReader};
-        let path = format!("/api/sessions/{id}/events");
+        let mut path = format!("/api/sessions/{id}/events");
+        if let Some(after) = after {
+            path.push_str(&format!("?after={after}"));
+        }
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_recv_body(Some(Duration::from_secs(120)))
+            // The server sends a comment line every 15 s; silence for longer is a dead
+            // connection, not a quiet session.
+            .timeout_recv_body(Some(Duration::from_secs(45)))
             .build()
             .into();
         let response = agent
@@ -286,14 +311,64 @@ impl Backend {
         let reader = BufReader::new(response.into_body().into_reader());
         for line in reader.lines() {
             let line = line.map_err(|e| format!("event stream: {e}"))?;
-            if let Some(event) = parse_event(&line) {
-                if !on_event(event) {
-                    break;
+            if let Some(seen) = parse_seen(&line) {
+                if !on_event(seen) {
+                    return Ok(());
                 }
             }
         }
-        Ok(())
+        Err("the event stream ended".to_string())
     }
+}
+
+/// One event with its place in the stream.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Seen {
+    pub event: Event,
+    pub seq: Option<i64>,
+    /// Only on the first event of a connection: whether the server filled in what was
+    /// missed since `after`. False means the gap is lost and the history must be read again.
+    pub resumed: Option<bool>,
+}
+
+pub fn parse_seen(line: &str) -> Option<Seen> {
+    let event = parse_event(line)?;
+    let json: Value = serde_json::from_str(line.strip_prefix("data:")?.trim()).ok()?;
+    Some(Seen {
+        event,
+        seq: json.get("seq").and_then(Value::as_i64),
+        resumed: json.get("resumed").and_then(Value::as_bool),
+    })
+}
+
+/// What to do with the screen when a connection is made again.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Catch {
+    /// The server replayed the gap: keep the screen, carry on.
+    Continue,
+    /// The gap could not be replayed (too old, or the server restarted): read the
+    /// history again so nothing is missing or doubled.
+    Reload,
+}
+
+pub fn catch_up(asked_after: Option<i64>, hello_resumed: bool) -> Catch {
+    match (asked_after, hello_resumed) {
+        (Some(_), true) => Catch::Continue,
+        (Some(_), false) => Catch::Reload,
+        // A first connection starts from the history just read.
+        (None, _) => Catch::Continue,
+    }
+}
+
+/// Waits before the next try: 1, 2, 4, 8 s, then every 10 s.
+pub fn backoff(attempt: u32) -> Duration {
+    Duration::from_secs(match attempt {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        3 => 8,
+        _ => 10,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -617,6 +692,31 @@ mod tests {
         assert!(refusal_text(409, &body).starts_with("needs_trust:"));
         assert_eq!(refusal_text(500, &json!({"error": "boom"})), "boom");
         assert_eq!(refusal_text(502, &json!({})), "request refused (HTTP 502)");
+    }
+
+    #[test]
+    fn seen_events_carry_their_place_and_whether_the_gap_was_replayed() {
+        let hello = parse_seen(r#"data: {"type":"hello","state":{"busy":false},"resumed":true,"seq":7}"#)
+            .unwrap();
+        assert_eq!(hello.seq, Some(7));
+        assert_eq!(hello.resumed, Some(true));
+        let text = parse_seen(r#"data: {"type":"text","delta":"x","seq":8}"#).unwrap();
+        assert_eq!(text.seq, Some(8));
+        assert_eq!(text.resumed, None);
+        assert!(parse_seen(": ping").is_none());
+    }
+
+    #[test]
+    fn a_gap_that_was_not_replayed_reloads_the_history() {
+        assert_eq!(catch_up(None, false), Catch::Continue);
+        assert_eq!(catch_up(Some(5), true), Catch::Continue);
+        assert_eq!(catch_up(Some(5), false), Catch::Reload);
+    }
+
+    #[test]
+    fn retries_slow_down_and_settle() {
+        let secs: Vec<u64> = (0..7).map(|n| backoff(n).as_secs()).collect();
+        assert_eq!(secs, vec![1, 2, 4, 8, 10, 10, 10]);
     }
 
     #[test]

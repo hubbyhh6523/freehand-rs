@@ -12,7 +12,8 @@ use gpui::{
 };
 use gpui_platform::application;
 use input::{Submitted, TextInput};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 enum Load {
@@ -52,6 +53,8 @@ struct Root {
     input: Entity<TextInput>,
     scroll: ScrollHandle,
     stream_gen: u64,
+    /// The event stream is down and being retried.
+    reconnecting: bool,
 }
 
 impl Root {
@@ -102,6 +105,7 @@ impl Root {
             input,
             scroll: ScrollHandle::new(),
             stream_gen: 0,
+            reconnecting: false,
         }
     }
 
@@ -133,6 +137,7 @@ impl Root {
         self.selected = Some(id.clone());
         self.chat = Chat::Loading;
         self.busy = false;
+        self.reconnecting = false;
         self.notice = None;
         self.stream_gen += 1;
         let generation = self.stream_gen;
@@ -164,26 +169,114 @@ impl Root {
     }
 
     /// Follows the session's event stream on a worker thread and applies each event here.
+    /// When the connection drops it tries again, asking the server for what it missed.
     fn listen(&mut self, backend: Backend, id: String, generation: u64, cx: &mut Context<Self>) {
-        let (tx, rx) = mpsc::channel::<Event>();
+        enum Msg {
+            Event(Event),
+            /// The connection is down; trying again.
+            Down,
+            /// The connection is back.
+            Up,
+            /// What was missed could not be replayed: read the history again.
+            Reload,
+            /// The server came back at another address (it ends when idle, and starts
+            /// again with a new port and token).
+            Moved(Backend),
+        }
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let alive = Arc::new(AtomicBool::new(true));
+        let worker_alive = Arc::clone(&alive);
         std::thread::spawn(move || {
-            let _ = backend.stream(&id, |event| tx.send(event).is_ok());
-        });
-        cx.spawn(async move |this, cx| loop {
-            let mut batch = Vec::new();
-            while let Ok(event) = rx.try_recv() {
-                batch.push(event);
+            let mut backend = backend;
+            let mut last_seq: Option<i64> = None;
+            let mut attempt = 0u32;
+            let mut was_down = false;
+            while worker_alive.load(Ordering::Relaxed) {
+                let asked = last_seq;
+                let mut first = true;
+                let tx_events = tx.clone();
+                let result = backend.stream(&id, asked, |seen| {
+                    if first {
+                        first = false;
+                        attempt = 0;
+                        if was_down {
+                            let _ = tx_events.send(Msg::Up);
+                            was_down = false;
+                        }
+                        if backend::catch_up(asked, seen.resumed.unwrap_or(false))
+                            == backend::Catch::Reload
+                        {
+                            let _ = tx_events.send(Msg::Reload);
+                        }
+                    }
+                    if let Some(seq) = seen.seq {
+                        last_seq = Some(seq);
+                    }
+                    tx_events.send(Msg::Event(seen.event)).is_ok()
+                        && worker_alive.load(Ordering::Relaxed)
+                });
+                if !worker_alive.load(Ordering::Relaxed) || result.is_ok() {
+                    return;
+                }
+                if !was_down {
+                    was_down = true;
+                    if tx.send(Msg::Down).is_err() {
+                        return;
+                    }
+                }
+                std::thread::sleep(backend::backoff(attempt));
+                attempt = attempt.saturating_add(1);
+                if let Some(moved) = backend.rediscover() {
+                    // A new server has none of the old one's sequence numbers.
+                    last_seq = None;
+                    backend = moved.clone();
+                    if tx.send(Msg::Moved(moved)).is_err() {
+                        return;
+                    }
+                }
             }
-            let disconnected = matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
-            if !batch.is_empty() {
-                let alive = this
+        });
+        cx.spawn(async move |this, cx| {
+            // Stops the worker when this task ends, however it ends.
+            struct Stop(Arc<AtomicBool>);
+            impl Drop for Stop {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Relaxed);
+                }
+            }
+            let _stop = Stop(alive);
+            loop {
+                let mut batch = Vec::new();
+                while let Ok(msg) = rx.try_recv() {
+                    batch.push(msg);
+                }
+                let disconnected = matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+                let current = this
                     .update(cx, |this, cx| {
                         if this.stream_gen != generation {
                             return false;
                         }
+                        if batch.is_empty() {
+                            return true;
+                        }
                         let mut finished = false;
-                        for event in batch {
-                            finished |= this.apply(event);
+                        let mut reload = false;
+                        for msg in batch {
+                            match msg {
+                                Msg::Event(event) => finished |= this.apply(event),
+                                Msg::Down => this.reconnecting = true,
+                                Msg::Up => this.reconnecting = false,
+                                Msg::Reload => reload = true,
+                                Msg::Moved(backend) => {
+                                    this.backend = Some(backend);
+                                    // The new server's sequence numbers start over, so
+                                    // what is on screen may not match it.
+                                    reload = true;
+                                }
+                            }
+                        }
+                        if reload {
+                            this.reload_history(generation, cx);
                         }
                         this.scroll.scroll_to_bottom();
                         cx.notify();
@@ -193,21 +286,37 @@ impl Root {
                         true
                     })
                     .unwrap_or(false);
-                if !alive {
+                if !current || disconnected {
                     return;
                 }
-            } else if !this
-                .update(cx, |this, _| this.stream_gen == generation)
-                .unwrap_or(false)
-            {
-                return;
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
             }
-            if disconnected {
-                return;
-            }
-            cx.background_executor()
-                .timer(Duration::from_millis(60))
+        })
+        .detach();
+    }
+
+    /// Reads the whole history again, for when events were missed that cannot be replayed.
+    fn reload_history(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let (Some(backend), Some(id)) = (self.backend.clone(), self.selected.clone()) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.history(&id) })
                 .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.stream_gen != generation {
+                    return;
+                }
+                if let Ok(entries) = result {
+                    this.chat = Chat::Ready(entries);
+                    this.scroll.scroll_to_bottom();
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -782,9 +891,13 @@ impl Root {
     }
 
     fn input_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let status = match (&self.notice, self.busy) {
-            (Some(notice), _) => Some((notice.clone(), 0xf14c4c)),
-            (None, true) => Some(("freehand is working...".to_string(), 0x9d9d9d)),
+        let status = match (&self.notice, self.reconnecting, self.busy) {
+            (Some(notice), _, _) => Some((notice.clone(), 0xf14c4c)),
+            (None, true, _) => Some((
+                "Connection lost - reconnecting...".to_string(),
+                0xe5c07b,
+            )),
+            (None, false, true) => Some(("freehand is working...".to_string(), 0x9d9d9d)),
             _ => None,
         };
         let mut bar = div()
