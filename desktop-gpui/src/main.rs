@@ -817,7 +817,32 @@ impl Root {
         }
         let mut line = div().flex().items_center().gap_2();
         if let Some((text, color)) = status {
-            line = line.child(div().flex_1().text_xs().text_color(rgb(color)).child(text));
+            // A server message can run to several lines (the sign-in choices): its own
+            // block, wrapped and capped, so it never runs under the Stop button.
+            let multi = text.contains('\n');
+            let mut note = div()
+                .id("status")
+                .flex_1()
+                .min_w_0()
+                .max_h(px(110.0))
+                .overflow_y_scroll()
+                .text_xs()
+                .text_color(rgb(color));
+            if multi {
+                note = note
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(0x2c1f1f))
+                    .font_family("Consolas")
+                    .flex()
+                    .flex_col();
+                for row in text.lines() {
+                    note = note.child(div().whitespace_normal().child(row.to_string()));
+                }
+            } else {
+                note = note.child(text);
+            }
+            line = line.child(note);
         }
         if self.busy {
             line = line.child(button("stop", "Stop").on_click(cx.listener(|this, _, _, cx| {

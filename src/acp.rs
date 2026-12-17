@@ -573,17 +573,7 @@ fn obj(v: Value) -> Map<String, Value> {
 /// Strip the `\\?\` verbatim prefix Windows canonicalize adds, so paths stored in
 /// config.json and handed to cmd.exe/PowerShell stay ordinary drive/UNC paths.
 fn normalize_windows_path(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let text = path.to_string_lossy();
-        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{rest}"));
-        }
-        if let Some(rest) = text.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
-    }
-    path
+    crate::snapshots::plain(path)
 }
 
 fn canonicalize_path(path: &Path) -> PathBuf {

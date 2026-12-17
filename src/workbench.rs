@@ -241,7 +241,7 @@ pub fn git_root(cwd: &Path) -> Result<PathBuf> {
 
 /// Python `Path.resolve()` (strict=False) for a path git just reported (it exists).
 pub fn resolve(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    crate::snapshots::plain(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
 /// workbench.endpoint: an http(s) URL without credentials, query or fragment; plain HTTP only on

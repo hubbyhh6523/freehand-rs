@@ -132,10 +132,31 @@ pub fn store_for(workdir: &Path) -> PathBuf {
     root.join("snapshots").join(format!("{name}-{key}"))
 }
 
+/// Windows `canonicalize` returns `\\?\C:\...`; that form leaks into stored project paths,
+/// the sidebar and the trust question, and does not compare equal to the same folder
+/// written normally. Take the prefix off; on other systems the path is returned as is.
+pub(crate) fn plain(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            // `\\?\C:\x` only: a device or GUID path (`\\?\Volume{..}`) has no short form.
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
 /// `Path.resolve()`: absolute, symlinks resolved as far as the path exists.
 pub(crate) fn resolve(path: &Path) -> PathBuf {
     if let Ok(p) = std::fs::canonicalize(path) {
-        return p;
+        return plain(p);
     }
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -149,7 +170,7 @@ pub(crate) fn resolve(path: &Path) -> PathBuf {
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
     loop {
         if let Ok(p) = std::fs::canonicalize(prefix) {
-            let mut out = p;
+            let mut out = plain(p);
             for part in rest.iter().rev() {
                 out.push(part);
             }
@@ -2040,6 +2061,35 @@ fn literal(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn plain_strips_the_verbatim_prefix_only_where_a_short_form_exists() {
+        let p = |s: &str| plain(PathBuf::from(s));
+        assert_eq!(p(r"\\?\C:\Users\me"), PathBuf::from(r"C:\Users\me"));
+        assert_eq!(p(r"\\?\UNC\srv\share\x"), PathBuf::from(r"\\srv\share\x"));
+        assert_eq!(p(r"C:\Users\me"), PathBuf::from(r"C:\Users\me"));
+        let device = r"\\?\Volume{0b1c}\x";
+        assert_eq!(p(device), PathBuf::from(device));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_of_a_real_folder_has_no_verbatim_prefix() {
+        let dir = std::env::temp_dir();
+        let resolved = resolve(&dir);
+        assert!(
+            !resolved.to_string_lossy().starts_with(r"\\?\"),
+            "{}",
+            resolved.display()
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn plain_leaves_paths_alone_off_windows() {
+        assert_eq!(plain(PathBuf::from("/a/b")), PathBuf::from("/a/b"));
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);

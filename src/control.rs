@@ -2764,7 +2764,7 @@ fn expand_user(path: &Path) -> PathBuf {
 }
 
 fn resolve(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    crate::snapshots::plain(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
 /// Follow another process's turn: when the journal grows while nothing runs here, the
