@@ -1,10 +1,12 @@
 mod backend;
 mod input;
+mod markdown;
 
 use backend::{Backend, Entry, Event, Kind, Project};
 use gpui::{
-    div, prelude::*, px, rgb, size, App, Bounds, Context, Entity, ScrollHandle,
-    Window, WindowBounds, WindowOptions,
+    div, prelude::*, px, rgb, size, App, Bounds, Context, Entity, FontStyle, FontWeight,
+    HighlightStyle, ScrollHandle, SharedString, StyledText, UnderlineStyle, Window, WindowBounds,
+    WindowOptions,
 };
 use gpui_platform::application;
 use input::{Submitted, TextInput};
@@ -508,6 +510,94 @@ fn button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
         .child(label)
 }
 
+fn inline_text(inline: &markdown::Inline) -> StyledText {
+    let highlights = inline.spans.iter().map(|span| {
+        let style = match span.mark {
+            markdown::Mark::Bold => HighlightStyle {
+                font_weight: Some(FontWeight::BOLD),
+                ..Default::default()
+            },
+            markdown::Mark::Italic => HighlightStyle {
+                font_style: Some(FontStyle::Italic),
+                ..Default::default()
+            },
+            markdown::Mark::Code => HighlightStyle {
+                color: Some(rgb(0xce9178).into()),
+                background_color: Some(rgb(0x333333).into()),
+                ..Default::default()
+            },
+            markdown::Mark::Link => HighlightStyle {
+                color: Some(rgb(0x4fa6ff).into()),
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(rgb(0x4fa6ff).into()),
+                    wavy: false,
+                }),
+                ..Default::default()
+            },
+            markdown::Mark::Strike => HighlightStyle {
+                strikethrough: Some(gpui::StrikethroughStyle {
+                    thickness: px(1.0),
+                    color: None,
+                }),
+                ..Default::default()
+            },
+        };
+        (span.range.clone(), style)
+    });
+    StyledText::new(SharedString::from(inline.text.clone())).with_highlights(highlights)
+}
+
+fn markdown_view(source: &str) -> gpui::Div {
+    let mut column = div().flex().flex_col().gap_2();
+    for block in markdown::parse(source) {
+        column = column.child(match block {
+            markdown::Block::Paragraph(p) => div().child(inline_text(&p)),
+            markdown::Block::Heading(level, h) => div()
+                .font_weight(FontWeight::BOLD)
+                .text_size(match level {
+                    1 => px(22.0),
+                    2 => px(19.0),
+                    _ => px(16.5),
+                })
+                .child(inline_text(&h)),
+            markdown::Block::Code { lang, text } => {
+                let mut block = div()
+                    .flex()
+                    .flex_col()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(0x1a1a1a))
+                    .font_family("Consolas")
+                    .text_size(px(13.0))
+                    .text_color(rgb(0xd4d4d4));
+                if !lang.is_empty() {
+                    block = block.child(div().text_xs().text_color(rgb(0x6e6e6e)).child(lang));
+                }
+                block.child(text)
+            }
+            markdown::Block::Item {
+                marker,
+                depth,
+                body,
+            } => div()
+                .flex()
+                .gap_2()
+                .pl(px(14.0 * depth as f32))
+                .child(div().flex_none().text_color(rgb(0x9d9d9d)).child(marker))
+                .child(div().flex_1().child(inline_text(&body))),
+            markdown::Block::Quote(q) => div()
+                .pl_3()
+                .border_l_2()
+                .border_color(rgb(0x555555))
+                .text_color(rgb(0xa0a0a0))
+                .child(inline_text(&q)),
+            markdown::Block::Rule => div().h(px(1.0)).bg(rgb(0x444444)),
+        });
+    }
+    column
+}
+
 fn bubble(entry: &Entry) -> gpui::Div {
     let (label, color, background) = match entry.kind {
         Kind::User => ("You", 0xffffff, 0x2f3b4c),
@@ -515,6 +605,11 @@ fn bubble(entry: &Entry) -> gpui::Div {
         Kind::Thought => ("thinking", 0x8a8a8a, 0x1e1e1e),
         Kind::Tool => ("tool", 0xc9b26b, 0x2a2a24),
         Kind::Note => ("note", 0x8a8a8a, 0x1e1e1e),
+    };
+    let body = if entry.kind == Kind::Assistant {
+        markdown_view(&entry.text)
+    } else {
+        div().child(entry.text.clone())
     };
     div()
         .flex()
@@ -525,7 +620,7 @@ fn bubble(entry: &Entry) -> gpui::Div {
         .bg(rgb(background))
         .text_color(rgb(color))
         .child(div().text_xs().text_color(rgb(0x7a7a7a)).child(label))
-        .child(entry.text.clone())
+        .child(body)
 }
 
 impl Render for Root {
