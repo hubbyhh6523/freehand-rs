@@ -118,6 +118,62 @@ impl Backend {
     pub fn projects(&self) -> Result<Vec<Project>, String> {
         Ok(parse_projects(&self.get("/api/state")?))
     }
+
+    pub fn history(&self, id: &str) -> Result<Vec<Entry>, String> {
+        Ok(parse_history(&self.get(&format!("/api/sessions/{id}"))?))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    User,
+    Assistant,
+    Thought,
+    Tool,
+    Note,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub kind: Kind,
+    pub text: String,
+}
+
+pub fn parse_history(body: &Value) -> Vec<Entry> {
+    let text_of = |e: &Value, key: &str| {
+        e.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    body.get("history")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|e| {
+                    let (kind, text) = match e.get("type")?.as_str()? {
+                        "user" => (Kind::User, text_of(e, "text")),
+                        "assistant" => (Kind::Assistant, text_of(e, "text")),
+                        "thought" => (Kind::Thought, text_of(e, "text")),
+                        "tool" => {
+                            let name = text_of(e, "name");
+                            let command = e
+                                .get("args")
+                                .and_then(|a| a.get("command"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            (Kind::Tool, format!("{name} {command}").trim().to_string())
+                        }
+                        "compaction" => (Kind::Note, text_of(e, "note")),
+                        "interrupt" => (Kind::Note, "Interrupted".to_string()),
+                        _ => return None,
+                    };
+                    (!text.is_empty()).then_some(Entry { kind, text })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn parse_session(row: &Value) -> Option<Session> {
@@ -188,6 +244,22 @@ mod tests {
         assert_eq!(b.base, "http://127.0.0.1:5000");
         assert_eq!(b.token, "t");
         assert!(backend_from_state(&json!({"url": "", "token": "t"})).is_none());
+    }
+
+    #[test]
+    fn history_keeps_readable_entries() {
+        let body = json!({"history": [
+            {"type": "user", "text": "hi"},
+            {"type": "tool", "name": "bash", "args": {"command": "dir"}},
+            {"type": "assistant", "text": "done"},
+            {"type": "turn_end", "status": "end_turn"},
+            {"type": "assistant", "text": ""}
+        ]});
+        let h = parse_history(&body);
+        assert_eq!(h.len(), 3);
+        assert_eq!(h[0].kind, Kind::User);
+        assert_eq!(h[1].text, "bash dir");
+        assert_eq!(h[2].kind, Kind::Assistant);
     }
 
     #[test]
