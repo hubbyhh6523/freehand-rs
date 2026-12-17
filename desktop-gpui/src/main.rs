@@ -3,7 +3,7 @@ mod input;
 
 use backend::{Backend, Entry, Event, Kind, Project};
 use gpui::{
-    div, prelude::*, px, rgb, size, App, AppContext as _, Bounds, Context, Entity, ScrollHandle,
+    div, prelude::*, px, rgb, size, App, Bounds, Context, Entity, ScrollHandle,
     Window, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
@@ -167,10 +167,9 @@ impl Root {
                 if !alive {
                     return;
                 }
-            } else if this
+            } else if !this
                 .update(cx, |this, _| this.stream_gen == generation)
                 .unwrap_or(false)
-                == false
             {
                 return;
             }
