@@ -151,9 +151,9 @@ impl Root {
     }
 
     fn messages(&self) -> impl IntoElement {
-        let pane = div().id("messages").flex().flex_col().flex_1().h_full();
+        let pane = || div().id("messages").flex().flex_col().flex_1().h_full();
         let hint = |text: String, color: u32| {
-            pane.clone()
+            pane()
                 .items_center()
                 .justify_center()
                 .text_color(rgb(color))
@@ -165,7 +165,7 @@ impl Root {
             Chat::Failed(message) => hint(message.clone(), 0xf14c4c),
             Chat::Ready(entries) if entries.is_empty() => hint("Empty session".into(), 0x6e6e6e),
             Chat::Ready(entries) => {
-                let mut column = pane.overflow_y_scroll().p_4().gap_3();
+                let mut column = pane().overflow_y_scroll().p_4().gap_3();
                 for entry in entries {
                     column = column.child(bubble(entry));
                 }
