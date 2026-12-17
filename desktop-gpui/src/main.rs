@@ -424,8 +424,8 @@ impl Root {
                     .overflow_y_scroll()
                     .p_4()
                     .gap_3();
-                for entry in entries {
-                    column = column.child(bubble(entry));
+                for (index, entry) in entries.iter().enumerate() {
+                    column = column.child(bubble(index, entry));
                 }
                 column
             }
@@ -510,9 +510,9 @@ fn button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
         .child(label)
 }
 
-fn inline_text(inline: &markdown::Inline) -> StyledText {
+fn inline_text(id: impl Into<gpui::ElementId>, inline: &markdown::Inline) -> gpui::InteractiveText {
     let highlights = inline.spans.iter().map(|span| {
-        let style = match span.mark {
+        let style = match &span.mark {
             markdown::Mark::Bold => HighlightStyle {
                 font_weight: Some(FontWeight::BOLD),
                 ..Default::default()
@@ -526,7 +526,7 @@ fn inline_text(inline: &markdown::Inline) -> StyledText {
                 background_color: Some(rgb(0x333333).into()),
                 ..Default::default()
             },
-            markdown::Mark::Link => HighlightStyle {
+            markdown::Mark::Link(_) => HighlightStyle {
                 color: Some(rgb(0x4fa6ff).into()),
                 underline: Some(UnderlineStyle {
                     thickness: px(1.0),
@@ -545,14 +545,33 @@ fn inline_text(inline: &markdown::Inline) -> StyledText {
         };
         (span.range.clone(), style)
     });
-    StyledText::new(SharedString::from(inline.text.clone())).with_highlights(highlights)
+    let links: Vec<(std::ops::Range<usize>, String)> = inline
+        .spans
+        .iter()
+        .filter_map(|span| match &span.mark {
+            markdown::Mark::Link(url) => Some((span.range.clone(), url.clone())),
+            _ => None,
+        })
+        .collect();
+    let ranges = links.iter().map(|(range, _)| range.clone()).collect();
+    let styled =
+        StyledText::new(SharedString::from(inline.text.clone())).with_highlights(highlights);
+    gpui::InteractiveText::new(id, styled).on_click(ranges, move |index, _, cx| {
+        if let Some(url) = links
+            .get(index)
+            .and_then(|(_, url)| markdown::safe_url(url))
+        {
+            cx.open_url(url);
+        }
+    })
 }
 
-fn markdown_view(source: &str) -> gpui::Div {
+fn markdown_view(key: usize, source: &str) -> gpui::Div {
     let mut column = div().flex().flex_col().gap_2();
-    for block in markdown::parse(source) {
+    for (n, block) in markdown::parse(source).into_iter().enumerate() {
+        let id = (SharedString::from(format!("md-{key}")), n);
         column = column.child(match block {
-            markdown::Block::Paragraph(p) => div().child(inline_text(&p)),
+            markdown::Block::Paragraph(p) => div().child(inline_text(id, &p)),
             markdown::Block::Heading(level, h) => div()
                 .font_weight(FontWeight::BOLD)
                 .text_size(match level {
@@ -560,7 +579,7 @@ fn markdown_view(source: &str) -> gpui::Div {
                     2 => px(19.0),
                     _ => px(16.5),
                 })
-                .child(inline_text(&h)),
+                .child(inline_text(id, &h)),
             markdown::Block::Code { lang, text } => {
                 let mut block = div()
                     .flex()
@@ -585,20 +604,20 @@ fn markdown_view(source: &str) -> gpui::Div {
                 .gap_2()
                 .pl(px(14.0 * depth as f32))
                 .child(div().flex_none().text_color(rgb(0x9d9d9d)).child(marker))
-                .child(div().flex_1().child(inline_text(&body))),
+                .child(div().flex_1().child(inline_text(id, &body))),
             markdown::Block::Quote(q) => div()
                 .pl_3()
                 .border_l_2()
                 .border_color(rgb(0x555555))
                 .text_color(rgb(0xa0a0a0))
-                .child(inline_text(&q)),
+                .child(inline_text(id, &q)),
             markdown::Block::Rule => div().h(px(1.0)).bg(rgb(0x444444)),
         });
     }
     column
 }
 
-fn bubble(entry: &Entry) -> gpui::Div {
+fn bubble(index: usize, entry: &Entry) -> gpui::Div {
     let (label, color, background) = match entry.kind {
         Kind::User => ("You", 0xffffff, 0x2f3b4c),
         Kind::Assistant => ("freehand", 0xdddddd, 0x252526),
@@ -607,10 +626,23 @@ fn bubble(entry: &Entry) -> gpui::Div {
         Kind::Note => ("note", 0x8a8a8a, 0x1e1e1e),
     };
     let body = if entry.kind == Kind::Assistant {
-        markdown_view(&entry.text)
+        markdown_view(index, &entry.text)
     } else {
         div().child(entry.text.clone())
     };
+    let text = entry.text.clone();
+    let copy = div()
+        .id(("copy", index))
+        .px_2()
+        .rounded_sm()
+        .text_xs()
+        .cursor_pointer()
+        .text_color(rgb(0x7a7a7a))
+        .hover(|style| style.bg(rgb(0x37373d)).text_color(rgb(0xffffff)))
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+        })
+        .child("Copy");
     div()
         .flex()
         .flex_col()
@@ -619,7 +651,14 @@ fn bubble(entry: &Entry) -> gpui::Div {
         .rounded_md()
         .bg(rgb(background))
         .text_color(rgb(color))
-        .child(div().text_xs().text_color(rgb(0x7a7a7a)).child(label))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(div().text_xs().text_color(rgb(0x7a7a7a)).child(label))
+                .child(copy),
+        )
         .child(body)
 }
 

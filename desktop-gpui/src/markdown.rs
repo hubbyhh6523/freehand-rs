@@ -1,13 +1,19 @@
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mark {
     Bold,
     Italic,
     Code,
-    Link,
+    Link(String),
     Strike,
+}
+
+/// Only web links are opened from a reply: never a file path or another scheme.
+pub fn safe_url(url: &str) -> Option<&str> {
+    let lower = url.trim().to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://")).then_some(url.trim())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -125,7 +131,9 @@ pub fn parse(source: &str) -> Vec<Block> {
             Event::Start(Tag::Strong) => open.push((Mark::Bold, inline.text.len())),
             Event::Start(Tag::Emphasis) => open.push((Mark::Italic, inline.text.len())),
             Event::Start(Tag::Strikethrough) => open.push((Mark::Strike, inline.text.len())),
-            Event::Start(Tag::Link { .. }) => open.push((Mark::Link, inline.text.len())),
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                open.push((Mark::Link(dest_url.to_string()), inline.text.len()))
+            }
             Event::End(TagEnd::Strong)
             | Event::End(TagEnd::Emphasis)
             | Event::End(TagEnd::Strikethrough)
@@ -214,6 +222,27 @@ mod tests {
             })
             .collect();
         assert_eq!(markers, vec![("1.", 0), ("2.", 0), ("\u{2022}", 1)]);
+    }
+
+    #[test]
+    fn links_keep_their_target_and_only_web_urls_open() {
+        let blocks = parse("see [docs](https://example.com/a) now");
+        let Block::Paragraph(p) = &blocks[0] else {
+            panic!("paragraph expected")
+        };
+        assert_eq!(p.text, "see docs now");
+        assert_eq!(
+            p.spans,
+            vec![Span {
+                range: 4..8,
+                mark: Mark::Link("https://example.com/a".into())
+            }]
+        );
+        assert_eq!(safe_url("https://example.com"), Some("https://example.com"));
+        assert_eq!(safe_url("HTTP://x.test"), Some("HTTP://x.test"));
+        assert_eq!(safe_url("file:///C:/Windows/notepad.exe"), None);
+        assert_eq!(safe_url("javascript:alert(1)"), None);
+        assert_eq!(safe_url("C:\\Windows\\notepad.exe"), None);
     }
 
     #[test]
