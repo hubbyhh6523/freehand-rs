@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod backend;
 mod input;
 mod markdown;
@@ -1024,6 +1026,9 @@ impl Render for Root {
 }
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--stop-server") {
+        std::process::exit(if Backend::shutdown_saved() { 0 } else { 1 });
+    }
     application().run(|cx: &mut App| {
         input::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);

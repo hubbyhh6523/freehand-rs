@@ -99,6 +99,20 @@ impl Backend {
         start_server()
     }
 
+    /// Asks the background server to end. Used by the uninstaller so its file can be removed.
+    pub fn shutdown_saved() -> bool {
+        let saved = std::fs::read_to_string(home().join("web.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|state| backend_from_state(&state));
+        match saved {
+            Some(backend) => backend
+                .post("/api/shutdown", &serde_json::json!({}))
+                .is_ok(),
+            None => true,
+        }
+    }
+
     pub fn get(&self, path: &str) -> Result<Value, String> {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(15)))

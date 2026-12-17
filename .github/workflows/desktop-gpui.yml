@@ -3,17 +3,18 @@ name: desktop-gpui
 on:
   push:
     branches: [gpui-desktop]
-    paths: ["desktop-gpui/**", ".github/workflows/desktop-gpui.yml"]
+    tags: ["desktop-gpui-v*"]
+    paths: ["desktop-gpui/**", "src/**", "Cargo.toml", "Cargo.lock", ".github/workflows/desktop-gpui.yml"]
   pull_request:
     paths: ["desktop-gpui/**", ".github/workflows/desktop-gpui.yml"]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   windows:
     runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: desktop-gpui
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -21,14 +22,61 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: desktop-gpui
-      - name: Build
+          workspaces: |
+            . -> target
+            desktop-gpui -> target
+
+      - name: Build, lint and test the desktop app
+        working-directory: desktop-gpui
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc
+          cargo clippy --release --target x86_64-pc-windows-msvc -- -D warnings
+          cargo test --release --target x86_64-pc-windows-msvc
+
+      - name: Build freehand.exe
         run: cargo build --release --target x86_64-pc-windows-msvc
-      - name: Clippy
-        run: cargo clippy --release --target x86_64-pc-windows-msvc -- -D warnings
-      - name: Test
-        run: cargo test --release --target x86_64-pc-windows-msvc
+
+      - name: Stage files
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
+          New-Item -ItemType Directory -Path stage | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\freehand.exe stage\
+          Copy-Item desktop-gpui\target\x86_64-pc-windows-msvc\release\freehand-desktop.exe stage\
+          Copy-Item README.md stage\README.md -ErrorAction SilentlyContinue
+          Compress-Archive -Path stage\* -DestinationPath "freehand-desktop-windows-x64.zip"
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          & $makensis /DVERSION=$env:VERSION /DSTAGE="$PWD\stage" /DOUTFILE="$PWD\freehand-desktop-setup-x64.exe" desktop-gpui\installer\freehand.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          Get-FileHash freehand-desktop-setup-x64.exe, freehand-desktop-windows-x64.zip -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+            Out-File -Encoding ascii SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+
       - uses: actions/upload-artifact@v4
         with:
           name: freehand-desktop-windows-x64
-          path: desktop-gpui/target/x86_64-pc-windows-msvc/release/freehand-desktop.exe
+          path: |
+            freehand-desktop-setup-x64.exe
+            freehand-desktop-windows-x64.zip
+            SHA256SUMS.txt
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/desktop-gpui-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: true
+          files: |
+            freehand-desktop-setup-x64.exe
+            freehand-desktop-windows-x64.zip
+            SHA256SUMS.txt
