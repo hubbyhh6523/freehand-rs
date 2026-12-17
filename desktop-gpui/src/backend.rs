@@ -233,7 +233,7 @@ fn refusal_text(status: u16, body: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("request refused");
     match body.get("code").and_then(Value::as_str) {
-        Some(code) if code == "needs_trust" => format!("needs_trust: {message}"),
+        Some("needs_trust") => format!("needs_trust: {message}"),
         _ => format!("{message} (HTTP {status})"),
     }
 }
