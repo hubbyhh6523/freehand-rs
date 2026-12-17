@@ -1,0 +1,211 @@
+use serde_json::Value;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Session {
+    pub id: String,
+    pub title: String,
+    pub busy: bool,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Project {
+    pub name: String,
+    pub count: usize,
+    pub sessions: Vec<Session>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Backend {
+    base: String,
+    token: String,
+}
+
+fn home() -> PathBuf {
+    if let Some(dir) = std::env::var_os("FREEHAND_HOME").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let user = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .unwrap_or_default();
+    PathBuf::from(user).join(".freehand")
+}
+
+fn backend_from_state(state: &Value) -> Option<Backend> {
+    let url = state.get("url")?.as_str().filter(|s| !s.is_empty())?;
+    let token = state.get("token")?.as_str().filter(|s| !s.is_empty())?;
+    let base = url.split("/?").next().unwrap_or(url).trim_end_matches('/');
+    Some(Backend {
+        base: base.to_string(),
+        token: token.to_string(),
+    })
+}
+
+fn freehand_exe() -> PathBuf {
+    if let Some(path) = std::env::var_os("FREEHAND_BIN").filter(|p| !p.is_empty()) {
+        return PathBuf::from(path);
+    }
+    if let Ok(me) = std::env::current_exe() {
+        let sibling = me.with_file_name("freehand.exe");
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from("freehand")
+}
+
+fn start_server() -> Result<Backend, String> {
+    let mut command = Command::new(freehand_exe());
+    command
+        .args(["web", "--background"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command
+        .output()
+        .map_err(|e| format!("could not run freehand web --background: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("freehand web --background failed: {}", err.trim()));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let state: Value = text
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .ok_or("freehand web --background printed no state")?;
+    backend_from_state(&state).ok_or_else(|| "server state has no url or token".to_string())
+}
+
+impl Backend {
+    pub fn connect() -> Result<Backend, String> {
+        let saved = std::fs::read_to_string(home().join("web.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|state| backend_from_state(&state));
+        if let Some(backend) = saved {
+            if backend.get("/api/ping").is_ok() {
+                return Ok(backend);
+            }
+        }
+        start_server()
+    }
+
+    pub fn get(&self, path: &str) -> Result<Value, String> {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(15)))
+            .build()
+            .into();
+        let mut response = agent
+            .get(format!("{}{}", self.base, path))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .call()
+            .map_err(|e| format!("GET {path}: {e}"))?;
+        let text = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("GET {path}: {e}"))?;
+        serde_json::from_str(&text).map_err(|e| format!("GET {path}: bad JSON ({e})"))
+    }
+
+    pub fn projects(&self) -> Result<Vec<Project>, String> {
+        Ok(parse_projects(&self.get("/api/state")?))
+    }
+}
+
+fn parse_session(row: &Value) -> Option<Session> {
+    Some(Session {
+        id: row.get("id")?.as_str()?.to_string(),
+        title: row
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        busy: row.get("busy").and_then(Value::as_bool).unwrap_or(false),
+        pinned: row.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
+fn parse_sessions(rows: Option<&Value>) -> Vec<Session> {
+    rows.and_then(Value::as_array)
+        .map(|rows| rows.iter().filter_map(parse_session).collect())
+        .unwrap_or_default()
+}
+
+pub fn parse_projects(state: &Value) -> Vec<Project> {
+    let mut out: Vec<Project> = state
+        .get("projects")
+        .and_then(Value::as_array)
+        .map(|projects| {
+            projects
+                .iter()
+                .map(|project| {
+                    let sessions = parse_sessions(project.get("sessions"));
+                    Project {
+                        name: project
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("?")
+                            .to_string(),
+                        count: project
+                            .get("count")
+                            .and_then(Value::as_u64)
+                            .map(|n| n as usize)
+                            .unwrap_or(sessions.len()),
+                        sessions,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let loose = parse_sessions(state.get("sessions"));
+    if !loose.is_empty() {
+        out.push(Project {
+            name: "No project".to_string(),
+            count: loose.len(),
+            sessions: loose,
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn state_file_gives_base_without_query() {
+        let b = backend_from_state(&json!({"url": "http://127.0.0.1:5000/?token=abc", "token": "t"}))
+            .unwrap();
+        assert_eq!(b.base, "http://127.0.0.1:5000");
+        assert_eq!(b.token, "t");
+        assert!(backend_from_state(&json!({"url": "", "token": "t"})).is_none());
+    }
+
+    #[test]
+    fn projects_and_loose_sessions_are_listed() {
+        let state = json!({
+            "projects": [{"name": "app", "path": "C:/app", "count": 3, "sessions": [
+                {"id": "s1", "title": "Hello", "busy": true, "pinned": false},
+                {"title": "no id is skipped"}
+            ]}],
+            "sessions": [{"id": "s2", "title": ""}]
+        });
+        let projects = parse_projects(&state);
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0].name, "app");
+        assert_eq!(projects[0].count, 3);
+        assert_eq!(projects[0].sessions.len(), 1);
+        assert!(projects[0].sessions[0].busy);
+        assert_eq!(projects[1].name, "No project");
+        assert_eq!(projects[1].sessions[0].id, "s2");
+    }
+}
