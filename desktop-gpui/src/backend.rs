@@ -59,29 +59,39 @@ fn freehand_exe() -> PathBuf {
 }
 
 fn start_server() -> Result<Backend, String> {
+    use std::io::{BufRead, BufReader};
+    // The background server inherits this process's pipes and outlives it, so a pipe
+    // never reaches its end: read the one JSON line it prints, and never wait for EOF.
+    // Errors go to a file for the same reason.
+    let log_path = std::env::temp_dir().join("freehand-desktop-start.log");
+    let log = std::fs::File::create(&log_path).map_err(|e| format!("temp file: {e}"))?;
     let mut command = Command::new(freehand_exe());
     command
         .args(["web", "--background"])
         .stdin(Stdio::null())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::piped())
+        .stderr(log);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let output = command
-        .output()
+    let mut child = command
+        .spawn()
         .map_err(|e| format!("could not run freehand web --background: {e}"))?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("freehand web --background failed: {}", err.trim()));
+    let stdout = child.stdout.take().ok_or("no output from freehand")?;
+    let mut line = String::new();
+    let read = BufReader::new(stdout).read_line(&mut line);
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !status.success() || read.is_err() || line.trim().is_empty() {
+        let why = std::fs::read_to_string(&log_path).unwrap_or_default();
+        return Err(format!(
+            "freehand web --background failed: {}",
+            why.trim().lines().last().unwrap_or("no output")
+        ));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let state: Value = text
-        .lines()
-        .rev()
-        .find_map(|line| serde_json::from_str(line).ok())
-        .ok_or("freehand web --background printed no state")?;
+    let state: Value = serde_json::from_str(line.trim())
+        .map_err(|_| "freehand web --background printed no state".to_string())?;
     backend_from_state(&state).ok_or_else(|| "server state has no url or token".to_string())
 }
 
