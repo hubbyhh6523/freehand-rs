@@ -1,0 +1,34 @@
+name: desktop-gpui
+
+on:
+  push:
+    branches: [gpui-desktop]
+    paths: ["desktop-gpui/**", ".github/workflows/desktop-gpui.yml"]
+  pull_request:
+    paths: ["desktop-gpui/**", ".github/workflows/desktop-gpui.yml"]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: desktop-gpui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-gpui
+      - name: Build
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Clippy
+        run: cargo clippy --release --target x86_64-pc-windows-msvc -- -D warnings
+      - name: Test
+        run: cargo test --release --target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freehand-desktop-windows-x64
+          path: desktop-gpui/target/x86_64-pc-windows-msvc/release/freehand-desktop.exe
