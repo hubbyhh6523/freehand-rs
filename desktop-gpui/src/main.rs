@@ -55,6 +55,15 @@ struct Root {
     stream_gen: u64,
     /// The event stream is down and being retried.
     reconnecting: bool,
+    /// The title being typed for the open session, when renaming.
+    renaming: bool,
+    rename_input: Entity<TextInput>,
+    /// The delete button was pressed once: the next press deletes.
+    confirm_delete: bool,
+    search_input: Entity<TextInput>,
+    /// Search results for the text in the search box; None when the box is empty.
+    search: Option<Vec<backend::Hit>>,
+    search_gen: u64,
 }
 
 impl Root {
@@ -67,6 +76,16 @@ impl Root {
         .detach();
         cx.subscribe(&input, |this, _, event: &Submitted, cx| {
             this.send(event.0.clone(), cx);
+        })
+        .detach();
+        let rename_input = cx.new(|cx| TextInput::new("New title, then Enter", cx));
+        cx.subscribe(&rename_input, |this, _, event: &Submitted, cx| {
+            this.rename(event.0.clone(), cx);
+        })
+        .detach();
+        let search_input = cx.new(|cx| TextInput::new("Search sessions", cx));
+        cx.subscribe(&search_input, |this, _, event: &input::Changed, cx| {
+            this.run_search(event.0.clone(), cx);
         })
         .detach();
         window.focus(&input.read(cx).focus_handle_clone(), cx);
@@ -106,7 +125,129 @@ impl Root {
             scroll: ScrollHandle::new(),
             stream_gen: 0,
             reconnecting: false,
+            renaming: false,
+            rename_input,
+            confirm_delete: false,
+            search_input,
+            search: None,
+            search_gen: 0,
         }
+    }
+
+    /// Runs `work` on a worker thread; on failure shows its message, then refreshes the
+    /// sidebar (what the server holds is the truth, whether it worked or not).
+    fn change_session(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(Backend) -> Result<(), String> + Send + 'static,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { work(backend) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(message) = result {
+                    this.notice = Some(message);
+                }
+                this.refresh_sidebar(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn rename(&mut self, title: String, cx: &mut Context<Self>) {
+        self.renaming = false;
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        self.set_title_everywhere(&id, &title);
+        self.change_session(cx, move |b| b.rename(&id, &title));
+        cx.notify();
+    }
+
+    /// Shows a new title at once, in the list and in any search results.
+    fn set_title_everywhere(&mut self, id: &str, title: &str) {
+        let clean = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Load::Ready(projects) = &mut self.load {
+            for session in projects.iter_mut().flat_map(|p| p.sessions.iter_mut()) {
+                if session.id == id {
+                    session.title = clean.clone();
+                }
+            }
+        }
+        if let Some(hits) = &mut self.search {
+            for hit in hits.iter_mut().filter(|h| h.session.id == id) {
+                hit.session.title = clean.clone();
+            }
+        }
+    }
+
+    fn flag(&mut self, id: String, name: &'static str, on: bool, cx: &mut Context<Self>) {
+        self.change_session(cx, move |b| b.flag(&id, name, on));
+    }
+
+    fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        if !self.confirm_delete {
+            self.confirm_delete = true;
+            cx.notify();
+            return;
+        }
+        self.confirm_delete = false;
+        self.selected = None;
+        self.chat = Chat::None;
+        self.busy = false;
+        self.stream_gen += 1; // stops following the stream of the removed session
+        self.fresh.retain(|f| f.id != id);
+        self.change_session(cx, move |b| b.delete(&id));
+        cx.notify();
+    }
+
+    fn run_search(&mut self, text: String, cx: &mut Context<Self>) {
+        self.search_gen += 1;
+        let generation = self.search_gen;
+        if text.trim().is_empty() {
+            self.search = None;
+            cx.notify();
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            // A short wait, so a burst of keys makes one search.
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let current = this
+                .update(cx, |this, _| this.search_gen == generation)
+                .unwrap_or(false);
+            if !current {
+                return;
+            }
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.search(&text) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.search_gen != generation {
+                    return;
+                }
+                match result {
+                    Ok(hits) => this.search = Some(hits),
+                    Err(message) => this.notice = Some(message),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn refresh_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -138,6 +279,8 @@ impl Root {
         self.chat = Chat::Loading;
         self.busy = false;
         self.reconnecting = false;
+        self.renaming = false;
+        self.confirm_delete = false;
         self.notice = None;
         self.stream_gen += 1;
         let generation = self.stream_gen;
@@ -753,7 +896,54 @@ impl Root {
         page
     }
 
-    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn session_row(
+        &self,
+        session: &backend::Session,
+        subtitle: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let title = if session.title.is_empty() {
+            "(untitled)".to_string()
+        } else {
+            session.title.clone()
+        };
+        let mark = match (session.busy, session.pinned) {
+            (true, _) => "* ",
+            (false, true) => "^ ",
+            _ => "",
+        };
+        let active = self.selected.as_deref() == Some(session.id.as_str());
+        let id = session.id.clone();
+        let mut row = div()
+            .id(SharedString::from(format!("row-{}", session.id)))
+            .flex()
+            .flex_col()
+            .pl_3()
+            .py_1()
+            .text_sm()
+            .rounded_sm()
+            .cursor_pointer()
+            .text_color(if active { rgb(0xffffff) } else { rgb(0x9d9d9d) })
+            .bg(if active { rgb(0x37373d) } else { rgb(0x252526) })
+            .hover(|style| style.bg(rgb(0x2a2d2e)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open(id.clone(), cx);
+            }))
+            .child(format!("{mark}{title}"));
+        if let Some(subtitle) = subtitle.filter(|s| !s.is_empty()) {
+            row = row.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x6e6e6e))
+                    .max_h(px(32.0))
+                    .overflow_hidden()
+                    .child(subtitle),
+            );
+        }
+        row
+    }
+
+    fn sidebar(&self, cx: &mut Context<Self>) -> gpui::Div {
         let mut list = div()
             .id("sidebar-list")
             .flex()
@@ -763,6 +953,23 @@ impl Root {
             .gap_1()
             .p_3()
             .overflow_y_scroll();
+        if let Some(hits) = &self.search {
+            list = list.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x7a7a7a))
+                    .child(format!("{} found", hits.len())),
+            );
+            for hit in hits {
+                let subtitle = if hit.line.is_empty() {
+                    hit.project.clone()
+                } else {
+                    format!("{} - {}", hit.project, hit.line)
+                };
+                list = list.child(self.session_row(&hit.session, Some(subtitle), cx));
+            }
+            return self.sidebar_frame(list, cx);
+        }
         match &self.load {
             Load::Loading => {
                 list = list.child(div().text_color(rgb(0x9d9d9d)).child("Connecting..."));
@@ -799,38 +1006,16 @@ impl Root {
                     }
                     list = list.child(header);
                     for session in &project.sessions {
-                        let title = if session.title.is_empty() {
-                            "(untitled)".to_string()
-                        } else {
-                            session.title.clone()
-                        };
-                        let mark = match (session.busy, session.pinned) {
-                            (true, _) => "* ",
-                            (false, true) => "^ ",
-                            _ => "",
-                        };
-                        let active = self.selected.as_deref() == Some(session.id.as_str());
-                        let id = session.id.clone();
-                        list = list.child(
-                            div()
-                                .id(session.id.clone())
-                                .pl_3()
-                                .py_1()
-                                .text_sm()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .text_color(if active { rgb(0xffffff) } else { rgb(0x9d9d9d) })
-                                .bg(if active { rgb(0x37373d) } else { rgb(0x252526) })
-                                .hover(|style| style.bg(rgb(0x2a2d2e)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open(id.clone(), cx);
-                                }))
-                                .child(format!("{mark}{title}")),
-                        );
+                        list = list.child(self.session_row(session, None, cx));
                     }
                 }
             }
         }
+        self.sidebar_frame(list, cx)
+    }
+
+    /// The sidebar around a list: the search box above, the buttons below.
+    fn sidebar_frame(&self, list: gpui::Stateful<gpui::Div>, cx: &mut Context<Self>) -> gpui::Div {
         div()
             .flex()
             .flex_col()
@@ -838,6 +1023,16 @@ impl Root {
             .w(px(280.0))
             .h_full()
             .bg(rgb(0x252526))
+            .child(
+                div().px_3().pt_3().child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(0x1e1e1e))
+                        .child(self.search_input.clone()),
+                ),
+            )
             .child(list)
             .child(
                 div()
@@ -853,6 +1048,93 @@ impl Root {
                         |this, _, _, cx| this.open_settings(cx),
                     ))),
             )
+    }
+
+    /// The bar over the open session: its title and what can be done to it.
+    fn session_bar(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let id = self.selected.clone()?;
+        let session = match &self.load {
+            Load::Ready(projects) => projects
+                .iter()
+                .flat_map(|p| p.sessions.iter())
+                .find(|s| s.id == id)
+                .cloned(),
+            _ => None,
+        };
+        let (title, pinned) = session
+            .as_ref()
+            .map(|s| (s.title.clone(), s.pinned))
+            .unwrap_or_default();
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_none()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(rgb(0x333333));
+        if self.renaming {
+            return Some(
+                bar.child(div().flex_1().px_3().py_1().rounded_md().bg(rgb(0x1e1e1e)).child(
+                    self.rename_input.clone(),
+                ))
+                .child(button("rename-cancel", "Cancel").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.renaming = false;
+                        cx.notify();
+                    },
+                ))),
+            );
+        }
+        bar = bar.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_color(rgb(0xcccccc))
+                .child(if title.is_empty() {
+                    "(untitled)".to_string()
+                } else {
+                    title.clone()
+                }),
+        );
+        let rename_from = title;
+        bar = bar.child(button("rename", "Rename").on_click(cx.listener(
+            move |this, _, window, cx| {
+                this.renaming = true;
+                this.confirm_delete = false;
+                let text = rename_from.clone();
+                this.rename_input
+                    .update(cx, |input, cx| input.set_text(&text, window, cx));
+                let handle = this.rename_input.read(cx).focus_handle_clone();
+                window.focus(&handle, cx);
+                cx.notify();
+            },
+        )));
+        let pin_id = id.clone();
+        bar = bar.child(
+            button("pin", if pinned { "Unpin" } else { "Pin" }).on_click(cx.listener(
+                move |this, _, _, cx| this.flag(pin_id.clone(), "pinned", !pinned, cx),
+            )),
+        );
+        let archive_id = id.clone();
+        bar = bar.child(button("archive", "Archive").on_click(cx.listener(
+            move |this, _, _, cx| {
+                this.flag(archive_id.clone(), "archived", true, cx);
+                // An archived session leaves the list: close it here as well.
+                this.selected = None;
+                this.chat = Chat::None;
+                this.stream_gen += 1;
+                cx.notify();
+            },
+        )));
+        let sure = self.confirm_delete;
+        Some(bar.child(
+            button("delete", if sure { "Click again to delete" } else { "Delete" })
+                .bg(if sure { rgb(0x8a2f2f) } else { rgb(0x37373d) })
+                .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx))),
+        ))
     }
 
     fn messages(&self) -> impl IntoElement {
@@ -1160,14 +1442,11 @@ impl Render for Root {
             .child(if self.settings.is_some() {
                 self.settings_view(cx)
             } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(self.messages())
-                    .child(self.input_bar(cx))
+                let mut pane = div().flex().flex_col().flex_1().min_w_0().h_full();
+                if let Some(bar) = self.session_bar(cx) {
+                    pane = pane.child(bar);
+                }
+                pane.child(self.messages()).child(self.input_bar(cx))
             })
     }
 }

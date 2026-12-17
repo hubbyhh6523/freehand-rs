@@ -197,6 +197,50 @@ impl Backend {
             .map(|_| ())
     }
 
+    pub fn rename(&self, id: &str, title: &str) -> Result<(), String> {
+        self.post(
+            &format!("/api/sessions/{id}/title"),
+            &serde_json::json!({ "title": title }),
+        )
+        .map(|_| ())
+    }
+
+    /// `name` is "pinned" or "archived".
+    pub fn flag(&self, id: &str, name: &str, on: bool) -> Result<(), String> {
+        self.post(
+            &format!("/api/sessions/{id}/flag"),
+            &serde_json::json!({ "name": name, "on": on }),
+        )
+        .map(|_| ())
+    }
+
+    /// The server moves the session to its trash folder; it does not erase it.
+    pub fn delete(&self, id: &str) -> Result<(), String> {
+        self.post(&format!("/api/sessions/{id}/delete"), &serde_json::json!({}))
+            .map(|_| ())
+    }
+
+    pub fn search(&self, query: &str) -> Result<Vec<Hit>, String> {
+        let q: String = query
+            .chars()
+            .take(200)
+            .flat_map(|c| {
+                // Percent-encode everything but unreserved ASCII.
+                let mut buf = [0u8; 4];
+                c.encode_utf8(&mut buf)
+                    .bytes()
+                    .map(|b| match b {
+                        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                            (b as char).to_string()
+                        }
+                        _ => format!("%{b:02X}"),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        Ok(parse_hits(&self.get(&format!("/api/search?q={q}"))?))
+    }
+
     /// Creates a session in `cwd`. A folder nobody has decided about answers
     /// `Err(Refusal::NeedsTrust)`; trust it with `trust` and ask again.
     pub fn create_session(&self, cwd: &str) -> Result<String, Refusal> {
@@ -540,6 +584,40 @@ pub fn parse_history(body: &Value) -> Vec<Entry> {
         .unwrap_or_default()
 }
 
+/// One search result: a session and the line of it that matched.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hit {
+    pub session: Session,
+    pub project: String,
+    pub line: String,
+}
+
+pub fn parse_hits(body: &Value) -> Vec<Hit> {
+    body.get("hits")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    Some(Hit {
+                        session: parse_session(row)?,
+                        project: row
+                            .get("project")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        line: row
+                            .get("line")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A session as the sidebar lists it.
 fn parse_session(row: &Value) -> Option<Session> {
     Some(Session {
         id: row.get("id")?.as_str()?.to_string(),
@@ -758,6 +836,20 @@ mod tests {
         assert_eq!(h[0].kind, Kind::User);
         assert_eq!(h[1].text, "bash dir");
         assert_eq!(h[2].kind, Kind::Assistant);
+    }
+
+    #[test]
+    fn search_results_carry_the_matching_line() {
+        let body = json!({"hits": [
+            {"id": "s1", "title": "Fix bug", "project": "app", "line": "…the bug is here", "busy": false},
+            {"title": "no id is skipped"}
+        ], "projects": []});
+        let hits = parse_hits(&body);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session.id, "s1");
+        assert_eq!(hits[0].project, "app");
+        assert_eq!(hits[0].line, "…the bug is here");
+        assert!(parse_hits(&json!({})).is_empty());
     }
 
     #[test]

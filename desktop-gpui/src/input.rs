@@ -38,7 +38,11 @@ pub fn bind_keys(cx: &mut App) {
 
 pub struct Submitted(pub String);
 
+/// The text changed (every key); carries the whole text now.
+pub struct Changed(pub String);
+
 impl EventEmitter<Submitted> for TextInput {}
+impl EventEmitter<Changed> for TextInput {}
 
 pub struct TextInput {
     focus_handle: FocusHandle,
@@ -78,6 +82,18 @@ impl TextInput {
 
     pub fn focus_handle_clone(&self) -> FocusHandle {
         self.focus_handle.clone()
+    }
+
+    /// Replaces the text (and puts the cursor at its end), as typing it would.
+    pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.content = text.to_string().into();
+        self.selected_range = text.len()..text.len();
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.last_layout = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(Changed(self.content.to_string()));
+        cx.notify();
     }
 
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
@@ -368,6 +384,9 @@ impl EntityInputHandler for TextInput {
         self.selection_reversed = false;
         self.marked_range.take();
         window.notify_text_input_changed(&self.focus_handle);
+        if !self.masked {
+            cx.emit(Changed(self.content.to_string()));
+        }
         cx.notify();
     }
 
