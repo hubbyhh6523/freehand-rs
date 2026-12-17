@@ -76,17 +76,6 @@ impl TextInput {
         input
     }
 
-    pub fn take_text(&mut self, window: &mut Window, cx: &mut Context<Self>) -> String {
-        let text = self.content.trim().to_string();
-        self.content = "".into();
-        self.selected_range = 0..0;
-        self.marked_range = None;
-        self.last_layout = None;
-        window.notify_text_input_changed(&self.focus_handle);
-        cx.notify();
-        text
-    }
-
     pub fn focus_handle_clone(&self) -> FocusHandle {
         self.focus_handle.clone()
     }

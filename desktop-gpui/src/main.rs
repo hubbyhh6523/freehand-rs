@@ -436,7 +436,7 @@ impl Root {
                     return;
                 }
             };
-            let _ = cx.update(|cx| cx.open_url(&url));
+            cx.update(|cx| cx.open_url(&url));
             // The sign-in finishes in the server: look for the account for a few minutes.
             for _ in 0..100 {
                 cx.background_executor()
@@ -545,7 +545,7 @@ impl Root {
         }
         for (index, credential) in settings.credentials.iter().enumerate() {
             let id = credential.id.clone();
-            let mut row = div()
+            let row = div()
                 .flex()
                 .items_center()
                 .justify_between()
