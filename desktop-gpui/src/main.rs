@@ -1,7 +1,7 @@
 use gpui::{
-    div, prelude::*, px, rgb, size, App, Application, Bounds, Context, Window, WindowBounds,
-    WindowOptions,
+    div, prelude::*, px, rgb, size, App, Bounds, Context, Window, WindowBounds, WindowOptions,
 };
+use gpui_platform::application;
 
 struct Root;
 
@@ -19,7 +19,7 @@ impl Render for Root {
 }
 
 fn main() {
-    Application::new().run(|cx: &mut App| {
+    application().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);
         cx.open_window(
             WindowOptions {
@@ -28,7 +28,7 @@ fn main() {
             },
             |_, cx| cx.new(|_| Root),
         )
-        .expect("open window");
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }
