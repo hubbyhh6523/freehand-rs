@@ -44,6 +44,8 @@ pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
+    /// Shows bullets instead of the text (for a secret); the real text stays in `content`.
+    masked: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -58,6 +60,7 @@ impl TextInput {
             focus_handle: cx.focus_handle(),
             content: "".into(),
             placeholder: placeholder.to_string().into(),
+            masked: false,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -65,6 +68,23 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
         }
+    }
+
+    pub fn secret(placeholder: &str, cx: &mut Context<Self>) -> Self {
+        let mut input = Self::new(placeholder, cx);
+        input.masked = true;
+        input
+    }
+
+    pub fn take_text(&mut self, window: &mut Window, cx: &mut Context<Self>) -> String {
+        let text = self.content.trim().to_string();
+        self.content = "".into();
+        self.selected_range = 0..0;
+        self.marked_range = None;
+        self.last_layout = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+        text
     }
 
     pub fn focus_handle_clone(&self) -> FocusHandle {
@@ -173,7 +193,7 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.masked && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -181,6 +201,9 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.masked {
+            return;
+        }
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
@@ -490,10 +513,33 @@ impl gpui::Element for TextElement {
         let cursor = input.cursor_offset();
         let style = window.text_style();
 
+        // A secret shows one bullet per character; offsets are translated to match.
+        const BULLET: &str = "\u{2022}";
+        let masked = input.masked;
+        let to_shown = |offset: usize| -> usize {
+            if masked {
+                content[..offset.min(content.len())].chars().count() * BULLET.len()
+            } else {
+                offset
+            }
+        };
+        let shown: SharedString = if masked && !content.is_empty() {
+            BULLET.repeat(content.chars().count()).into()
+        } else {
+            content.clone()
+        };
+        let selected_range = to_shown(selected_range.start)..to_shown(selected_range.end);
+        let cursor = to_shown(cursor);
+        let marked = if masked {
+            None
+        } else {
+            input.marked_range.clone()
+        };
+
         let (display_text, text_color) = if content.is_empty() {
             (input.placeholder.clone(), gpui::hsla(0., 0., 0.55, 1.0))
         } else {
-            (content, style.color)
+            (shown, style.color)
         };
 
         let run = TextRun {
@@ -504,7 +550,7 @@ impl gpui::Element for TextElement {
             underline: None,
             strikethrough: None,
         };
-        let runs = if let Some(marked_range) = input.marked_range.as_ref() {
+        let runs = if let Some(marked_range) = marked.as_ref() {
             vec![
                 TextRun {
                     len: marked_range.start,

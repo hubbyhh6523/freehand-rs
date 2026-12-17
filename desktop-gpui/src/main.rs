@@ -2,7 +2,7 @@ mod backend;
 mod input;
 mod markdown;
 
-use backend::{Backend, Entry, Event, Kind, Project};
+use backend::{Backend, Credential, Entry, Event, Kind, Project};
 use gpui::{
     div, prelude::*, px, rgb, size, App, Bounds, Context, Entity, FontStyle, FontWeight,
     HighlightStyle, ScrollHandle, SharedString, StyledText, UnderlineStyle, Window, WindowBounds,
@@ -26,6 +26,14 @@ enum Chat {
     Ready(Vec<Entry>),
 }
 
+/// The settings page, shown in place of the conversation.
+struct Settings {
+    credentials: Vec<Credential>,
+    /// The service whose API key is being typed.
+    key_for: Option<String>,
+    message: Option<String>,
+}
+
 struct Root {
     load: Load,
     backend: Option<Backend>,
@@ -35,6 +43,8 @@ struct Root {
     notice: Option<String>,
     /// A folder waiting for the person to say whether they trust it.
     trust_ask: Option<String>,
+    settings: Option<Settings>,
+    key_input: Entity<TextInput>,
     input: Entity<TextInput>,
     scroll: ScrollHandle,
     stream_gen: u64,
@@ -43,6 +53,11 @@ struct Root {
 impl Root {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| TextInput::new("Message freehand (Enter to send)", cx));
+        let key_input = cx.new(|cx| TextInput::secret("Paste the API key, then press Enter", cx));
+        cx.subscribe(&key_input, |this, _, event: &Submitted, cx| {
+            this.save_key(event.0.clone(), cx);
+        })
+        .detach();
         cx.subscribe(&input, |this, _, event: &Submitted, cx| {
             this.send(event.0.clone(), cx);
         })
@@ -77,6 +92,8 @@ impl Root {
             busy: false,
             notice: None,
             trust_ask: None,
+            settings: None,
+            key_input,
             input,
             scroll: ScrollHandle::new(),
             stream_gen: 0,
@@ -314,18 +331,318 @@ impl Root {
         .detach();
     }
 
-    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = div()
-            .id("sidebar")
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings = Some(Settings {
+            credentials: Vec::new(),
+            key_for: None,
+            message: None,
+        });
+        self.reload_credentials(cx);
+        cx.notify();
+    }
+
+    fn reload_credentials(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.credentials() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(settings) = this.settings.as_mut() {
+                    match result {
+                        Ok(rows) => settings.credentials = rows,
+                        Err(message) => settings.message = Some(message),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn save_key(&mut self, key: String, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(service) = self.settings.as_mut().and_then(|s| s.key_for.take()) else {
+            return;
+        };
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.save_key(&service, &key) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(settings) = this.settings.as_mut() {
+                    settings.message = Some(match result {
+                        Ok(()) => "Key saved.".to_string(),
+                        Err(message) => message,
+                    });
+                }
+                this.reload_credentials(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sign_out(&mut self, service: String, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.sign_out(&service) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let (Err(message), Some(settings)) = (result, this.settings.as_mut()) {
+                    settings.message = Some(message);
+                }
+                this.reload_credentials(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sign_in_chatgpt(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        if let Some(settings) = self.settings.as_mut() {
+            settings.message = Some("Opening the sign-in page in your browser...".into());
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let poll = backend.clone();
+            let started = cx
+                .background_executor()
+                .spawn(async move { backend.start_chatgpt_signin() })
+                .await;
+            let url = match started {
+                Ok(url) => url,
+                Err(message) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(settings) = this.settings.as_mut() {
+                            settings.message = Some(message);
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let _ = cx.update(|cx| cx.open_url(&url));
+            // The sign-in finishes in the server: look for the account for a few minutes.
+            for _ in 0..100 {
+                cx.background_executor()
+                    .timer(Duration::from_secs(3))
+                    .await;
+                let poll = poll.clone();
+                let rows = cx
+                    .background_executor()
+                    .spawn(async move { poll.credentials() })
+                    .await;
+                let done = matches!(&rows, Ok(rows) if rows.iter().any(|c| c.id == "chatgpt" && c.present));
+                let alive = this
+                    .update(cx, |this, cx| {
+                        let Some(settings) = this.settings.as_mut() else {
+                            return false;
+                        };
+                        if let Ok(rows) = rows {
+                            settings.credentials = rows;
+                        }
+                        if done {
+                            settings.message = Some("Signed in to ChatGPT.".into());
+                        }
+                        cx.notify();
+                        !done
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn add_project(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Add project folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(folder) = paths.into_iter().next() else {
+                return;
+            };
+            let folder = folder.to_string_lossy().into_owned();
+            let asked = folder.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.add_project(&asked) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => this.refresh_sidebar(cx),
+                    Err(message) => this.notice = Some(message),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn settings_view(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let mut page = div()
             .flex()
             .flex_col()
-            .flex_none()
-            .gap_1()
-            .w(px(280.0))
+            .flex_1()
+            .min_w_0()
             .h_full()
+            .gap_3()
+            .p_6();
+        let Some(settings) = &self.settings else {
+            return page;
+        };
+        page = page
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(20.0)).child("Accounts"))
+                    .child(button("settings-close", "Close").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.settings = None;
+                            cx.notify();
+                        },
+                    ))),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0x9d9d9d))
+                    .child("Sign in once; the terminal and this window share it."),
+            );
+        if let Some(message) = &settings.message {
+            page = page.child(div().text_sm().text_color(rgb(0xe5c07b)).child(message.clone()));
+        }
+        if settings.credentials.is_empty() {
+            page = page.child(div().text_color(rgb(0x6e6e6e)).child("Loading..."));
+        }
+        for (index, credential) in settings.credentials.iter().enumerate() {
+            let id = credential.id.clone();
+            let mut row = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .p_3()
+                .rounded_md()
+                .bg(rgb(0x252526))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(div().child(credential.label.clone()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if credential.present {
+                                    rgb(0x6cc070)
+                                } else {
+                                    rgb(0x7a7a7a)
+                                })
+                                .child(if credential.present {
+                                    if credential.detail.is_empty() {
+                                        "Signed in".to_string()
+                                    } else {
+                                        format!("Signed in - {}", credential.detail)
+                                    }
+                                } else {
+                                    "Not signed in".to_string()
+                                }),
+                        ),
+                );
+            let mut actions = div().flex().gap_2();
+            if credential.present {
+                let out = id.clone();
+                actions = actions.child(
+                    button(("out", index), "Sign out").on_click(cx.listener(
+                        move |this, _, _, cx| this.sign_out(out.clone(), cx),
+                    )),
+                );
+            } else if id == "chatgpt" {
+                actions = actions.child(button(("in", index), "Sign in").on_click(cx.listener(
+                    |this, _, _, cx| this.sign_in_chatgpt(cx),
+                )));
+            } else if id == "copilot" {
+                actions = actions.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x7a7a7a))
+                        .child("Sign in with: freehand login --copilot"),
+                );
+            } else {
+                let key_for = id.clone();
+                actions = actions.child(button(("key", index), "Add key").on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        if let Some(settings) = this.settings.as_mut() {
+                            settings.key_for = Some(key_for.clone());
+                        }
+                        let handle = this.key_input.read(cx).focus_handle_clone();
+                        window.focus(&handle, cx);
+                        cx.notify();
+                    },
+                )));
+            }
+            page = page.child(row.child(actions));
+        }
+        if let Some(service) = &settings.key_for {
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(0x252526))
+                    .child(div().text_sm().child(format!("API key for {service}")))
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(0x1e1e1e))
+                            .child(self.key_input.clone()),
+                    ),
+            );
+        }
+        page
+    }
+
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = div()
+            .id("sidebar-list")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap_1()
             .p_3()
-            .overflow_y_scroll()
-            .bg(rgb(0x252526));
+            .overflow_y_scroll();
         match &self.load {
             Load::Loading => {
                 list = list.child(div().text_color(rgb(0x9d9d9d)).child("Connecting..."));
@@ -394,7 +711,28 @@ impl Root {
                 }
             }
         }
-        list
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(280.0))
+            .h_full()
+            .bg(rgb(0x252526))
+            .child(list)
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .p_3()
+                    .border_t_1()
+                    .border_color(rgb(0x333333))
+                    .child(button("add-project", "Add project").on_click(cx.listener(
+                        |this, _, _, cx| this.add_project(cx),
+                    )))
+                    .child(button("open-settings", "Accounts").on_click(cx.listener(
+                        |this, _, _, cx| this.open_settings(cx),
+                    ))),
+            )
     }
 
     fn messages(&self) -> impl IntoElement {
@@ -496,7 +834,7 @@ impl Root {
     }
 }
 
-fn button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+fn button(id: impl Into<gpui::ElementId>, label: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .px_3()
@@ -670,7 +1008,9 @@ impl Render for Root {
             .bg(rgb(0x1e1e1e))
             .text_color(rgb(0xffffff))
             .child(self.sidebar(cx))
-            .child(
+            .child(if self.settings.is_some() {
+                self.settings_view(cx)
+            } else {
                 div()
                     .flex()
                     .flex_col()
@@ -678,8 +1018,8 @@ impl Render for Root {
                     .min_w_0()
                     .h_full()
                     .child(self.messages())
-                    .child(self.input_bar(cx)),
-            )
+                    .child(self.input_bar(cx))
+            })
     }
 }
 

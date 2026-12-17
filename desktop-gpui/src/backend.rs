@@ -163,6 +163,44 @@ impl Backend {
         .map(|_| ())
     }
 
+    pub fn add_project(&self, path: &str) -> Result<(), String> {
+        self.post("/api/projects", &serde_json::json!({ "path": path }))
+            .map(|_| ())
+    }
+
+    pub fn credentials(&self) -> Result<Vec<Credential>, String> {
+        Ok(parse_credentials(&self.get("/api/settings")?))
+    }
+
+    /// Saves an API key. The reply is the settings page, which carries the key's
+    /// presence but never the key itself.
+    pub fn save_key(&self, service: &str, key: &str) -> Result<(), String> {
+        self.post(
+            "/api/login",
+            &serde_json::json!({ "service": service, "key": key, "default": true }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn sign_out(&self, service: &str) -> Result<(), String> {
+        self.post("/api/logout", &serde_json::json!({ "service": service }))
+            .map(|_| ())
+    }
+
+    /// Starts the ChatGPT browser sign-in. Returns the address to open.
+    pub fn start_chatgpt_signin(&self) -> Result<String, String> {
+        let reply = self.post("/api/login", &serde_json::json!({ "service": "chatgpt" }))?;
+        let signin = reply.get("signin").cloned().unwrap_or(Value::Null);
+        if let Some(error) = signin.get("error").and_then(Value::as_str) {
+            return Err(error.to_string());
+        }
+        signin
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| "the sign-in gave no address to open".to_string())
+    }
+
     fn post(&self, path: &str, body: &Value) -> Result<Value, String> {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(30)))
@@ -218,6 +256,47 @@ impl Backend {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Credential {
+    pub id: String,
+    pub label: String,
+    pub present: bool,
+    pub detail: String,
+    /// ChatGPT and Copilot sign in through a browser; the rest take an API key.
+    pub primary: bool,
+}
+
+pub fn parse_credentials(settings: &Value) -> Vec<Credential> {
+    settings
+        .get("credentials")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let id = row.get("id")?.as_str()?.to_string();
+                    let label = row
+                        .get("label")
+                        .or_else(|| row.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(&id)
+                        .to_string();
+                    Some(Credential {
+                        label,
+                        present: row.get("present").and_then(Value::as_bool).unwrap_or(false),
+                        detail: row
+                            .get("detail")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        primary: row.get("primary").and_then(Value::as_bool).unwrap_or(false),
+                        id,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -419,6 +498,21 @@ mod tests {
         assert_eq!(b.base, "http://127.0.0.1:5000");
         assert_eq!(b.token, "t");
         assert!(backend_from_state(&json!({"url": "", "token": "t"})).is_none());
+    }
+
+    #[test]
+    fn credentials_never_carry_a_key() {
+        let settings = json!({"credentials": [
+            {"id": "chatgpt", "label": "ChatGPT", "present": true, "detail": "me@example.com", "primary": true},
+            {"id": "anthropic", "name": "Anthropic", "present": false, "source": ""},
+            {"label": "no id is skipped"}
+        ]});
+        let rows = parse_credentials(&settings);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].present && rows[0].primary);
+        assert_eq!(rows[0].detail, "me@example.com");
+        assert_eq!(rows[1].label, "Anthropic");
+        assert!(!rows[1].present && !rows[1].primary);
     }
 
     #[test]
