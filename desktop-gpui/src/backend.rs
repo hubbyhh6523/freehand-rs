@@ -14,6 +14,7 @@ pub struct Session {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Project {
     pub name: String,
+    pub path: Option<String>,
     pub count: usize,
     pub sessions: Vec<Session>,
 }
@@ -124,7 +125,45 @@ impl Backend {
     }
 
     pub fn send(&self, id: &str, text: &str) -> Result<String, String> {
-        let path = format!("/api/sessions/{id}/message");
+        let body = self.post(
+            &format!("/api/sessions/{id}/message"),
+            &serde_json::json!({ "text": text }),
+        )?;
+        Ok(body
+            .get("result")
+            .and_then(Value::as_str)
+            .unwrap_or("started")
+            .to_string())
+    }
+
+    pub fn interrupt(&self, id: &str) -> Result<(), String> {
+        self.post(&format!("/api/sessions/{id}/interrupt"), &serde_json::json!({}))
+            .map(|_| ())
+    }
+
+    /// Creates a session in `cwd`. A folder nobody has decided about answers
+    /// `Err(Refusal::NeedsTrust)`; trust it with `trust` and ask again.
+    pub fn create_session(&self, cwd: &str) -> Result<String, Refusal> {
+        match self.post("/api/sessions", &serde_json::json!({ "cwd": cwd })) {
+            Ok(body) => body
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| Refusal::Other("the server returned no session id".into())),
+            Err(message) if message.contains("needs_trust") => Err(Refusal::NeedsTrust),
+            Err(message) => Err(Refusal::Other(message)),
+        }
+    }
+
+    pub fn trust(&self, cwd: &str) -> Result<(), String> {
+        self.post(
+            "/api/trust",
+            &serde_json::json!({ "cwd": cwd, "trusted": true }),
+        )
+        .map(|_| ())
+    }
+
+    fn post(&self, path: &str, body: &Value) -> Result<Value, String> {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(30)))
             .http_status_as_error(false)
@@ -134,28 +173,19 @@ impl Backend {
             .post(format!("{}{}", self.base, path))
             .header("Authorization", format!("Bearer {}", self.token))
             .content_type("application/json")
-            .send(serde_json::json!({ "text": text }).to_string())
+            .send(body.to_string())
             .map_err(|e| format!("POST {path}: {e}"))?;
         let status = response.status().as_u16();
-        let body: Value = response
+        let reply: Value = response
             .body_mut()
             .read_to_string()
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or(Value::Null);
         if status == 200 {
-            return Ok(body
-                .get("result")
-                .and_then(Value::as_str)
-                .unwrap_or("started")
-                .to_string());
+            return Ok(reply);
         }
-        let message = body
-            .get("error")
-            .or_else(|| body.get("message"))
-            .and_then(Value::as_str)
-            .unwrap_or("request refused");
-        Err(format!("{message} (HTTP {status})"))
+        Err(refusal_text(status, &reply))
     }
 
     /// Blocks reading the session's event stream, calling `on_event` for each event,
@@ -187,6 +217,24 @@ impl Backend {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Refusal {
+    NeedsTrust,
+    Other(String),
+}
+
+fn refusal_text(status: u16, body: &Value) -> String {
+    let message = body
+        .get("error")
+        .or_else(|| body.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("request refused");
+    match body.get("code").and_then(Value::as_str) {
+        Some(code) if code == "needs_trust" => format!("needs_trust: {message}"),
+        _ => format!("{message} (HTTP {status})"),
     }
 }
 
@@ -331,6 +379,11 @@ pub fn parse_projects(state: &Value) -> Vec<Project> {
                             .and_then(Value::as_str)
                             .unwrap_or("?")
                             .to_string(),
+                        path: project
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .filter(|p| !p.is_empty())
+                            .map(str::to_string),
                         count: project
                             .get("count")
                             .and_then(Value::as_u64)
@@ -346,6 +399,7 @@ pub fn parse_projects(state: &Value) -> Vec<Project> {
     if !loose.is_empty() {
         out.push(Project {
             name: "No project".to_string(),
+            path: None,
             count: loose.len(),
             sessions: loose,
         });
@@ -365,6 +419,16 @@ mod tests {
         assert_eq!(b.base, "http://127.0.0.1:5000");
         assert_eq!(b.token, "t");
         assert!(backend_from_state(&json!({"url": "", "token": "t"})).is_none());
+    }
+
+    #[test]
+    fn refusals_name_the_trust_question() {
+        let body = json!({"error": "Do you trust the files in this folder?", "code": "needs_trust"});
+        assert!(refusal_text(409, &body).starts_with("needs_trust:"));
+        assert_eq!(
+            refusal_text(500, &json!({"error": "boom"})),
+            "boom (HTTP 500)"
+        );
     }
 
     #[test]

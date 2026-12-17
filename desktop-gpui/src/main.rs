@@ -31,6 +31,8 @@ struct Root {
     chat: Chat,
     busy: bool,
     notice: Option<String>,
+    /// A folder waiting for the person to say whether they trust it.
+    trust_ask: Option<String>,
     input: Entity<TextInput>,
     scroll: ScrollHandle,
     stream_gen: u64,
@@ -72,6 +74,7 @@ impl Root {
             chat: Chat::None,
             busy: false,
             notice: None,
+            trust_ask: None,
             input,
             scroll: ScrollHandle::new(),
             stream_gen: 0,
@@ -254,6 +257,61 @@ impl Root {
         .detach();
     }
 
+    fn interrupt(&mut self, cx: &mut Context<Self>) {
+        let (Some(backend), Some(id)) = (self.backend.clone(), self.selected.clone()) else {
+            return;
+        };
+        if !self.busy {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.interrupt(&id) })
+                .await;
+            if let Err(message) = result {
+                let _ = this.update(cx, |this, cx| {
+                    this.notice = Some(message);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn new_session(&mut self, folder: String, trust_first: bool, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.notice = None;
+        self.trust_ask = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let ask = folder.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if trust_first {
+                        backend.trust(&ask).map_err(backend::Refusal::Other)?;
+                    }
+                    backend.create_session(&ask)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(id) => {
+                        this.refresh_sidebar(cx);
+                        this.open(id, cx);
+                    }
+                    Err(backend::Refusal::NeedsTrust) => this.trust_ask = Some(folder),
+                    Err(backend::Refusal::Other(message)) => this.notice = Some(message),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = div()
             .id("sidebar")
@@ -277,13 +335,30 @@ impl Root {
                 list = list.child(div().text_color(rgb(0x9d9d9d)).child("No sessions yet"));
             }
             Load::Ready(projects) => {
-                for project in projects {
-                    list = list.child(
-                        div()
-                            .mt_2()
-                            .text_color(rgb(0xcccccc))
-                            .child(format!("{} ({})", project.name, project.count)),
-                    );
+                for (index, project) in projects.iter().enumerate() {
+                    let mut header = div()
+                        .mt_2()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_color(rgb(0xcccccc))
+                        .child(format!("{} ({})", project.name, project.count));
+                    if let Some(path) = project.path.clone() {
+                        header = header.child(
+                            div()
+                                .id(("new-session", index))
+                                .px_2()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_color(rgb(0x9d9d9d))
+                                .hover(|style| style.bg(rgb(0x37373d)).text_color(rgb(0xffffff)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.new_session(path.clone(), false, cx);
+                                }))
+                                .child("+"),
+                        );
+                    }
+                    list = list.child(header);
                     for session in &project.sessions {
                         let title = if session.title.is_empty() {
                             "(untitled)".to_string()
@@ -355,7 +430,7 @@ impl Root {
         }
     }
 
-    fn input_bar(&self) -> impl IntoElement {
+    fn input_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let status = match (&self.notice, self.busy) {
             (Some(notice), _) => Some((notice.clone(), 0xf14c4c)),
             (None, true) => Some(("freehand is working...".to_string(), 0x9d9d9d)),
@@ -370,9 +445,44 @@ impl Root {
             .border_t_1()
             .border_color(rgb(0x333333))
             .bg(rgb(0x252526));
-        if let Some((text, color)) = status {
-            bar = bar.child(div().text_xs().text_color(rgb(color)).child(text));
+        if let Some(folder) = self.trust_ask.clone() {
+            let trust_folder = folder.clone();
+            bar = bar.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(0x3a3320))
+                    .text_sm()
+                    .text_color(rgb(0xe5c07b))
+                    .child(format!("Do you trust the files in {folder}?"))
+                    .child(
+                        button("trust-yes", "Trust and start").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.new_session(trust_folder.clone(), true, cx);
+                            },
+                        )),
+                    )
+                    .child(button("trust-no", "Cancel").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.trust_ask = None;
+                            cx.notify();
+                        },
+                    ))),
+            );
         }
+        let mut line = div().flex().items_center().gap_2();
+        if let Some((text, color)) = status {
+            line = line.child(div().flex_1().text_xs().text_color(rgb(color)).child(text));
+        }
+        if self.busy {
+            line = line.child(button("stop", "Stop").on_click(cx.listener(|this, _, _, cx| {
+                this.interrupt(cx);
+            })));
+        }
+        bar = bar.child(line);
         bar.child(
             div()
                 .px_3()
@@ -382,6 +492,20 @@ impl Root {
                 .child(self.input.clone()),
         )
     }
+}
+
+fn button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px_3()
+        .py_1()
+        .rounded_sm()
+        .text_xs()
+        .cursor_pointer()
+        .bg(rgb(0x37373d))
+        .text_color(rgb(0xffffff))
+        .hover(|style| style.bg(rgb(0x45454d)))
+        .child(label)
 }
 
 fn bubble(entry: &Entry) -> gpui::Div {
@@ -420,7 +544,7 @@ impl Render for Root {
                     .min_w_0()
                     .h_full()
                     .child(self.messages())
-                    .child(self.input_bar()),
+                    .child(self.input_bar(cx)),
             )
     }
 }
