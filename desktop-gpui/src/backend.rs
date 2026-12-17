@@ -122,6 +122,127 @@ impl Backend {
     pub fn history(&self, id: &str) -> Result<Vec<Entry>, String> {
         Ok(parse_history(&self.get(&format!("/api/sessions/{id}"))?))
     }
+
+    pub fn send(&self, id: &str, text: &str) -> Result<String, String> {
+        let path = format!("/api/sessions/{id}/message");
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut response = agent
+            .post(format!("{}{}", self.base, path))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .content_type("application/json")
+            .send(serde_json::json!({ "text": text }).to_string())
+            .map_err(|e| format!("POST {path}: {e}"))?;
+        let status = response.status().as_u16();
+        let body: Value = response
+            .body_mut()
+            .read_to_string()
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null);
+        if status == 200 {
+            return Ok(body
+                .get("result")
+                .and_then(Value::as_str)
+                .unwrap_or("started")
+                .to_string());
+        }
+        let message = body
+            .get("error")
+            .or_else(|| body.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("request refused");
+        Err(format!("{message} (HTTP {status})"))
+    }
+
+    /// Blocks reading the session's event stream, calling `on_event` for each event,
+    /// until the connection ends or `on_event` returns false.
+    pub fn stream(
+        &self,
+        id: &str,
+        mut on_event: impl FnMut(Event) -> bool,
+    ) -> Result<(), String> {
+        use std::io::{BufRead, BufReader};
+        let path = format!("/api/sessions/{id}/events");
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_recv_body(Some(Duration::from_secs(120)))
+            .build()
+            .into();
+        let response = agent
+            .get(format!("{}{}", self.base, path))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .call()
+            .map_err(|e| format!("GET {path}: {e}"))?;
+        let reader = BufReader::new(response.into_body().into_reader());
+        for line in reader.lines() {
+            let line = line.map_err(|e| format!("event stream: {e}"))?;
+            if let Some(event) = parse_event(&line) {
+                if !on_event(event) {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// The turn state at connect time: whether the session is busy now.
+    Hello { busy: bool },
+    User(String),
+    Text(String),
+    Reasoning(String),
+    ToolStart(String),
+    ToolEnd { name: String, output: String },
+    Idle { problem: Option<String> },
+}
+
+pub fn parse_event(line: &str) -> Option<Event> {
+    let json = line.strip_prefix("data:")?.trim();
+    let e: Value = serde_json::from_str(json).ok()?;
+    let s = |key: &str| {
+        e.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    Some(match e.get("type")?.as_str()? {
+        "hello" => Event::Hello {
+            busy: e
+                .get("state")
+                .and_then(|st| st.get("busy"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        },
+        "user" => Event::User(s("text")),
+        "text" => Event::Text(s("delta")),
+        "reasoning" => Event::Reasoning(s("delta")),
+        "tool_start" => {
+            let command = e
+                .get("args")
+                .and_then(|a| a.get("command"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            Event::ToolStart(format!("{} {command}", s("name")).trim().to_string())
+        }
+        "tool_end" => Event::ToolEnd {
+            name: s("name"),
+            output: s("output"),
+        },
+        "idle" => Event::Idle {
+            problem: e
+                .get("problem")
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string),
+        },
+        _ => return None,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -244,6 +365,31 @@ mod tests {
         assert_eq!(b.base, "http://127.0.0.1:5000");
         assert_eq!(b.token, "t");
         assert!(backend_from_state(&json!({"url": "", "token": "t"})).is_none());
+    }
+
+    #[test]
+    fn stream_lines_become_events() {
+        assert_eq!(parse_event(": ping"), None);
+        assert_eq!(parse_event("id: 4"), None);
+        assert_eq!(
+            parse_event(r#"data: {"type":"hello","state":{"busy":true},"seq":3}"#),
+            Some(Event::Hello { busy: true })
+        );
+        assert_eq!(
+            parse_event(r#"data: {"type":"text","delta":"Hel"}"#),
+            Some(Event::Text("Hel".into()))
+        );
+        assert_eq!(
+            parse_event(r#"data: {"type":"tool_start","name":"bash","args":{"command":"dir"}}"#),
+            Some(Event::ToolStart("bash dir".into()))
+        );
+        assert_eq!(
+            parse_event(r#"data: {"type":"idle","state":{"busy":false},"problem":"boom"}"#),
+            Some(Event::Idle {
+                problem: Some("boom".into())
+            })
+        );
+        assert_eq!(parse_event(r#"data: {"type":"compaction_start"}"#), None);
     }
 
     #[test]

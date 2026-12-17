@@ -1,10 +1,15 @@
 mod backend;
+mod input;
 
-use backend::{Backend, Entry, Kind, Project};
+use backend::{Backend, Entry, Event, Kind, Project};
 use gpui::{
-    div, prelude::*, px, rgb, size, App, Bounds, Context, Window, WindowBounds, WindowOptions,
+    div, prelude::*, px, rgb, size, App, AppContext as _, Bounds, Context, Entity, ScrollHandle,
+    Window, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
+use input::{Submitted, TextInput};
+use std::sync::mpsc;
+use std::time::Duration;
 
 enum Load {
     Loading,
@@ -24,10 +29,21 @@ struct Root {
     backend: Option<Backend>,
     selected: Option<String>,
     chat: Chat,
+    busy: bool,
+    notice: Option<String>,
+    input: Entity<TextInput>,
+    scroll: ScrollHandle,
+    stream_gen: u64,
 }
 
 impl Root {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| TextInput::new("Message freehand (Enter to send)", cx));
+        cx.subscribe(&input, |this, _, event: &Submitted, cx| {
+            this.send(event.0.clone(), cx);
+        })
+        .detach();
+        window.focus(&input.read(cx).focus_handle_clone(), cx);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -54,7 +70,31 @@ impl Root {
             backend: None,
             selected: None,
             chat: Chat::None,
+            busy: false,
+            notice: None,
+            input,
+            scroll: ScrollHandle::new(),
+            stream_gen: 0,
         }
+    }
+
+    fn refresh_sidebar(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.projects() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(projects) = result {
+                    this.load = Load::Ready(projects);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn open(&mut self, id: String, cx: &mut Context<Self>) {
@@ -63,23 +103,154 @@ impl Root {
         };
         self.selected = Some(id.clone());
         self.chat = Chat::Loading;
+        self.busy = false;
+        self.notice = None;
+        self.stream_gen += 1;
+        let generation = self.stream_gen;
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            let wanted = id.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move { backend.history(&wanted) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.selected.as_deref() != Some(id.as_str()) {
+        {
+            let backend = backend.clone();
+            let id = id.clone();
+            cx.spawn(async move |this, cx| {
+                let wanted = id.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { backend.history(&wanted) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.stream_gen != generation {
+                        return;
+                    }
+                    this.chat = match result {
+                        Ok(entries) => Chat::Ready(entries),
+                        Err(message) => Chat::Failed(message),
+                    };
+                    this.scroll.scroll_to_bottom();
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        self.listen(backend, id, generation, cx);
+    }
+
+    /// Follows the session's event stream on a worker thread and applies each event here.
+    fn listen(&mut self, backend: Backend, id: String, generation: u64, cx: &mut Context<Self>) {
+        let (tx, rx) = mpsc::channel::<Event>();
+        std::thread::spawn(move || {
+            let _ = backend.stream(&id, |event| tx.send(event).is_ok());
+        });
+        cx.spawn(async move |this, cx| loop {
+            let mut batch = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                batch.push(event);
+            }
+            let disconnected = matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            if !batch.is_empty() {
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if this.stream_gen != generation {
+                            return false;
+                        }
+                        let mut finished = false;
+                        for event in batch {
+                            finished |= this.apply(event);
+                        }
+                        this.scroll.scroll_to_bottom();
+                        cx.notify();
+                        if finished {
+                            this.refresh_sidebar(cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
                     return;
                 }
-                this.chat = match result {
-                    Ok(entries) => Chat::Ready(entries),
-                    Err(message) => Chat::Failed(message),
-                };
-                cx.notify();
-            });
+            } else if this
+                .update(cx, |this, _| this.stream_gen == generation)
+                .unwrap_or(false)
+                == false
+            {
+                return;
+            }
+            if disconnected {
+                return;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(60))
+                .await;
+        })
+        .detach();
+    }
+
+    /// Returns true when the turn finished.
+    fn apply(&mut self, event: Event) -> bool {
+        let Chat::Ready(entries) = &mut self.chat else {
+            return matches!(event, Event::Idle { .. });
+        };
+        let append = |entries: &mut Vec<Entry>, kind: Kind, delta: String| {
+            match entries.last_mut() {
+                Some(last) if last.kind == kind => last.text.push_str(&delta),
+                _ => entries.push(Entry { kind, text: delta }),
+            }
+        };
+        match event {
+            Event::Hello { busy } => self.busy = busy,
+            Event::User(text) => {
+                if entries.last().map(|e| (e.kind, e.text.as_str())) != Some((Kind::User, &text)) {
+                    entries.push(Entry {
+                        kind: Kind::User,
+                        text,
+                    });
+                }
+                self.busy = true;
+            }
+            Event::Text(delta) => append(entries, Kind::Assistant, delta),
+            Event::Reasoning(delta) => append(entries, Kind::Thought, delta),
+            Event::ToolStart(text) => entries.push(Entry {
+                kind: Kind::Tool,
+                text,
+            }),
+            Event::ToolEnd { output, .. } => {
+                if let Some(last) = entries.last_mut().filter(|e| e.kind == Kind::Tool) {
+                    let output = output.trim();
+                    if !output.is_empty() {
+                        last.text.push('\n');
+                        last.text.push_str(output);
+                    }
+                }
+            }
+            Event::Idle { problem } => {
+                self.busy = false;
+                if let Some(problem) = problem {
+                    self.notice = Some(problem);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn send(&mut self, text: String, cx: &mut Context<Self>) {
+        let (Some(backend), Some(id)) = (self.backend.clone(), self.selected.clone()) else {
+            self.notice = Some("Select a session first".into());
+            cx.notify();
+            return;
+        };
+        self.notice = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.send(&id, &text) })
+                .await;
+            if let Err(message) = result {
+                let _ = this.update(cx, |this, cx| {
+                    this.notice = Some(message);
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
@@ -151,7 +322,14 @@ impl Root {
     }
 
     fn messages(&self) -> impl IntoElement {
-        let pane = || div().id("messages").flex().flex_col().flex_1().h_full();
+        let pane = || {
+            div()
+                .id("messages")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+        };
         let hint = |text: String, color: u32| {
             pane()
                 .items_center()
@@ -165,13 +343,45 @@ impl Root {
             Chat::Failed(message) => hint(message.clone(), 0xf14c4c),
             Chat::Ready(entries) if entries.is_empty() => hint("Empty session".into(), 0x6e6e6e),
             Chat::Ready(entries) => {
-                let mut column = pane().overflow_y_scroll().p_4().gap_3();
+                let mut column = pane()
+                    .track_scroll(&self.scroll)
+                    .overflow_y_scroll()
+                    .p_4()
+                    .gap_3();
                 for entry in entries {
                     column = column.child(bubble(entry));
                 }
                 column
             }
         }
+    }
+
+    fn input_bar(&self) -> impl IntoElement {
+        let status = match (&self.notice, self.busy) {
+            (Some(notice), _) => Some((notice.clone(), 0xf14c4c)),
+            (None, true) => Some(("freehand is working...".to_string(), 0x9d9d9d)),
+            _ => None,
+        };
+        let mut bar = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_1()
+            .p_3()
+            .border_t_1()
+            .border_color(rgb(0x333333))
+            .bg(rgb(0x252526));
+        if let Some((text, color)) = status {
+            bar = bar.child(div().text_xs().text_color(rgb(color)).child(text));
+        }
+        bar.child(
+            div()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(rgb(0x1e1e1e))
+                .child(self.input.clone()),
+        )
     }
 }
 
@@ -203,19 +413,29 @@ impl Render for Root {
             .bg(rgb(0x1e1e1e))
             .text_color(rgb(0xffffff))
             .child(self.sidebar(cx))
-            .child(self.messages())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(self.messages())
+                    .child(self.input_bar()),
+            )
     }
 }
 
 fn main() {
     application().run(|cx: &mut App| {
+        input::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| cx.new(Root::new),
+            |window, cx| cx.new(|cx| Root::new(window, cx)),
         )
         .detach_and_log_err(cx);
         cx.activate(true);
