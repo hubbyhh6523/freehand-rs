@@ -35,9 +35,23 @@ fn home() -> PathBuf {
     PathBuf::from(user).join(".freehand")
 }
 
+fn token_in_url(url: &str) -> Option<&str> {
+    let query = url.split_once('?')?.1;
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("token="))
+        .filter(|t| !t.is_empty())
+}
+
 fn backend_from_state(state: &Value) -> Option<Backend> {
     let url = state.get("url")?.as_str().filter(|s| !s.is_empty())?;
-    let token = state.get("token")?.as_str().filter(|s| !s.is_empty())?;
+    // web.json has a `token` field; the line `web --background` prints for a server that
+    // is already running carries the token only inside the address.
+    let token = state
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| token_in_url(url))?;
     let base = url.split("/?").next().unwrap_or(url).trim_end_matches('/');
     Some(Backend {
         base: base.to_string(),
@@ -522,6 +536,21 @@ mod tests {
         assert_eq!(b.base, "http://127.0.0.1:5000");
         assert_eq!(b.token, "t");
         assert!(backend_from_state(&json!({"url": "", "token": "t"})).is_none());
+    }
+
+    #[test]
+    fn token_comes_from_the_address_when_there_is_no_field() {
+        let b = backend_from_state(
+            &json!({"url": "http://127.0.0.1:49907/?token=abc_-123", "reused": true}),
+        )
+        .unwrap();
+        assert_eq!(b.base, "http://127.0.0.1:49907");
+        assert_eq!(b.token, "abc_-123");
+        assert!(backend_from_state(&json!({"url": "http://127.0.0.1:1/"})).is_none());
+        assert!(backend_from_state(&json!({"url": "http://127.0.0.1:1/?token="})).is_none());
+        // A token field wins over the one in the address.
+        let b = backend_from_state(&json!({"url": "http://h:1/?token=x", "token": "y"})).unwrap();
+        assert_eq!(b.token, "y");
     }
 
     #[test]
