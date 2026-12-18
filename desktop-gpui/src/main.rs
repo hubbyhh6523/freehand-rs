@@ -1479,8 +1479,10 @@ impl Root {
         bar = bar.child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(60.0))
                 .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_color(rgb(0xcccccc))
                 .child(if title.is_empty() {
                     "(untitled)".to_string()
@@ -1493,12 +1495,11 @@ impl Root {
             ModelState::Loading => "Model...".to_string(),
             ModelState::Failed(_) => "Model: ?".to_string(),
             ModelState::Ready(list) if list.current.is_empty() => "Model".to_string(),
-            ModelState::Ready(list) => format!("Model: {}", list.current),
+            ModelState::Ready(list) => format!("Model: {}", short_model(&list.current)),
         };
         bar = bar.child(
             div()
-                .max_w(px(280.0))
-                .overflow_hidden()
+                .flex_none()
                 .child(button_text("model", model_label).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.model_menu = !this.model_menu;
@@ -1725,6 +1726,19 @@ impl Root {
     }
 }
 
+/// A model name that fits a button: the part after the last `/` when it is long.
+fn short_model(name: &str) -> String {
+    if name.chars().count() <= 24 {
+        return name.to_string();
+    }
+    let tail = name.rsplit('/').next().unwrap_or(name);
+    if tail.chars().count() <= 24 {
+        return tail.to_string();
+    }
+    let keep: String = tail.chars().rev().take(23).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("…{keep}")
+}
+
 fn button(id: impl Into<gpui::ElementId>, label: &'static str) -> gpui::Stateful<gpui::Div> {
     button_text(id, label.to_string())
 }
@@ -1740,6 +1754,8 @@ fn button_text(id: impl Into<gpui::ElementId>, label: String) -> gpui::Stateful<
         .bg(rgb(0x37373d))
         .text_color(rgb(0xffffff))
         .hover(|style| style.bg(rgb(0x45454d)))
+        .flex_none()
+        .whitespace_nowrap()
         .child(label)
 }
 
