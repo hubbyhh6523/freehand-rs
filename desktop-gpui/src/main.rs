@@ -1749,7 +1749,7 @@ impl Root {
                     ))),
             );
         }
-        let line = div().flex().items_center().gap_2();
+        let mut line = div().flex().items_center().gap_2();
         if let Some((text, color)) = status {
             // A server message can run to several lines (the sign-in choices): its own
             // block, wrapped and capped, so it never runs under the Stop button.
