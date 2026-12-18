@@ -35,6 +35,10 @@ enum Chat {
 
 /// The settings page, shown in place of the conversation.
 struct Settings {
+    /// The custom model service form is open.
+    custom: bool,
+    /// The form talks Anthropic Messages instead of the OpenAI chat protocol.
+    anthropic: bool,
     credentials: Vec<Credential>,
     /// The service whose API key is being typed.
     key_for: Option<String>,
@@ -54,6 +58,10 @@ struct Root {
     fresh: Vec<backend::Fresh>,
     settings: Option<Settings>,
     key_input: Entity<TextInput>,
+    custom_name: Entity<TextInput>,
+    custom_base: Entity<TextInput>,
+    custom_model: Entity<TextInput>,
+    custom_key: Entity<TextInput>,
     input: Entity<TextInput>,
     scroll: ScrollHandle,
     stream_gen: u64,
@@ -94,6 +102,16 @@ impl Root {
         })
         .detach();
         let search_input = cx.new(|cx| TextInput::new("Search sessions", cx));
+        let custom_name = cx.new(|cx| TextInput::field("Name, e.g. My gateway", false, cx));
+        let custom_base = cx.new(|cx| TextInput::field("Address, e.g. https://host/v1", false, cx));
+        let custom_model = cx.new(|cx| TextInput::field("Model ID, e.g. gpt-4o", false, cx));
+        let custom_key = cx.new(|cx| TextInput::field("API key (leave empty if none)", true, cx));
+        for field in [&custom_name, &custom_base, &custom_model, &custom_key] {
+            cx.subscribe_in(field, window, |this, _, _: &Submitted, window, cx| {
+                this.save_custom(window, cx)
+            })
+            .detach();
+        }
         cx.subscribe(&search_input, |this, _, event: &input::Changed, cx| {
             this.run_search(event.0.clone(), cx);
         })
@@ -171,7 +189,10 @@ impl Root {
             fresh: Vec::new(),
             settings: None,
             key_input,
-            input,
+            custom_name,
+            custom_base,
+            custom_model,
+            custom_key,
             scroll: ScrollHandle::new(),
             stream_gen: 0,
             reconnecting: false,
@@ -664,6 +685,8 @@ impl Root {
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.settings = Some(Settings {
+            custom: false,
+            anthropic: false,
             credentials: Vec::new(),
             key_for: None,
             message: None,
@@ -715,6 +738,61 @@ impl Root {
                     });
                 }
                 this.reload_credentials(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_custom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(settings) = self.settings.as_mut() else {
+            return;
+        };
+        let name = self.custom_name.read(cx).text();
+        let base = self.custom_base.read(cx).text();
+        let model = self.custom_model.read(cx).text();
+        let key = self.custom_key.read(cx).text();
+        if name.is_empty() || base.is_empty() || model.is_empty() {
+            settings.message = Some("Fill in the name, address and model ID.".into());
+            cx.notify();
+            return;
+        }
+        let provider = if settings.anthropic {
+            "anthropic"
+        } else {
+            "openai-chat"
+        };
+        settings.message = Some("Saving...".into());
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.save_connection(&name, provider, &base, &model, &key) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let saved = result.is_ok();
+                if let Some(settings) = this.settings.as_mut() {
+                    settings.message = Some(match result {
+                        Ok(()) => "Saved. New sessions use this model.".to_string(),
+                        Err(message) => message,
+                    });
+                    if saved {
+                        settings.custom = false;
+                    }
+                }
+                if saved {
+                    for field in [
+                        &this.custom_name,
+                        &this.custom_base,
+                        &this.custom_model,
+                        &this.custom_key,
+                    ] {
+                        field.update(cx, |f, cx| f.set_text("", window, cx));
+                    }
+                }
                 cx.notify();
             });
         })
@@ -960,6 +1038,74 @@ impl Root {
                             .child(self.key_input.clone()),
                     ),
             );
+        }
+        if settings.custom {
+            let field = |input: &Entity<TextInput>| {
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(0x1e1e1e))
+                    .child(input.clone())
+            };
+            let anthropic = settings.anthropic;
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(0x252526))
+                    .child(div().text_sm().child("Custom model service"))
+                    .child(field(&self.custom_name))
+                    .child(field(&self.custom_base))
+                    .child(field(&self.custom_model))
+                    .child(field(&self.custom_key))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                button(
+                                    "custom-proto",
+                                    if anthropic {
+                                        "Protocol: Anthropic Messages"
+                                    } else {
+                                        "Protocol: OpenAI compatible"
+                                    },
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(s) = this.settings.as_mut() {
+                                        s.anthropic = !s.anthropic;
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .child(button("custom-save", "Save").on_click(cx.listener(
+                                |this, _, window, cx| this.save_custom(window, cx),
+                            )))
+                            .child(button("custom-cancel", "Cancel").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    if let Some(s) = this.settings.as_mut() {
+                                        s.custom = false;
+                                    }
+                                    cx.notify();
+                                },
+                            ))),
+                    ),
+            );
+        } else {
+            page = page.child(button("custom-open", "Add custom model service").on_click(
+                cx.listener(|this, _, window, cx| {
+                    if let Some(s) = this.settings.as_mut() {
+                        s.custom = true;
+                    }
+                    let handle = this.custom_name.read(cx).focus_handle_clone();
+                    window.focus(&handle, cx);
+                    cx.notify();
+                }),
+            ));
         }
         page
     }

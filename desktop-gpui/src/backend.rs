@@ -282,6 +282,33 @@ impl Backend {
         .map(|_| ())
     }
 
+    /// Saves a connection to a model service at `base` and makes it the default for new
+    /// sessions. Without a key the service is reached unauthenticated (a local server).
+    pub fn save_connection(
+        &self,
+        name: &str,
+        provider: &str,
+        base: &str,
+        model: &str,
+        key: &str,
+    ) -> Result<(), String> {
+        let mut body = serde_json::json!({
+            "operation": "save",
+            "name": name,
+            "default": true,
+            "config": {
+                "provider": provider,
+                "api_base": base,
+                "model": model,
+                "auth": if key.is_empty() { "none" } else { "api_key" },
+            },
+        });
+        if !key.is_empty() {
+            body["key"] = Value::String(key.to_string());
+        }
+        self.post("/api/workbench/connection", &body).map(|_| ())
+    }
+
     pub fn sign_out(&self, service: &str) -> Result<(), String> {
         self.post("/api/logout", &serde_json::json!({ "service": service }))
             .map(|_| ())

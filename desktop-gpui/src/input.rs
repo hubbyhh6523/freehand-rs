@@ -50,6 +50,8 @@ pub struct TextInput {
     placeholder: SharedString,
     /// Shows bullets instead of the text (for a secret); the real text stays in `content`.
     masked: bool,
+    /// A form field: Enter reports the text but leaves it in place.
+    keeps: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -65,6 +67,7 @@ impl TextInput {
             content: "".into(),
             placeholder: placeholder.to_string().into(),
             masked: false,
+            keeps: false,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -72,6 +75,13 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
         }
+    }
+
+    pub fn field(placeholder: &str, secret: bool, cx: &mut Context<Self>) -> Self {
+        let mut input = Self::new(placeholder, cx);
+        input.masked = secret;
+        input.keeps = true;
+        input
     }
 
     pub fn secret(placeholder: &str, cx: &mut Context<Self>) -> Self {
@@ -82,6 +92,10 @@ impl TextInput {
 
     pub fn focus_handle_clone(&self) -> FocusHandle {
         self.focus_handle.clone()
+    }
+
+    pub fn text(&self) -> String {
+        self.content.trim().to_string()
     }
 
     /// Replaces the text (and puts the cursor at its end), as typing it would.
@@ -102,6 +116,10 @@ impl TextInput {
         }
         let text = self.content.trim().to_string();
         if text.is_empty() {
+            return;
+        }
+        if self.keeps {
+            cx.emit(Submitted(text));
             return;
         }
         self.content = "".into();
