@@ -68,6 +68,8 @@ struct Root {
     settings: Option<Settings>,
     models: ModelState,
     model_menu: bool,
+    effort: backend::EffortInfo,
+    effort_menu: bool,
     key_input: Entity<TextInput>,
     custom_name: Entity<TextInput>,
     custom_base: Entity<TextInput>,
@@ -210,6 +212,8 @@ impl Root {
             settings: None,
             models: ModelState::Loading,
             model_menu: false,
+            effort: backend::EffortInfo::default(),
+            effort_menu: false,
             key_input,
             custom_name,
             custom_base,
@@ -714,6 +718,23 @@ impl Root {
         };
         self.models = ModelState::Loading;
         self.model_menu = false;
+        self.effort_menu = false;
+        let effort_backend = backend.clone();
+        let effort_id = id.clone();
+        cx.spawn(async move |this, cx| {
+            let asked = effort_id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { effort_backend.effort(&asked) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.selected.as_deref() == Some(effort_id.as_str()) {
+                    this.effort = result.unwrap_or_default();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             let asked = id.clone();
             let result = cx
@@ -728,6 +749,32 @@ impl Root {
                     Ok(list) => ModelState::Ready(list),
                     Err(message) => ModelState::Failed(message),
                 };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pick_effort(&mut self, effort: String, cx: &mut Context<Self>) {
+        let (Some(backend), Some(id)) = (self.backend.clone(), self.selected.clone()) else {
+            return;
+        };
+        self.effort_menu = false;
+        self.effort.current = effort.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn({
+                    let id = id.clone();
+                    async move { backend.set_effort(&id, &effort) }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(message) = result {
+                    this.notice = Some(message);
+                    this.load_models(id, cx);
+                }
                 cx.notify();
             });
         })
@@ -1491,22 +1538,6 @@ impl Root {
                 }),
         );
         let rename_from = title;
-        let model_label = match &self.models {
-            ModelState::Loading => "Model...".to_string(),
-            ModelState::Failed(_) => "Model: ?".to_string(),
-            ModelState::Ready(list) if list.current.is_empty() => "Model".to_string(),
-            ModelState::Ready(list) => format!("Model: {}", short_model(&list.current)),
-        };
-        bar = bar.child(
-            div()
-                .flex_none()
-                .child(button_text("model", model_label).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.model_menu = !this.model_menu;
-                        cx.notify();
-                    },
-                ))),
-        );
         bar = bar.child(button("rename", "Rename").on_click(cx.listener(
             move |this, _, window, cx| {
                 this.renaming = true;
@@ -1542,6 +1573,44 @@ impl Root {
                 .bg(if sure { rgb(0x8a2f2f) } else { rgb(0x37373d) })
                 .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx))),
         ))
+    }
+
+    fn effort_menu_view(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        if !self.effort_menu || self.effort.offered.is_empty() {
+            return None;
+        }
+        let mut menu = div()
+            .id("effort-menu")
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .flex_none()
+            .gap_1()
+            .p_2()
+            .border_t_1()
+            .border_color(rgb(0x333333))
+            .bg(rgb(0x252526));
+        for (index, effort) in self.effort.offered.iter().enumerate() {
+            let chosen = *effort == self.effort.current;
+            let pick = effort.clone();
+            menu = menu.child(
+                div()
+                    .id(("effort-row", index))
+                    .px_3()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(if chosen { rgb(0xffffff) } else { rgb(0xcccccc) })
+                    .bg(if chosen { rgb(0x37373d) } else { rgb(0x252526) })
+                    .hover(|style| style.bg(rgb(0x2a2d2e)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pick_effort(pick.clone(), cx)
+                    }))
+                    .child(effort.clone()),
+            );
+        }
+        Some(menu)
     }
 
     fn model_menu_view(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
@@ -1680,7 +1749,7 @@ impl Root {
                     ))),
             );
         }
-        let mut line = div().flex().items_center().gap_2();
+        let line = div().flex().items_center().gap_2();
         if let Some((text, color)) = status {
             // A server message can run to several lines (the sign-in choices): its own
             // block, wrapped and capped, so it never runs under the Stop button.
@@ -1709,19 +1778,106 @@ impl Root {
             }
             line = line.child(note);
         }
-        if self.busy {
-            line = line.child(button("stop", "Stop").on_click(cx.listener(|this, _, _, cx| {
-                this.interrupt(cx);
-            })));
-        }
         bar = bar.child(line);
+        let model_label = match &self.models {
+            ModelState::Loading => "Model...".to_string(),
+            ModelState::Failed(_) => "Model ?".to_string(),
+            ModelState::Ready(list) if list.current.is_empty() => "Model".to_string(),
+            ModelState::Ready(list) => short_model(&list.current),
+        };
+        let effort_label = if self.effort.current.is_empty() {
+            "effort".to_string()
+        } else {
+            self.effort.current.clone()
+        };
+        let has_session = self.selected.is_some();
+        let chip = |id: &'static str, label: String| {
+            div()
+                .id(id)
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .text_xs()
+                .cursor_pointer()
+                .text_color(rgb(0xb4b4b4))
+                .hover(|style| style.bg(rgb(0x2e2e30)).text_color(rgb(0xffffff)))
+                .flex_none()
+                .whitespace_nowrap()
+                .child(label)
+        };
+        let send_button = if self.busy {
+            div()
+                .id("send")
+                .flex_none()
+                .w(px(30.0))
+                .h(px(30.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .cursor_pointer()
+                .bg(rgb(0x8a2f2f))
+                .text_color(rgb(0xffffff))
+                .on_click(cx.listener(|this, _, _, cx| this.interrupt(cx)))
+                .child("■")
+        } else {
+            div()
+                .id("send")
+                .flex_none()
+                .w(px(30.0))
+                .h(px(30.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .cursor_pointer()
+                .bg(rgb(0xe6e6e6))
+                .text_color(rgb(0x1e1e1e))
+                .hover(|style| style.bg(rgb(0xffffff)))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.input.update(cx, |input, cx| input.submit_now(window, cx));
+                }))
+                .child("↑")
+        };
+        let mut tools = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(chip("chip-model", model_label).on_click(cx.listener(|this, _, _, cx| {
+                this.model_menu = !this.model_menu;
+                this.effort_menu = false;
+                cx.notify();
+            })));
+        if has_session && !self.effort.offered.is_empty() {
+            tools = tools.child(chip("chip-effort", effort_label).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.effort_menu = !this.effort_menu;
+                    this.model_menu = false;
+                    cx.notify();
+                },
+            )));
+        }
         bar.child(
             div()
+                .flex()
+                .flex_col()
+                .gap_2()
                 .px_3()
-                .py_2()
-                .rounded_md()
+                .pt_3()
+                .pb_2()
+                .rounded_xl()
+                .border_1()
+                .border_color(rgb(0x3c3c3c))
                 .bg(rgb(0x1e1e1e))
-                .child(self.input.clone()),
+                .child(div().min_h(px(28.0)).child(self.input.clone()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(tools)
+                        .child(send_button),
+                ),
         )
     }
 }
@@ -1961,10 +2117,14 @@ impl Render for Root {
                 if let Some(bar) = self.session_bar(cx) {
                     pane = pane.child(bar);
                 }
+                pane = pane.child(self.messages());
                 if let Some(menu) = self.model_menu_view(cx) {
                     pane = pane.child(menu);
                 }
-                pane.child(self.messages()).child(self.input_bar(cx))
+                if let Some(menu) = self.effort_menu_view(cx) {
+                    pane = pane.child(menu);
+                }
+                pane.child(self.input_bar(cx))
             })
     }
 }

@@ -113,6 +113,11 @@ impl TextInput {
     }
 
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_now(window, cx);
+    }
+
+    /// What Enter does, for a send button to do as well.
+    pub fn submit_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.marked_range.is_some() {
             return;
         }

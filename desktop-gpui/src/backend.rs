@@ -337,6 +337,18 @@ impl Backend {
         .map(|_| ())
     }
 
+    pub fn effort(&self, id: &str) -> Result<EffortInfo, String> {
+        Ok(parse_effort(&self.get(&format!("/api/sessions/{id}/state"))?))
+    }
+
+    pub fn set_effort(&self, id: &str, effort: &str) -> Result<(), String> {
+        self.post(
+            &format!("/api/sessions/{id}/config"),
+            &serde_json::json!({ "key": "reasoning_effort", "value": effort }),
+        )
+        .map(|_| ())
+    }
+
     pub fn sign_out(&self, service: &str) -> Result<(), String> {
         self.post("/api/logout", &serde_json::json!({ "service": service }))
             .map(|_| ())
@@ -468,6 +480,33 @@ pub fn backoff(attempt: u32) -> Duration {
         3 => 8,
         _ => 10,
     })
+}
+
+/// The reasoning effort of a session and the ones its model takes.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EffortInfo {
+    pub current: String,
+    pub offered: Vec<String>,
+}
+
+pub fn parse_effort(body: &Value) -> EffortInfo {
+    let state = body.get("state").unwrap_or(body);
+    EffortInfo {
+        current: state
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        offered: state
+            .get("efforts")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|e| e.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -848,6 +887,17 @@ pub fn parse_projects(state: &Value) -> Vec<Project> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn effort_is_read_from_the_state() {
+        let flat = parse_effort(&json!({"reasoning_effort": "medium", "efforts": ["low", "medium", 5]}));
+        assert_eq!(flat.current, "medium");
+        assert_eq!(flat.offered, vec!["low", "medium"]);
+        let nested = parse_effort(&json!({"state": {"reasoning_effort": "high", "efforts": []}}));
+        assert_eq!(nested.current, "high");
+        assert!(nested.offered.is_empty());
+        assert_eq!(parse_effort(&json!({})), EffortInfo::default());
+    }
 
     #[test]
     fn connections_and_models_are_read() {
