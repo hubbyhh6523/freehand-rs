@@ -3,6 +3,7 @@
 mod attention;
 mod backend;
 mod input;
+mod lines;
 mod markdown;
 mod winstate;
 
@@ -127,7 +128,9 @@ struct Root {
 
 impl Root {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| TextInput::new("Message freehand (Enter to send)", cx));
+        let input = cx.new(|cx| {
+            TextInput::message("Message freehand (Enter to send, Shift+Enter for a new line)", cx)
+        });
         let key_input = cx.new(|cx| TextInput::secret("Paste the API key, then press Enter", cx));
         cx.subscribe(&key_input, |this, _, event: &Submitted, cx| {
             this.save_key(event.0.clone(), cx);
