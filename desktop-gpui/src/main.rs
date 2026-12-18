@@ -703,9 +703,21 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { backend.credentials() })
+                .spawn(async move {
+                    match backend.credentials() {
+                        Ok(rows) => Ok((rows, None)),
+                        Err(first) => match backend.rediscover() {
+                            Some(fresh) => fresh.credentials().map(|rows| (rows, Some(fresh))),
+                            None => Err(first),
+                        },
+                    }
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if let Ok((_, Some(fresh))) = &result {
+                    this.backend = Some(fresh.clone());
+                }
+                let result = result.map(|(rows, _)| rows);
                 if let Some(settings) = this.settings.as_mut() {
                     match result {
                         Ok(rows) => settings.credentials = rows,
