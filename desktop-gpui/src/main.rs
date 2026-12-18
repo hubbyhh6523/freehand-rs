@@ -915,15 +915,17 @@ impl Root {
         .detach();
     }
 
-    fn settings_view(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn settings_view(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let mut page = div()
+            .id("settings-page")
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
             .h_full()
             .gap_3()
-            .p_6();
+            .p_6()
+            .overflow_y_scroll();
         let Some(settings) = &self.settings else {
             return page;
         };
@@ -949,6 +951,74 @@ impl Root {
             );
         if let Some(message) = &settings.message {
             page = page.child(div().text_sm().text_color(rgb(0xe5c07b)).child(message.clone()));
+        }
+        if settings.custom {
+            let field = |input: &Entity<TextInput>| {
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(0x1e1e1e))
+                    .child(input.clone())
+            };
+            let anthropic = settings.anthropic;
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(0x252526))
+                    .child(div().text_sm().child("Custom model service"))
+                    .child(field(&self.custom_name))
+                    .child(field(&self.custom_base))
+                    .child(field(&self.custom_model))
+                    .child(field(&self.custom_key))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                button(
+                                    "custom-proto",
+                                    if anthropic {
+                                        "Protocol: Anthropic Messages"
+                                    } else {
+                                        "Protocol: OpenAI compatible"
+                                    },
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(s) = this.settings.as_mut() {
+                                        s.anthropic = !s.anthropic;
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .child(button("custom-save", "Save").on_click(cx.listener(
+                                |this, _, window, cx| this.save_custom(window, cx),
+                            )))
+                            .child(button("custom-cancel", "Cancel").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    if let Some(s) = this.settings.as_mut() {
+                                        s.custom = false;
+                                    }
+                                    cx.notify();
+                                },
+                            ))),
+                    ),
+            );
+        } else {
+            page = page.child(button("custom-open", "Add custom model service").on_click(
+                cx.listener(|this, _, window, cx| {
+                    if let Some(s) = this.settings.as_mut() {
+                        s.custom = true;
+                    }
+                    let handle = this.custom_name.read(cx).focus_handle_clone();
+                    window.focus(&handle, cx);
+                    cx.notify();
+                }),
+            ));
         }
         if settings.credentials.is_empty() {
             page = page.child(div().text_color(rgb(0x6e6e6e)).child("Loading..."));
@@ -1039,74 +1109,6 @@ impl Root {
                             .child(self.key_input.clone()),
                     ),
             );
-        }
-        if settings.custom {
-            let field = |input: &Entity<TextInput>| {
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(rgb(0x1e1e1e))
-                    .child(input.clone())
-            };
-            let anthropic = settings.anthropic;
-            page = page.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .rounded_md()
-                    .bg(rgb(0x252526))
-                    .child(div().text_sm().child("Custom model service"))
-                    .child(field(&self.custom_name))
-                    .child(field(&self.custom_base))
-                    .child(field(&self.custom_model))
-                    .child(field(&self.custom_key))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                button(
-                                    "custom-proto",
-                                    if anthropic {
-                                        "Protocol: Anthropic Messages"
-                                    } else {
-                                        "Protocol: OpenAI compatible"
-                                    },
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(s) = this.settings.as_mut() {
-                                        s.anthropic = !s.anthropic;
-                                    }
-                                    cx.notify();
-                                })),
-                            )
-                            .child(button("custom-save", "Save").on_click(cx.listener(
-                                |this, _, window, cx| this.save_custom(window, cx),
-                            )))
-                            .child(button("custom-cancel", "Cancel").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    if let Some(s) = this.settings.as_mut() {
-                                        s.custom = false;
-                                    }
-                                    cx.notify();
-                                },
-                            ))),
-                    ),
-            );
-        } else {
-            page = page.child(button("custom-open", "Add custom model service").on_click(
-                cx.listener(|this, _, window, cx| {
-                    if let Some(s) = this.settings.as_mut() {
-                        s.custom = true;
-                    }
-                    let handle = this.custom_name.read(cx).focus_handle_clone();
-                    window.focus(&handle, cx);
-                    cx.notify();
-                }),
-            ));
         }
         page
     }
@@ -1686,7 +1688,13 @@ impl Render for Root {
             .child(if self.settings.is_some() {
                 self.settings_view(cx)
             } else {
-                let mut pane = div().flex().flex_col().flex_1().min_w_0().h_full();
+                let mut pane = div()
+                    .id("chat-pane")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full();
                 if let Some(bar) = self.session_bar(cx) {
                     pane = pane.child(bar);
                 }
