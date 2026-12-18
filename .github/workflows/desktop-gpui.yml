@@ -39,7 +39,8 @@ jobs:
       - name: Diagnose saving a connection on Windows
         continue-on-error: true
         shell: pwsh
-        run: cargo test --release --target x86_64-pc-windows-msvc connections:: -- --test-threads=1 2>&1 | Select-Object -Last 70
+        run: |
+          cargo test --release --target x86_64-pc-windows-msvc connections:: -- --test-threads=1 2>&1 | Select-Object -Last 70
 
       - name: Stage files
         shell: pwsh
