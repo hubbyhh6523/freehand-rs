@@ -193,6 +193,7 @@ impl Root {
             custom_base,
             custom_model,
             custom_key,
+            input,
             scroll: ScrollHandle::new(),
             stream_gen: 0,
             reconnecting: false,
