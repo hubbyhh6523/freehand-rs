@@ -45,12 +45,12 @@ impl Unseen {
 
 #[cfg(windows)]
 pub fn flash(window: &Window, what: Flash) {
-    use gpui::HasWindowHandle as _;
-    use raw_window_handle::RawWindowHandle;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FlashWindowEx, FLASHWINFO, FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY,
     };
-    let Ok(handle) = window.window_handle() else {
+    // `Window` has its own `window_handle()` (a GPUI handle): name the trait's.
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;
     };
     let RawWindowHandle::Win32(win32) = handle.as_raw() else {
