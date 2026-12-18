@@ -111,6 +111,8 @@ struct Root {
     rename_input: Entity<TextInput>,
     /// The delete button was pressed once: the next press deletes.
     confirm_delete: bool,
+    /// The row of actions under the session bar (rename, pin, archive, delete) is open.
+    session_menu: bool,
     search_input: Entity<TextInput>,
     /// Search results for the text in the search box; None when the box is empty.
     search: Option<Vec<backend::Hit>>,
@@ -269,6 +271,7 @@ impl Root {
             renaming: false,
             rename_input,
             confirm_delete: false,
+            session_menu: false,
             search_input,
             search: None,
             search_gen: 0,
@@ -545,6 +548,7 @@ impl Root {
         self.reconnecting = false;
         self.renaming = false;
         self.confirm_delete = false;
+        self.session_menu = false;
         self.notice = None;
         self.stream_gen += 1;
         let generation = self.stream_gen;
@@ -2208,9 +2212,34 @@ impl Root {
                 }),
         );
         let rename_from = title;
-        bar = bar.child(button("rename", "Rename").on_click(cx.listener(
+        bar = bar.child(
+            button("more", if self.session_menu { "Close" } else { "..." }).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.session_menu = !this.session_menu;
+                    this.confirm_delete = false;
+                    cx.notify();
+                }),
+            ),
+        );
+        if !self.session_menu {
+            return Some(bar);
+        }
+        let mut menu = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .flex_none()
+            .px_4()
+            .py_2()
+            .w_full()
+            .border_b_1()
+            .border_color(rgb(0x333333))
+            .bg(rgb(0x252526));
+        menu = menu.child(button("rename", "Rename").on_click(cx.listener(
             move |this, _, window, cx| {
                 this.renaming = true;
+                this.session_menu = false;
                 this.confirm_delete = false;
                 let text = rename_from.clone();
                 this.rename_input
@@ -2221,14 +2250,18 @@ impl Root {
             },
         )));
         let pin_id = id.clone();
-        bar = bar.child(
+        menu = menu.child(
             button("pin", if pinned { "Unpin" } else { "Pin" }).on_click(cx.listener(
-                move |this, _, _, cx| this.flag(pin_id.clone(), "pinned", !pinned, cx),
+                move |this, _, _, cx| {
+                    this.session_menu = false;
+                    this.flag(pin_id.clone(), "pinned", !pinned, cx)
+                },
             )),
         );
         let archive_id = id.clone();
-        bar = bar.child(button("archive", "Archive").on_click(cx.listener(
+        menu = menu.child(button("archive", "Archive").on_click(cx.listener(
             move |this, _, _, cx| {
+                this.session_menu = false;
                 this.flag(archive_id.clone(), "archived", true, cx);
                 // An archived session leaves the list: close it here as well.
                 this.selected = None;
@@ -2238,11 +2271,25 @@ impl Root {
             },
         )));
         let sure = self.confirm_delete;
-        Some(bar.child(
+        menu = menu.child(
             button("delete", if sure { "Click again to delete" } else { "Delete" })
                 .bg(if sure { rgb(0x8a2f2f) } else { rgb(0x37373d) })
-                .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx))),
-        ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.confirm_delete {
+                        this.session_menu = false;
+                    }
+                    this.delete_selected(cx)
+                })),
+        );
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w_full()
+                .child(bar)
+                .child(menu),
+        )
     }
 
     fn effort_menu_view(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
@@ -2764,6 +2811,13 @@ impl Render for Root {
             .on_action(cx.listener(|this, _: &StopTurn, _, cx| {
                 if this.settings.is_some() {
                     this.settings = None;
+                    cx.notify();
+                } else if this.session_menu || this.model_menu || this.effort_menu || this.renaming {
+                    this.session_menu = false;
+                    this.model_menu = false;
+                    this.effort_menu = false;
+                    this.renaming = false;
+                    this.confirm_delete = false;
                     cx.notify();
                 } else {
                     this.interrupt(cx);
