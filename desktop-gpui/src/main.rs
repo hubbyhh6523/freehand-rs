@@ -42,6 +42,11 @@ enum ModelState {
 
 /// The settings page, shown in place of the conversation.
 struct Settings {
+    /// Preferences tab instead of accounts.
+    prefs_tab: bool,
+    prefs: backend::Prefs,
+    /// The MCP form is open.
+    mcp_form: bool,
     /// The saved model services, the active one marked.
     connections: Vec<backend::Conn>,
     /// The custom model service form is open.
@@ -76,6 +81,9 @@ struct Root {
     custom_model: Entity<TextInput>,
     custom_key: Entity<TextInput>,
     custom_agent: Entity<TextInput>,
+    mcp_name: Entity<TextInput>,
+    mcp_target: Entity<TextInput>,
+    mcp_pairs: Entity<TextInput>,
     input: Entity<TextInput>,
     scroll: ScrollHandle,
     stream_gen: u64,
@@ -122,6 +130,16 @@ impl Root {
         let custom_key = cx.new(|cx| TextInput::field("API key (leave empty if none)", true, cx));
         let custom_agent =
             cx.new(|cx| TextInput::field("User-Agent (optional, default freehand/<version>)", false, cx));
+        let mcp_name = cx.new(|cx| TextInput::field("Name, e.g. docs", false, cx));
+        let mcp_target =
+            cx.new(|cx| TextInput::field("Command (npx -y pkg) or https:// address", false, cx));
+        let mcp_pairs = cx.new(|cx| {
+            TextInput::field("Env or headers, NAME=VALUE (optional; may hold a key)", true, cx)
+        });
+        for field in [&mcp_name, &mcp_target, &mcp_pairs] {
+            cx.subscribe_in(field, window, |this, _, _: &Submitted, _, cx| this.add_mcp(cx))
+                .detach();
+        }
         for field in [
             &custom_name,
             &custom_base,
@@ -220,6 +238,9 @@ impl Root {
             custom_model,
             custom_key,
             custom_agent,
+            mcp_name,
+            mcp_target,
+            mcp_pairs,
             input,
             scroll: ScrollHandle::new(),
             stream_gen: 0,
@@ -834,6 +855,9 @@ impl Root {
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.settings = Some(Settings {
+            prefs_tab: false,
+            prefs: backend::Prefs::default(),
+            mcp_form: false,
             connections: Vec::new(),
             custom: false,
             anthropic: false,
@@ -865,24 +889,109 @@ impl Root {
                         .unwrap_or(&backend)
                         .connections()
                         .unwrap_or_default();
-                    Ok::<_, String>((rows, conns, fresh))
+                    let prefs = fresh
+                        .as_ref()
+                        .unwrap_or(&backend)
+                        .prefs()
+                        .unwrap_or_default();
+                    Ok::<_, String>((rows, conns, prefs, fresh))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Ok((_, _, Some(fresh))) = &result {
+                if let Ok((_, _, _, Some(fresh))) = &result {
                     this.backend = Some(fresh.clone());
                 }
-                let result = result.map(|(rows, conns, _)| (rows, conns));
+                let result = result.map(|(rows, conns, prefs, _)| (rows, conns, prefs));
                 if let Some(settings) = this.settings.as_mut() {
                     match result {
-                        Ok((rows, conns)) => {
+                        Ok((rows, conns, prefs)) => {
                             settings.credentials = rows;
                             settings.connections = conns;
+                            settings.prefs = prefs;
                         }
                         Err(message) => settings.message = Some(message),
                     }
                     cx.notify();
                 }
+            });
+        })
+        .detach();
+    }
+
+    fn set_pref(&mut self, key: &'static str, value: serde_json::Value, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        // Show it at once; the reload below puts the truth back if it was refused.
+        if let Some(settings) = self.settings.as_mut() {
+            settings.prefs.values.insert(key.to_string(), value.clone());
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.set_pref(key, value) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let (Err(message), Some(settings)) = (result, this.settings.as_mut()) {
+                    settings.message = Some(message);
+                }
+                this.reload_credentials(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn add_mcp(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let name = self.mcp_name.read(cx).text();
+        let target = self.mcp_target.read(cx).text();
+        let pairs = self.mcp_pairs.read(cx).text();
+        if name.is_empty() || target.is_empty() {
+            if let Some(settings) = self.settings.as_mut() {
+                settings.message = Some("Give the server a name and its command or address.".into());
+            }
+            cx.notify();
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.add_mcp(&name, &target, &pairs) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let saved = result.is_ok();
+                if let Some(settings) = this.settings.as_mut() {
+                    settings.message = Some(match result {
+                        Ok(()) => "MCP server saved. New sessions load it.".to_string(),
+                        Err(message) => message,
+                    });
+                    if saved {
+                        settings.mcp_form = false;
+                    }
+                }
+                this.reload_credentials(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn remove_mcp(&mut self, name: String, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.remove_mcp(&name) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let (Err(message), Some(settings)) = (result, this.settings.as_mut()) {
+                    settings.message = Some(message);
+                }
+                this.reload_credentials(cx);
             });
         })
         .detach();
@@ -1090,6 +1199,169 @@ impl Root {
         .detach();
     }
 
+    fn prefs_view(&self, page: gpui::Stateful<gpui::Div>, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let Some(settings) = &self.settings else {
+            return page;
+        };
+        let mut page = page;
+        let prefs = &settings.prefs;
+        let current = |key: &str| prefs.values.get(key).cloned().unwrap_or(serde_json::Value::Null);
+        // One row per knob: a label and a button per choice, the current one lit.
+        let choice_row = |label: &'static str,
+                          key: &'static str,
+                          choices: Vec<(&'static str, serde_json::Value)>,
+                          cx: &mut Context<Self>| {
+            let now = current(key);
+            let mut buttons = div().flex().flex_wrap().gap_1();
+            for (index, (name, value)) in choices.into_iter().enumerate() {
+                let lit = value == now;
+                let set = value.clone();
+                buttons = buttons.child(
+                    button_text((key, index), name.to_string())
+                        .bg(if lit { rgb(0x0e639c) } else { rgb(0x37373d) })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_pref(key, set.clone(), cx)
+                        })),
+                );
+            }
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .p_3()
+                .rounded_md()
+                .bg(rgb(0x252526))
+                .child(div().text_sm().child(label))
+                .child(buttons)
+        };
+        use serde_json::json;
+        let on_off = |default_on: bool| {
+            vec![
+                (if default_on { "Default (on)" } else { "Default (off)" }, serde_json::Value::Null),
+                ("On", json!(true)),
+                ("Off", json!(false)),
+            ]
+        };
+        page = page
+            .child(choice_row(
+                "Show thinking",
+                "show_thinking",
+                vec![
+                    ("Default", serde_json::Value::Null),
+                    ("Titles", json!("titles")),
+                    ("Full", json!("full")),
+                    ("Off", json!("off")),
+                ],
+                cx,
+            ))
+            .child(choice_row(
+                "Notify when a turn ends",
+                "notify",
+                vec![
+                    ("Default", serde_json::Value::Null),
+                    ("Bell", json!("bell")),
+                    ("System", json!("system")),
+                    ("Off", json!("off")),
+                ],
+                cx,
+            ))
+            .child(choice_row("Progress updates", "progress_updates", on_off(true), cx))
+            .child(choice_row("Suggest a next question", "next_question", on_off(false), cx))
+            .child(choice_row("Subagents", "subagents_enabled", on_off(true), cx));
+        page = page.child(
+            div()
+                .mt_2()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(div().text_sm().text_color(rgb(0x9d9d9d)).child("MCP servers"))
+                .child(
+                    button("mcp-open", if settings.mcp_form { "Close form" } else { "Add MCP server" })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(s) = this.settings.as_mut() {
+                                s.mcp_form = !s.mcp_form;
+                            }
+                            let handle = this.mcp_name.read(cx).focus_handle_clone();
+                            window.focus(&handle, cx);
+                            cx.notify();
+                        })),
+                ),
+        );
+        if settings.mcp_form {
+            let field = |input: &Entity<TextInput>| {
+                div().px_3().py_2().rounded_md().bg(rgb(0x1e1e1e)).child(input.clone())
+            };
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(0x252526))
+                    .child(field(&self.mcp_name))
+                    .child(field(&self.mcp_target))
+                    .child(field(&self.mcp_pairs))
+                    .child(button("mcp-save", "Save").on_click(cx.listener(
+                        |this, _, _, cx| this.add_mcp(cx),
+                    ))),
+            );
+        }
+        if prefs.mcp.is_empty() && !settings.mcp_form {
+            page = page.child(div().text_xs().text_color(rgb(0x6e6e6e)).child("None configured."));
+        }
+        for (index, (name, target)) in prefs.mcp.iter().enumerate() {
+            let gone = name.clone();
+            page = page.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(0x252526))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(div().child(name.clone()))
+                            .child(div().text_xs().text_color(rgb(0x7a7a7a)).child(target.clone())),
+                    )
+                    .child(button(("mcp-del", index), "Remove").on_click(cx.listener(
+                        move |this, _, _, cx| this.remove_mcp(gone.clone(), cx),
+                    ))),
+            );
+        }
+        page = page.child(
+            div().mt_2().text_sm().text_color(rgb(0x9d9d9d)).child(format!(
+                "Skills ({}) - folders with a SKILL.md under ~/.freehand/skills",
+                prefs.skills.len()
+            )),
+        );
+        for (name, description) in &prefs.skills {
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(0x252526))
+                    .child(div().child(name.clone()))
+                    .child(div().text_xs().text_color(rgb(0x7a7a7a)).child(description.clone())),
+            );
+        }
+        page.child(
+            div()
+                .mt_2()
+                .text_xs()
+                .text_color(rgb(0x6e6e6e))
+                .child(format!("freehand {} - {}", prefs.version, prefs.config_path)),
+        )
+    }
+
     fn settings_view(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let mut page = div()
             .id("settings-page")
@@ -1110,13 +1382,38 @@ impl Root {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(20.0)).child("Accounts"))
-                    .child(button("settings-close", "Close").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.settings = None;
-                            cx.notify();
-                        },
-                    ))),
+                    .child(div().text_size(px(20.0)).child(if settings.prefs_tab {
+                        "Preferences"
+                    } else {
+                        "Accounts"
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                button(
+                                    "tab-switch",
+                                    if settings.prefs_tab {
+                                        "Go to Accounts"
+                                    } else {
+                                        "Go to Preferences"
+                                    },
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(s) = this.settings.as_mut() {
+                                        s.prefs_tab = !s.prefs_tab;
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .child(button("settings-close", "Close").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.settings = None;
+                                    cx.notify();
+                                },
+                            ))),
+                    ),
             )
             .child(
                 div()
@@ -1126,6 +1423,9 @@ impl Root {
             );
         if let Some(message) = &settings.message {
             page = page.child(div().text_sm().text_color(rgb(0xe5c07b)).child(message.clone()));
+        }
+        if settings.prefs_tab {
+            return self.prefs_view(page, cx);
         }
         if settings.custom {
             let field = |input: &Entity<TextInput>| {
@@ -1482,6 +1782,14 @@ impl Root {
                     )))
                     .child(button("open-settings", "Accounts").on_click(cx.listener(
                         |this, _, _, cx| this.open_settings(cx),
+                    )))
+                    .child(button("open-prefs", "Preferences").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.open_settings(cx);
+                            if let Some(s) = this.settings.as_mut() {
+                                s.prefs_tab = true;
+                            }
+                        },
                     ))),
             )
     }

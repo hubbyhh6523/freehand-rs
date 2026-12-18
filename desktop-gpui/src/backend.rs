@@ -268,6 +268,38 @@ impl Backend {
             .map(|_| ())
     }
 
+    pub fn prefs(&self) -> Result<Prefs, String> {
+        Ok(parse_prefs(&self.get("/api/settings")?))
+    }
+
+    /// Sets one knob (null puts it back to the default).
+    pub fn set_pref(&self, key: &str, value: Value) -> Result<(), String> {
+        self.post(
+            "/api/settings",
+            &serde_json::json!({ "key": key, "value": value }),
+        )
+        .map(|_| ())
+    }
+
+    /// Adds an MCP server from a command line (`npx -y pkg`) or an http(s) address.
+    pub fn add_mcp(&self, name: &str, target: &str, pairs: &str) -> Result<(), String> {
+        let mut body = serde_json::json!({ "name": name, "pairs_line": pairs });
+        if target.starts_with("http://") || target.starts_with("https://") {
+            body["url"] = Value::String(target.to_string());
+        } else {
+            body["command_line"] = Value::String(target.to_string());
+        }
+        self.post("/api/mcp", &body).map(|_| ())
+    }
+
+    pub fn remove_mcp(&self, name: &str) -> Result<(), String> {
+        self.post(
+            "/api/mcp",
+            &serde_json::json!({ "name": name, "remove": true }),
+        )
+        .map(|_| ())
+    }
+
     pub fn credentials(&self) -> Result<Vec<Credential>, String> {
         Ok(parse_credentials(&self.get("/api/settings")?))
     }
@@ -480,6 +512,56 @@ pub fn backoff(attempt: u32) -> Duration {
         3 => 8,
         _ => 10,
     })
+}
+
+/// What `/api/settings` holds beyond the accounts: the knobs, MCP servers and skills.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Prefs {
+    pub values: std::collections::BTreeMap<String, Value>,
+    pub mcp: Vec<(String, String)>,
+    pub skills: Vec<(String, String)>,
+    pub version: String,
+    pub config_path: String,
+}
+
+pub fn parse_prefs(body: &Value) -> Prefs {
+    let pairs = |key: &str, a: &str, b: &str| -> Vec<(String, String)> {
+        body.get(key)
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        let name = row.get(a)?.as_str()?.to_string();
+                        let detail = row
+                            .get(b)
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        Some((name, detail))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Prefs {
+        values: body
+            .get("values")
+            .and_then(Value::as_object)
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default(),
+        mcp: pairs("mcp", "name", "target"),
+        skills: pairs("skills", "name", "description"),
+        version: body
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        config_path: body
+            .pointer("/paths/config")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    }
 }
 
 /// The reasoning effort of a session and the ones its model takes.
@@ -887,6 +969,24 @@ pub fn parse_projects(state: &Value) -> Vec<Project> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn prefs_are_read_from_settings() {
+        let p = parse_prefs(&json!({
+            "values": {"web_theme": "dark", "notify": null, "subagents_enabled": false},
+            "mcp": [{"name": "docs", "target": "npx -y docs"}, {"target": "x"}],
+            "skills": [{"name": "review", "description": "Reviews code"}],
+            "version": "1.2.3",
+            "paths": {"config": "C:\\Users\\a\\.freehand\\config.json"}
+        }));
+        assert_eq!(p.values["web_theme"], json!("dark"));
+        assert_eq!(p.values["notify"], Value::Null);
+        assert_eq!(p.mcp, vec![("docs".to_string(), "npx -y docs".to_string())]);
+        assert_eq!(p.skills[0].0, "review");
+        assert_eq!(p.version, "1.2.3");
+        assert!(p.config_path.ends_with("config.json"));
+        assert_eq!(parse_prefs(&json!({})), Prefs::default());
+    }
 
     #[test]
     fn effort_is_read_from_the_state() {
