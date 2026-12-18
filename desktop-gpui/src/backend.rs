@@ -189,10 +189,11 @@ impl Backend {
         Ok(parse_history(&self.get(&format!("/api/sessions/{id}"))?))
     }
 
-    pub fn send(&self, id: &str, text: &str) -> Result<String, String> {
+    /// `mode` is "steer" (into the running turn) or "queue" (a turn of its own, after it).
+    pub fn send_mode(&self, id: &str, text: &str, mode: &str) -> Result<String, String> {
         let body = self.post(
             &format!("/api/sessions/{id}/message"),
-            &serde_json::json!({ "text": text }),
+            &serde_json::json!({ "text": text, "mode": mode }),
         )?;
         Ok(body
             .get("result")
@@ -425,6 +426,26 @@ impl Backend {
             .ok_or_else(|| "the sign-in gave no address to open".to_string())
     }
 
+    /// Asks the server for a GitHub Copilot sign-in. Without `agreed` nothing starts: the
+    /// answer is where the sign-in would be kept, to ask the person first. With it the
+    /// server issues a device code.
+    pub fn start_copilot_signin(&self, agreed: bool) -> Result<CopilotStep, String> {
+        let reply = self.post(
+            "/api/login",
+            &serde_json::json!({ "service": "copilot", "allow_plaintext": agreed }),
+        )?;
+        Ok(parse_copilot(reply.get("signin").unwrap_or(&Value::Null)))
+    }
+
+    /// Where a Copilot sign-in has got to, while the person confirms it on GitHub.
+    pub fn copilot_progress(&self) -> Result<CopilotStep, String> {
+        let reply = self.post(
+            "/api/login",
+            &serde_json::json!({ "service": "copilot", "allow_plaintext": true }),
+        )?;
+        Ok(parse_copilot(reply.get("signin").unwrap_or(&Value::Null)))
+    }
+
     fn post(&self, path: &str, body: &Value) -> Result<Value, String> {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(30)))
@@ -586,6 +607,35 @@ pub fn parse_prefs(body: &Value) -> Prefs {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
+    }
+}
+
+/// Where a GitHub Copilot sign-in is.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CopilotStep {
+    /// Where the sign-in would be stored: set when the person has not agreed yet.
+    pub consent: Option<String>,
+    /// The page to open and the code to type there.
+    pub url: Option<String>,
+    pub code: Option<String>,
+    pub done: bool,
+    pub error: Option<String>,
+}
+
+pub fn parse_copilot(signin: &Value) -> CopilotStep {
+    let text = |key: &str| {
+        signin
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    CopilotStep {
+        consent: text("consent"),
+        url: text("url"),
+        code: text("code"),
+        done: signin.get("done").and_then(Value::as_bool).unwrap_or(false),
+        error: text("error"),
     }
 }
 
@@ -754,8 +804,8 @@ pub enum Event {
     User(String),
     Text(String),
     Reasoning(String),
-    ToolStart(String),
-    ToolEnd { name: String, output: String },
+    ToolStart { name: String, command: String },
+    ToolEnd { output: String, ok: bool, status: String },
     Idle { problem: Option<String> },
 }
 
@@ -779,17 +829,19 @@ pub fn parse_event(line: &str) -> Option<Event> {
         "user" => Event::User(s("text")),
         "text" => Event::Text(s("delta")),
         "reasoning" => Event::Reasoning(s("delta")),
-        "tool_start" => {
-            let command = e
+        "tool_start" => Event::ToolStart {
+            name: s("name"),
+            command: e
                 .get("args")
                 .and_then(|a| a.get("command"))
                 .and_then(Value::as_str)
-                .unwrap_or_default();
-            Event::ToolStart(format!("{} {command}", s("name")).trim().to_string())
-        }
+                .unwrap_or_default()
+                .to_string(),
+        },
         "tool_end" => Event::ToolEnd {
-            name: s("name"),
             output: s("output"),
+            ok: e.get("ok").and_then(Value::as_bool).unwrap_or(true),
+            status: s("status"),
         },
         "idle" => Event::Idle {
             problem: e
@@ -811,10 +863,60 @@ pub enum Kind {
     Note,
 }
 
+/// What a tool call came to: still running, or done well or badly.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ToolInfo {
+    pub name: String,
+    pub command: String,
+    pub output: String,
+    pub done: bool,
+    pub ok: bool,
+    /// "1.2s", "killed after 120.0s", or empty.
+    pub status: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     pub kind: Kind,
+    /// For a tool call: its name and command on one line (what Copy puts on the clipboard,
+    /// with the output after it).
     pub text: String,
+    pub tool: Option<ToolInfo>,
+}
+
+impl Entry {
+    pub fn plain(kind: Kind, text: String) -> Entry {
+        Entry { kind, text, tool: None }
+    }
+
+    pub fn tool_started(name: String, command: String) -> Entry {
+        let text = format!("{name} {command}").trim().to_string();
+        Entry {
+            kind: Kind::Tool,
+            text,
+            tool: Some(ToolInfo {
+                name,
+                command,
+                ok: true,
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Records how the call ended; the output joins the copied text.
+    pub fn tool_ended(&mut self, output: &str, ok: bool, status: String) {
+        let output = output.trim();
+        if let Some(tool) = self.tool.as_mut() {
+            tool.output = output.to_string();
+            tool.done = true;
+            tool.ok = ok;
+            tool.status = status;
+        }
+        if !output.is_empty() {
+            self.text.push('\n');
+            self.text.push_str(output);
+        }
+    }
 }
 
 pub fn parse_history(body: &Value) -> Vec<Entry> {
@@ -840,14 +942,23 @@ pub fn parse_history(body: &Value) -> Vec<Entry> {
                                 .get("args")
                                 .and_then(|a| a.get("command"))
                                 .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            (Kind::Tool, format!("{name} {command}").trim().to_string())
+                                .unwrap_or_default()
+                                .to_string();
+                            let mut entry = Entry::tool_started(name, command);
+                            if e.get("done").and_then(Value::as_bool).unwrap_or(false) {
+                                entry.tool_ended(
+                                    &text_of(e, "output"),
+                                    e.get("ok").and_then(Value::as_bool).unwrap_or(true),
+                                    text_of(e, "status"),
+                                );
+                            }
+                            return (!entry.text.is_empty()).then_some(entry);
                         }
                         "compaction" => (Kind::Note, text_of(e, "note")),
                         "interrupt" => (Kind::Note, "Interrupted".to_string()),
                         _ => return None,
                     };
-                    (!text.is_empty()).then_some(Entry { kind, text })
+                    (!text.is_empty()).then_some(Entry::plain(kind, text))
                 })
                 .collect()
         })
@@ -1259,7 +1370,20 @@ mod tests {
         );
         assert_eq!(
             parse_event(r#"data: {"type":"tool_start","name":"bash","args":{"command":"dir"}}"#),
-            Some(Event::ToolStart("bash dir".into()))
+            Some(Event::ToolStart {
+                name: "bash".into(),
+                command: "dir".into()
+            })
+        );
+        assert_eq!(
+            parse_event(
+                r#"data: {"type":"tool_end","name":"bash","output":"x","ok":false,"status":"exit 2"}"#
+            ),
+            Some(Event::ToolEnd {
+                output: "x".into(),
+                ok: false,
+                status: "exit 2".into()
+            })
         );
         assert_eq!(
             parse_event(r#"data: {"type":"idle","state":{"busy":false},"problem":"boom"}"#),
@@ -1268,6 +1392,41 @@ mod tests {
             })
         );
         assert_eq!(parse_event(r#"data: {"type":"compaction_start"}"#), None);
+    }
+
+    #[test]
+    fn copilot_steps_are_read() {
+        let asked = parse_copilot(&json!({"consent": "C:\\x\\copilot", "url": null, "code": null,
+                                          "done": false, "error": null}));
+        assert_eq!(asked.consent.as_deref(), Some("C:\\x\\copilot"));
+        assert!(asked.url.is_none() && asked.code.is_none() && !asked.done);
+        let running = parse_copilot(&json!({"url": "https://github.com/login/device",
+                                            "code": "ABCD-1234", "done": false}));
+        assert_eq!(running.code.as_deref(), Some("ABCD-1234"));
+        assert!(running.consent.is_none());
+        assert!(parse_copilot(&json!({"done": true})).done);
+        let failed = parse_copilot(&json!({"error": "not completed", "code": ""}));
+        assert_eq!(failed.error.as_deref(), Some("not completed"));
+        assert!(failed.code.is_none());
+        assert_eq!(parse_copilot(&json!(null)), CopilotStep::default());
+    }
+
+    #[test]
+    fn a_tool_call_runs_then_ends_well_or_badly() {
+        let mut call = Entry::tool_started("bash".into(), "dir".into());
+        let tool = call.tool.as_ref().unwrap();
+        assert!(!tool.done && tool.ok);
+        assert_eq!(call.text, "bash dir");
+        call.tool_ended("  a.txt\nb.txt \n", false, "exit 1".into());
+        let tool = call.tool.as_ref().unwrap();
+        assert!(tool.done && !tool.ok);
+        assert_eq!(tool.output, "a.txt\nb.txt");
+        assert_eq!(tool.status, "exit 1");
+        assert_eq!(call.text, "bash dir\na.txt\nb.txt");
+        // A call with no output adds nothing to the copied text.
+        let mut quiet = Entry::tool_started("apply_patch".into(), String::new());
+        quiet.tool_ended("", true, String::new());
+        assert_eq!(quiet.text, "apply_patch");
     }
 
     #[test]
@@ -1283,7 +1442,26 @@ mod tests {
         assert_eq!(h.len(), 3);
         assert_eq!(h[0].kind, Kind::User);
         assert_eq!(h[1].text, "bash dir");
+        assert!(!h[1].tool.as_ref().unwrap().done);
         assert_eq!(h[2].kind, Kind::Assistant);
+    }
+
+    #[test]
+    fn history_tools_carry_their_result() {
+        let body = json!({"history": [
+            {"type": "tool", "name": "bash", "args": {"command": "make"}, "done": true,
+             "ok": false, "status": "exit 2", "output": "error: x"},
+            {"type": "tool", "name": "apply_patch", "args": {}, "done": true, "ok": true,
+             "status": ""}
+        ]});
+        let h = parse_history(&body);
+        let first = h[0].tool.as_ref().unwrap();
+        assert!(first.done && !first.ok);
+        assert_eq!(first.output, "error: x");
+        assert_eq!(first.status, "exit 2");
+        // No command: still shown, by its name.
+        assert_eq!(h[1].text, "apply_patch");
+        assert!(h[1].tool.as_ref().unwrap().ok);
     }
 
     #[test]

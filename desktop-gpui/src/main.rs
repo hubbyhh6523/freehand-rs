@@ -54,6 +54,8 @@ enum SideView {
 
 /// The settings page, shown in place of the conversation.
 struct Settings {
+    /// A GitHub Copilot sign-in in progress.
+    copilot: Option<backend::CopilotStep>,
     /// Preferences tab instead of accounts.
     prefs_tab: bool,
     prefs: backend::Prefs,
@@ -112,8 +114,10 @@ struct Root {
     rename_input: Entity<TextInput>,
     /// The delete button was pressed once: the next press deletes.
     confirm_delete: bool,
-    /// The row of actions under the session bar (rename, pin, archive, delete) is open.
+    /// The session's own actions row is open.
     session_menu: bool,
+    /// Tool calls (by place in the chat) whose output is shown in full.
+    expanded_tools: std::collections::HashSet<usize>,
     search_input: Entity<TextInput>,
     /// Search results for the text in the search box; None when the box is empty.
     search: Option<Vec<backend::Hit>>,
@@ -275,6 +279,7 @@ impl Root {
             rename_input,
             confirm_delete: false,
             session_menu: false,
+            expanded_tools: std::collections::HashSet::new(),
             search_input,
             search: None,
             search_gen: 0,
@@ -552,6 +557,7 @@ impl Root {
         self.renaming = false;
         self.confirm_delete = false;
         self.session_menu = false;
+        self.expanded_tools.clear();
         self.notice = None;
         self.stream_gen += 1;
         let generation = self.stream_gen;
@@ -745,33 +751,27 @@ impl Root {
         let append = |entries: &mut Vec<Entry>, kind: Kind, delta: String| {
             match entries.last_mut() {
                 Some(last) if last.kind == kind => last.text.push_str(&delta),
-                _ => entries.push(Entry { kind, text: delta }),
+                _ => entries.push(Entry::plain(kind, delta)),
             }
         };
         match event {
             Event::Hello { busy } => self.busy = busy,
             Event::User(text) => {
                 if entries.last().map(|e| (e.kind, e.text.as_str())) != Some((Kind::User, &text)) {
-                    entries.push(Entry {
-                        kind: Kind::User,
-                        text,
-                    });
+                    entries.push(Entry::plain(Kind::User, text));
                 }
                 self.busy = true;
             }
             Event::Text(delta) => append(entries, Kind::Assistant, delta),
             Event::Reasoning(delta) => append(entries, Kind::Thought, delta),
-            Event::ToolStart(text) => entries.push(Entry {
-                kind: Kind::Tool,
-                text,
-            }),
-            Event::ToolEnd { output, .. } => {
-                if let Some(last) = entries.last_mut().filter(|e| e.kind == Kind::Tool) {
-                    let output = output.trim();
-                    if !output.is_empty() {
-                        last.text.push('\n');
-                        last.text.push_str(output);
-                    }
+            Event::ToolStart { name, command } => {
+                entries.push(Entry::tool_started(name, command))
+            }
+            Event::ToolEnd { output, ok, status } => {
+                if let Some(last) = entries.iter_mut().rev().find(|e| {
+                    e.tool.as_ref().is_some_and(|t| !t.done)
+                }) {
+                    last.tool_ended(&output, ok, status);
                 }
             }
             Event::Idle { problem } => {
@@ -786,6 +786,20 @@ impl Root {
     }
 
     fn send(&mut self, text: String, cx: &mut Context<Self>) {
+        self.send_as(text, "steer", cx);
+    }
+
+    /// Sends the message box's text to run after the current turn, as a turn of its own.
+    fn queue_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).text();
+        if text.is_empty() {
+            return;
+        }
+        self.input.update(cx, |input, cx| input.set_text("", window, cx));
+        self.send_as(text, "queue", cx);
+    }
+
+    fn send_as(&mut self, text: String, mode: &'static str, cx: &mut Context<Self>) {
         let (Some(backend), Some(id)) = (self.backend.clone(), self.selected.clone()) else {
             self.notice = Some("Select a session first".into());
             cx.notify();
@@ -796,7 +810,7 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { backend.send(&id, &text) })
+                .spawn(async move { backend.send_mode(&id, &text, mode) })
                 .await;
             if let Err(message) = result {
                 let _ = this.update(cx, |this, cx| {
@@ -1003,6 +1017,7 @@ impl Root {
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.settings = Some(Settings {
+            copilot: None,
             prefs_tab: false,
             prefs: backend::Prefs::default(),
             mcp_form: false,
@@ -1307,6 +1322,102 @@ impl Root {
                     .unwrap_or(false);
                 if !alive {
                     return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// First asks the server where the Copilot sign-in would be kept (nothing starts yet);
+    /// the person agrees in the panel, then `copilot_go` starts it.
+    fn copilot_ask(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.start_copilot_signin(false) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(settings) = this.settings.as_mut() {
+                    match result {
+                        Ok(step) => settings.copilot = Some(step),
+                        Err(message) => settings.message = Some(message),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Agreed: the server issues a device code; the page opens, and the window waits for the
+    /// person to type the code there.
+    fn copilot_go(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let poll = backend.clone();
+            let started = cx
+                .background_executor()
+                .spawn(async move { backend.start_copilot_signin(true) })
+                .await;
+            let mut step = match started {
+                Ok(step) => step,
+                Err(message) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(settings) = this.settings.as_mut() {
+                            settings.copilot = None;
+                            settings.message = Some(message);
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let mut opened = false;
+            // The code can take a moment to arrive, then the person has a few minutes.
+            for _ in 0..200 {
+                if let (Some(url), false) = (step.url.clone(), opened) {
+                    opened = true;
+                    cx.update(|cx| cx.open_url(&url));
+                }
+                let finished = step.done || step.error.is_some();
+                let shown = step.clone();
+                let alive = this
+                    .update(cx, |this, cx| {
+                        let Some(settings) = this.settings.as_mut() else {
+                            return false;
+                        };
+                        if shown.done {
+                            settings.copilot = None;
+                            settings.message = Some("Signed in to GitHub Copilot.".into());
+                        } else if let Some(error) = &shown.error {
+                            settings.copilot = None;
+                            settings.message = Some(error.clone());
+                        } else {
+                            settings.copilot = Some(shown);
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if finished || !alive {
+                    let _ = this.update(cx, |this, cx| this.reload_credentials(cx));
+                    return;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_secs(3))
+                    .await;
+                let poll = poll.clone();
+                if let Ok(next) = cx
+                    .background_executor()
+                    .spawn(async move { poll.copilot_progress() })
+                    .await
+                {
+                    step = next;
                 }
             }
         })
@@ -1644,6 +1755,80 @@ impl Root {
                 }),
             ));
         }
+        if let Some(step) = settings.copilot.clone() {
+            let mut panel = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded_md()
+                .bg(rgb(0x252526))
+                .child(div().text_sm().child("GitHub Copilot sign-in"));
+            if let Some(path) = step.consent.clone() {
+                panel = panel
+                    .child(div().text_xs().text_color(rgb(0x9d9d9d)).child(format!(
+                        "The sign-in is kept in a file at {path}, because the system keychain is not used. Continue?"
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(button("copilot-agree", "Agree and sign in").on_click(
+                                cx.listener(|this, _, _, cx| this.copilot_go(cx)),
+                            ))
+                            .child(button("copilot-cancel", "Cancel").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    if let Some(s) = this.settings.as_mut() {
+                                        s.copilot = None;
+                                    }
+                                    cx.notify();
+                                },
+                            ))),
+                    );
+            } else if let Some(code) = step.code.clone() {
+                let copied = code.clone();
+                panel = panel
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x9d9d9d))
+                            .child("GitHub opened in your browser. Type this code there:"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(22.0))
+                                    .child(code),
+                            )
+                            .child(button("copilot-copy", "Copy code").on_click(
+                                move |_, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        copied.clone(),
+                                    ));
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x7a7a7a))
+                            .child("Waiting for you to confirm on GitHub..."),
+                    );
+            } else {
+                panel = panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x9d9d9d))
+                        .child("Asking GitHub for a code..."),
+                );
+            }
+            page = page.child(panel);
+        }
         if settings.credentials.is_empty() {
             page = page.child(div().text_color(rgb(0x6e6e6e)).child("Loading..."));
         }
@@ -1736,12 +1921,9 @@ impl Root {
                     |this, _, _, cx| this.sign_in_chatgpt(cx),
                 )));
             } else if id == "copilot" {
-                actions = actions.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(0x7a7a7a))
-                        .child("Sign in with: freehand login --copilot"),
-                );
+                actions = actions.child(button(("in", index), "Sign in").on_click(cx.listener(
+                    |this, _, _, cx| this.copilot_ask(cx),
+                )));
             } else {
                 let key_for = id.clone();
                 actions = actions.child(button(("key", index), "Add key").on_click(cx.listener(
@@ -2387,7 +2569,7 @@ impl Root {
         Some(menu)
     }
 
-    fn messages(&self) -> impl IntoElement {
+    fn messages(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pane = || {
             div()
                 .id("messages")
@@ -2415,7 +2597,12 @@ impl Root {
                     .p_4()
                     .gap_3();
                 for (index, entry) in entries.iter().enumerate() {
-                    column = column.child(bubble(index, entry));
+                    column = column.child(bubble(
+                        index,
+                        entry,
+                        self.expanded_tools.contains(&index),
+                        cx,
+                    ));
                 }
                 column
             }
@@ -2577,6 +2764,11 @@ impl Root {
                 },
             )));
         }
+        if self.busy {
+            tools = tools.child(chip("chip-queue", "Queue after".to_string()).on_click(
+                cx.listener(|this, _, window, cx| this.queue_message(window, cx)),
+            ));
+        }
         bar.child(
             div()
                 .flex()
@@ -2706,6 +2898,7 @@ fn markdown_view(key: usize, source: &str) -> gpui::Div {
                 })
                 .child(inline_text(id, &h)),
             markdown::Block::Code { lang, text } => {
+                let copied = text.clone();
                 let mut block = div()
                     .flex()
                     .flex_col()
@@ -2715,9 +2908,29 @@ fn markdown_view(key: usize, source: &str) -> gpui::Div {
                     .font_family("Consolas")
                     .text_size(px(13.0))
                     .text_color(rgb(0xd4d4d4));
-                if !lang.is_empty() {
-                    block = block.child(div().text_xs().text_color(rgb(0x6e6e6e)).child(lang));
-                }
+                block = block.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_xs().text_color(rgb(0x6e6e6e)).child(lang))
+                        .child(
+                            div()
+                                .id(("copy-code", key * 1000 + n))
+                                .px_2()
+                                .rounded_sm()
+                                .text_xs()
+                                .cursor_pointer()
+                                .text_color(rgb(0x7a7a7a))
+                                .hover(|style| style.bg(rgb(0x37373d)).text_color(rgb(0xffffff)))
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        copied.trim_end().to_string(),
+                                    ));
+                                })
+                                .child("Copy code"),
+                        ),
+                );
                 block.child(text)
             }
             markdown::Block::Item {
@@ -2742,18 +2955,33 @@ fn markdown_view(key: usize, source: &str) -> gpui::Div {
     column
 }
 
-fn bubble(index: usize, entry: &Entry) -> gpui::Div {
+/// How many lines of a tool's output show before it is folded.
+const OUTPUT_PREVIEW_LINES: usize = 12;
+
+/// The first `max` lines of `text`, and how many lines were left out.
+fn preview(text: &str, max: usize) -> (String, usize) {
+    let total = text.lines().count();
+    if total <= max {
+        return (text.to_string(), 0);
+    }
+    (
+        text.lines().take(max).collect::<Vec<_>>().join("\n"),
+        total - max,
+    )
+}
+
+fn bubble(
+    index: usize,
+    entry: &Entry,
+    expanded: bool,
+    cx: &mut Context<Root>,
+) -> gpui::Div {
     let (label, color, background) = match entry.kind {
         Kind::User => ("You", 0xffffff, 0x2f3b4c),
         Kind::Assistant => ("freehand", 0xdddddd, 0x252526),
         Kind::Thought => ("thinking", 0x8a8a8a, 0x1e1e1e),
         Kind::Tool => ("tool", 0xc9b26b, 0x2a2a24),
         Kind::Note => ("note", 0x8a8a8a, 0x1e1e1e),
-    };
-    let body = if entry.kind == Kind::Assistant {
-        markdown_view(index, &entry.text)
-    } else {
-        div().child(entry.text.clone())
     };
     let text = entry.text.clone();
     let copy = div()
@@ -2768,6 +2996,14 @@ fn bubble(index: usize, entry: &Entry) -> gpui::Div {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
         })
         .child("Copy");
+    if let Some(tool) = &entry.tool {
+        return tool_bubble(index, tool, expanded, copy, cx);
+    }
+    let body = if entry.kind == Kind::Assistant {
+        markdown_view(index, &entry.text)
+    } else {
+        div().child(entry.text.clone())
+    };
     div()
         .flex()
         .flex_col()
@@ -2787,6 +3023,156 @@ fn bubble(index: usize, entry: &Entry) -> gpui::Div {
         .child(body)
 }
 
+/// A tool call: a dot for how it is going (amber while it runs, green done, red failed),
+/// the command in monospace, and its output folded past a dozen lines.
+fn tool_bubble(
+    index: usize,
+    tool: &backend::ToolInfo,
+    expanded: bool,
+    copy: gpui::Stateful<gpui::Div>,
+    cx: &mut Context<Root>,
+) -> gpui::Div {
+    let (dot, state) = if !tool.done {
+        (0xe5c07b, "running".to_string())
+    } else if tool.ok {
+        (0x6cc070, tool.status.clone())
+    } else if tool.status.is_empty() {
+        (0xf14c4c, "failed".to_string())
+    } else {
+        (0xf14c4c, tool.status.clone())
+    };
+    let title = if tool.command.is_empty() {
+        tool.name.clone()
+    } else {
+        format!("{} {}", tool.name, tool.command)
+    };
+    let mut bubble = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_3()
+        .rounded_md()
+        .bg(rgb(0x2a2a24))
+        .text_color(rgb(0xc9b26b))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_none().w(px(8.0)).h(px(8.0)).rounded_full().bg(rgb(dot)))
+                        .child(div().text_xs().text_color(rgb(0x7a7a7a)).child("tool"))
+                        .child(div().text_xs().text_color(rgb(dot)).child(state)),
+                )
+                .child(copy),
+        )
+        .child(
+            div()
+                .font_family("Consolas")
+                .text_size(px(13.0))
+                .text_color(rgb(0xe6d9a8))
+                .child(title),
+        );
+    if tool.output.is_empty() {
+        return bubble;
+    }
+    let shown = if expanded {
+        (tool.output.clone(), 0)
+    } else {
+        preview(&tool.output, OUTPUT_PREVIEW_LINES)
+    };
+    let hidden = shown.1;
+    bubble = bubble.child(
+        div()
+            .p_2()
+            .rounded_md()
+            .bg(rgb(0x1a1a1a))
+            .font_family("Consolas")
+            .text_size(px(12.5))
+            .text_color(if tool.ok { rgb(0xc8c8c8) } else { rgb(0xe8a0a0) })
+            .child(shown.0),
+    );
+    if hidden > 0 || expanded {
+        bubble = bubble.child(
+            div()
+                .id(("fold-output", index))
+                .text_xs()
+                .cursor_pointer()
+                .text_color(rgb(0x7a9fd4))
+                .hover(|style| style.text_color(rgb(0xffffff)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.expanded_tools.remove(&index) {
+                        this.expanded_tools.insert(index);
+                    }
+                    cx.notify();
+                }))
+                .child(if expanded {
+                    "Show less".to_string()
+                } else {
+                    format!("Show {hidden} more lines")
+                }),
+        );
+    }
+    bubble
+}
+
+/// The window's own title bar, drawn in the app's colours instead of the system's white one.
+/// The middle drags the window; the three buttons are the platform's own regions, so the
+/// system handles their clicks (and snap layouts on the maximise button).
+fn title_bar(maximized: bool) -> gpui::Div {
+    use gpui::WindowControlArea;
+    let control = |area: WindowControlArea, glyph: &'static str, hover: u32| {
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(46.0))
+            .h_full()
+            .text_sm()
+            .text_color(rgb(0xcccccc))
+            .hover(move |style| style.bg(rgb(hover)).text_color(rgb(0xffffff)))
+            .window_control_area(area)
+            .child(glyph)
+    };
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .flex_none()
+        .w_full()
+        .h(px(32.0))
+        .bg(rgb(0x1a1a1a))
+        .child(
+            div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .px_3()
+                .text_xs()
+                .text_color(rgb(0x9d9d9d))
+                .window_control_area(WindowControlArea::Drag)
+                .child("freehand"),
+        )
+        .child(
+            div()
+                .flex()
+                .h_full()
+                .child(control(WindowControlArea::Min, "\u{2013}", 0x333333))
+                .child(control(
+                    WindowControlArea::Max,
+                    if maximized { "\u{2750}" } else { "\u{25A1}" },
+                    0x333333,
+                ))
+                .child(control(WindowControlArea::Close, "\u{2715}", 0xc42b1c)),
+        )
+}
+
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A turn ended since the last frame: if the window is behind, blink its button.
@@ -2795,6 +3181,34 @@ impl Render for Root {
                 attention::flash(window, what);
             }
         }
+        let body = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(self.sidebar(cx))
+            .child(if self.settings.is_some() {
+                self.settings_view(cx)
+            } else {
+                let mut pane = div()
+                    .id("chat-pane")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full();
+                if let Some(bar) = self.session_bar(cx) {
+                    pane = pane.child(bar);
+                }
+                pane = pane.child(self.messages(cx));
+                if let Some(menu) = self.model_menu_view(cx) {
+                    pane = pane.child(menu);
+                }
+                if let Some(menu) = self.effort_menu_view(cx) {
+                    pane = pane.child(menu);
+                }
+                pane.child(self.input_bar(cx))
+            });
         div()
             .key_context("Root")
             .on_action(cx.listener(|this, _: &NewSession, _, cx| {
@@ -2827,32 +3241,12 @@ impl Render for Root {
                 }
             }))
             .flex()
+            .flex_col()
             .size_full()
             .bg(rgb(0x1e1e1e))
             .text_color(rgb(0xffffff))
-            .child(self.sidebar(cx))
-            .child(if self.settings.is_some() {
-                self.settings_view(cx)
-            } else {
-                let mut pane = div()
-                    .id("chat-pane")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full();
-                if let Some(bar) = self.session_bar(cx) {
-                    pane = pane.child(bar);
-                }
-                pane = pane.child(self.messages());
-                if let Some(menu) = self.model_menu_view(cx) {
-                    pane = pane.child(menu);
-                }
-                if let Some(menu) = self.effort_menu_view(cx) {
-                    pane = pane.child(menu);
-                }
-                pane.child(self.input_bar(cx))
-            })
+            .child(title_bar(window.is_maximized()))
+            .child(body)
     }
 }
 
@@ -2904,6 +3298,11 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(bounds),
                 window_min_size: Some(size(px(winstate::MIN_W), px(winstate::MIN_H))),
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("freehand".into()),
+                    appears_transparent: true,
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             |window, cx| cx.new(|cx| Root::new(window, cx)),
