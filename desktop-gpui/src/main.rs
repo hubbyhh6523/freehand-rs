@@ -9,7 +9,7 @@ mod winstate;
 use backend::{Backend, Credential, Entry, Event, Kind, Project};
 use gpui::{
     div, prelude::*, px, rgb, size, App, Bounds, Context, Entity, FontStyle, FontWeight,
-    HighlightStyle, ScrollHandle, SharedString, StyledText, UnderlineStyle, Window, WindowBounds,
+    HighlightStyle, KeyBinding, ScrollHandle, SharedString, StyledText, UnderlineStyle, Window, WindowBounds,
     WindowOptions,
 };
 use gpui_platform::application;
@@ -17,6 +17,8 @@ use input::{Submitted, TextInput};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
+
+gpui::actions!(root, [NewSession, FocusSearch, OpenAccounts, StopTurn]);
 
 enum Load {
     Loading,
@@ -585,6 +587,20 @@ impl Root {
             }
         })
         .detach();
+    }
+
+    /// The folder for a new session: the open session's project, else the first one with a path.
+    fn current_folder(&self) -> Option<String> {
+        let Load::Ready(projects) = &self.load else {
+            return None;
+        };
+        let of_selected = self.selected.as_ref().and_then(|id| {
+            projects
+                .iter()
+                .find(|p| p.sessions.iter().any(|s| &s.id == id))
+                .and_then(|p| p.path.clone())
+        });
+        of_selected.or_else(|| projects.iter().find_map(|p| p.path.clone()))
     }
 
     fn interrupt(&mut self, cx: &mut Context<Self>) {
@@ -1492,6 +1508,29 @@ impl Render for Root {
             }
         }
         div()
+            .key_context("Root")
+            .on_action(cx.listener(|this, _: &NewSession, _, cx| {
+                this.settings = None;
+                if let Some(folder) = this.current_folder() {
+                    this.new_session(folder, false, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.settings = None;
+                window.focus(&this.search_input.read(cx).focus_handle_clone(), cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &OpenAccounts, _, cx| {
+                this.open_settings(cx);
+            }))
+            .on_action(cx.listener(|this, _: &StopTurn, _, cx| {
+                if this.settings.is_some() {
+                    this.settings = None;
+                    cx.notify();
+                } else {
+                    this.interrupt(cx);
+                }
+            }))
             .flex()
             .size_full()
             .bg(rgb(0x1e1e1e))
@@ -1546,6 +1585,12 @@ fn main() {
     }
     application().run(|cx: &mut App| {
         input::bind_keys(cx);
+        cx.bind_keys([
+            KeyBinding::new("ctrl-n", NewSession, Some("Root")),
+            KeyBinding::new("ctrl-k", FocusSearch, Some("Root")),
+            KeyBinding::new("ctrl-,", OpenAccounts, Some("Root")),
+            KeyBinding::new("escape", StopTurn, Some("Root")),
+        ]);
         let bounds = start_bounds(cx);
         cx.open_window(
             WindowOptions {
