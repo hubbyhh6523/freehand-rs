@@ -76,7 +76,8 @@ async function check() {
   assert.equal(await upstream.text(), "data: hi\n");
 
   const main = fs.readFileSync(path.join(__dirname, "..", "desktop", "main.js"), "utf8");
-  const accessible = new Set(["/repo/.venv/bin/freehand", "/resources/freehand/freehand", "/installed/freehand"]);
+  const release = "/repo/target/release/freehand", debug = "/repo/target/debug/freehand";
+  const accessible = new Set([release, debug, "/resources/freehand/freehand", "/installed/freehand"]);
   const context = vm.createContext({ __dirname: "/repo/desktop", path, os, app: { isPackaged: false },
     process: { env: { PATH: "/installed" }, platform: "darwin", resourcesPath: "/resources" },
     fs: { constants: { X_OK: 1 }, accessSync(file) { if (!accessible.has(file)) throw new Error("missing"); } },
@@ -84,14 +85,17 @@ async function check() {
   });
   vm.runInContext(main.slice(main.indexOf("function findFreehand()"), main.indexOf("const statePath =")), context);
   const cli = () => vm.runInContext("findFreehand()", context);
-  assert.equal(cli(), "/repo/.venv/bin/freehand");
+  assert.equal(cli(), release);
   context.process.env.FREEHAND_BIN = "/explicit/freehand";
   assert.equal(cli(), "/explicit/freehand");
   delete context.process.env.FREEHAND_BIN;
   context.app.isPackaged = true;
   assert.equal(cli(), "/resources/freehand/freehand");
   context.app.isPackaged = false;
-  accessible.delete("/repo/.venv/bin/freehand");
+  accessible.delete(release);
+  assert.equal(cli(), debug);
+  accessible.delete(debug);
+  assert.equal(cli(), "/resources/freehand/freehand");
   accessible.delete("/resources/freehand/freehand");
   assert.equal(cli(), "/installed/freehand");
 
