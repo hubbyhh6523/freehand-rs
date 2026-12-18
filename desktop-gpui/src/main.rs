@@ -3,6 +3,7 @@
 mod backend;
 mod input;
 mod markdown;
+mod winstate;
 
 use backend::{Backend, Credential, Entry, Event, Kind, Project};
 use gpui::{
@@ -64,6 +65,8 @@ struct Root {
     /// Search results for the text in the search box; None when the box is empty.
     search: Option<Vec<backend::Hit>>,
     search_gen: u64,
+    /// Counts window moves/resizes, so only the last one in a burst is saved.
+    bounds_gen: u64,
 }
 
 impl Root {
@@ -89,6 +92,37 @@ impl Root {
         })
         .detach();
         window.focus(&input.read(cx).focus_handle_clone(), cx);
+        // Remember where the window is: after the person stops moving or resizing it.
+        cx.observe_window_bounds(window, |this, window, cx| {
+            this.bounds_gen += 1;
+            let generation = this.bounds_gen;
+            let wb = window.window_bounds();
+            let saved = {
+                let b = wb.get_bounds();
+                winstate::Saved {
+                    x: b.origin.x.as_f32(),
+                    y: b.origin.y.as_f32(),
+                    w: b.size.width.as_f32(),
+                    h: b.size.height.as_f32(),
+                    maximized: matches!(wb, WindowBounds::Maximized(_)),
+                }
+            };
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(600))
+                    .await;
+                let current = this
+                    .update(cx, |this, _| this.bounds_gen == generation)
+                    .unwrap_or(false);
+                if current {
+                    cx.background_executor()
+                        .spawn(async move { winstate::save(&saved) })
+                        .await;
+                }
+            })
+            .detach();
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -131,6 +165,7 @@ impl Root {
             search_input,
             search: None,
             search_gen: 0,
+            bounds_gen: 0,
         }
     }
 
@@ -1451,16 +1486,48 @@ impl Render for Root {
     }
 }
 
+/// The bounds to open with: where the window was last, if that is still on a screen,
+/// otherwise centred as on a first start.
+fn start_bounds(cx: &App) -> WindowBounds {
+    let centred = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);
+    let screens: Vec<winstate::Area> = cx
+        .displays()
+        .iter()
+        .map(|d| {
+            let b = d.bounds();
+            winstate::Area {
+                x: b.origin.x.as_f32(),
+                y: b.origin.y.as_f32(),
+                w: b.size.width.as_f32(),
+                h: b.size.height.as_f32(),
+            }
+        })
+        .collect();
+    let Some(saved) = winstate::load().and_then(|s| winstate::fit(s, &screens)) else {
+        return WindowBounds::Windowed(centred);
+    };
+    let bounds = Bounds::new(
+        gpui::point(px(saved.x), px(saved.y)),
+        size(px(saved.w), px(saved.h)),
+    );
+    if saved.maximized {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    }
+}
+
 fn main() {
     if std::env::args().any(|arg| arg == "--stop-server") {
         std::process::exit(if Backend::shutdown_saved() { 0 } else { 1 });
     }
     application().run(|cx: &mut App| {
         input::bind_keys(cx);
-        let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);
+        let bounds = start_bounds(cx);
         cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(bounds),
+                window_min_size: Some(size(px(winstate::MIN_W), px(winstate::MIN_H))),
                 ..Default::default()
             },
             |window, cx| cx.new(|cx| Root::new(window, cx)),
