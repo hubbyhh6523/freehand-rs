@@ -62,6 +62,7 @@ struct Root {
     custom_base: Entity<TextInput>,
     custom_model: Entity<TextInput>,
     custom_key: Entity<TextInput>,
+    custom_agent: Entity<TextInput>,
     input: Entity<TextInput>,
     scroll: ScrollHandle,
     stream_gen: u64,
@@ -106,7 +107,15 @@ impl Root {
         let custom_base = cx.new(|cx| TextInput::field("Address, e.g. https://host/v1", false, cx));
         let custom_model = cx.new(|cx| TextInput::field("Model ID, e.g. gpt-4o", false, cx));
         let custom_key = cx.new(|cx| TextInput::field("API key (leave empty if none)", true, cx));
-        for field in [&custom_name, &custom_base, &custom_model, &custom_key] {
+        let custom_agent =
+            cx.new(|cx| TextInput::field("User-Agent (optional, default freehand/<version>)", false, cx));
+        for field in [
+            &custom_name,
+            &custom_base,
+            &custom_model,
+            &custom_key,
+            &custom_agent,
+        ] {
             cx.subscribe_in(field, window, |this, _, _: &Submitted, window, cx| {
                 this.save_custom(window, cx)
             })
@@ -193,6 +202,7 @@ impl Root {
             custom_base,
             custom_model,
             custom_key,
+            custom_agent,
             input,
             scroll: ScrollHandle::new(),
             stream_gen: 0,
@@ -768,6 +778,7 @@ impl Root {
         let base = self.custom_base.read(cx).text();
         let model = self.custom_model.read(cx).text();
         let key = self.custom_key.read(cx).text();
+        let user_agent = self.custom_agent.read(cx).text().trim().to_string();
         if name.is_empty() || base.is_empty() || model.is_empty() {
             settings.message = Some("Fill in the name, address and model ID.".into());
             cx.notify();
@@ -783,7 +794,9 @@ impl Root {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { backend.save_connection(&name, provider, &base, &model, &key) })
+                .spawn(async move {
+                    backend.save_connection(&name, provider, &base, &model, &key, &user_agent)
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let saved = result.is_ok();
@@ -802,6 +815,7 @@ impl Root {
                         &this.custom_base,
                         &this.custom_model,
                         &this.custom_key,
+                        &this.custom_agent,
                     ] {
                         field.update(cx, |f, cx| f.set_text("", window, cx));
                     }
@@ -987,6 +1001,7 @@ impl Root {
                     .child(field(&self.custom_base))
                     .child(field(&self.custom_model))
                     .child(field(&self.custom_key))
+                    .child(field(&self.custom_agent))
                     .child(
                         div()
                             .flex()

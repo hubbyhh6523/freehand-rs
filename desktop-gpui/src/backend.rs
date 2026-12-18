@@ -291,6 +291,7 @@ impl Backend {
         base: &str,
         model: &str,
         key: &str,
+        user_agent: &str,
     ) -> Result<(), String> {
         let mut body = serde_json::json!({
             "operation": "save",
@@ -303,6 +304,9 @@ impl Backend {
                 "auth": if key.is_empty() { "none" } else { "api_key" },
             },
         });
+        if !user_agent.is_empty() {
+            body["config"]["user_agent"] = Value::String(user_agent.to_string());
+        }
         if !key.is_empty() {
             body["key"] = Value::String(key.to_string());
         }

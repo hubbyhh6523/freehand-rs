@@ -394,6 +394,15 @@ pub fn validate_advanced(values: &Map<String, Value>) -> Result<()> {
                     "Service tier must be a nonempty name, or null to leave it unspecified.",
                 )?;
             }
+            "user_agent" => {
+                require(
+                    value.as_str().is_some_and(|ua| {
+                        (1..=200).contains(&ua.chars().count())
+                            && ua.chars().all(|c| c == ' ' || c.is_ascii_graphic())
+                    }),
+                    "User-Agent must be 1–200 printable ASCII characters, or null for the default.",
+                )?;
+            }
             "context_window" | "max_output_tokens" => {
                 require(
                     py_is_int(value)
@@ -885,7 +894,8 @@ pub fn save_scripts(project: &str, items: &Value) -> Result<Vec<Map<String, Valu
     Ok(clean)
 }
 
-pub const ADVANCED: [&str; 21] = [
+pub const ADVANCED: [&str; 22] = [
+    "user_agent",
     "provider",
     "model",
     "api_base",

@@ -315,6 +315,7 @@ pub fn default_config() -> Map<String, Value> {
         "reasoning_effort": "high",
         "reasoning_summary": null,
         "service_tier": null,
+        "user_agent": null,
         "progress_updates": false,
         "max_output_tokens": null,
         "parallel_tool_calls": true,
@@ -352,6 +353,7 @@ pub fn default_config() -> Map<String, Value> {
             "reasoning_effort": "low | medium | high: reasoning effort of every model call",
             "reasoning_summary": "auto | concise | detailed: ask for reasoning summaries to show the person; null = none",
             "service_tier": "openai-responses: processing tier sent unchanged, e.g. priority; null = omit the field",
+            "user_agent": "User-Agent header sent to the model service; null = freehand/<version>",
             "progress_updates": "progress instructions and bounded silence reminders; interactive sessions default to true",
             "max_output_tokens": "cap on output tokens per model call; null = no cap",
             "parallel_tool_calls": "whether the model may emit several tool calls in one turn (they run in order)",
@@ -1790,6 +1792,14 @@ impl Agent {
     }
 
     pub fn user_agent(&self) -> String {
+        if let Some(configured) = self
+            .cfg
+            .get("user_agent")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return configured.trim().to_string();
+        }
         if self.user_agent.is_empty() {
             format!("freehand/{VERSION}")
         } else {

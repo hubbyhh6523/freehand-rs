@@ -7014,6 +7014,19 @@ mod tests {
         assert_eq!(sent.lock().unwrap()[0].1, requests[0].json());
     }
 
+    #[test]
+    fn user_agent_follows_the_config() {
+        let mut agent = Agent::default();
+        let default = format!("freehand/{}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(agent.user_agent(), default);
+        agent.cfg.insert("user_agent".into(), json!("  MyClient/2.0 "));
+        assert_eq!(agent.user_agent(), "MyClient/2.0");
+        agent.cfg.insert("user_agent".into(), json!("   "));
+        assert_eq!(agent.user_agent(), default);
+        agent.cfg.insert("user_agent".into(), Value::Null);
+        assert_eq!(agent.user_agent(), default);
+    }
+
     #[tokio::test]
     async fn responses_send_accepts_a_json_reply_and_rejects_an_unfinished_one() {
         let finished = json!({"status": "completed", "output": [], "usage": {}}).to_string();

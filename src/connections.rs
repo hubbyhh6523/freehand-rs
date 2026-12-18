@@ -1690,6 +1690,9 @@ mod tests {
                    "api_base": "https://bedrock-runtime.{region}.amazonaws.com/openai/v1"}),
             json!({"gateway": {"api_base": "https://gw.example/v1", "extra": 1}}),
             json!({"service_tier": "has space"}),
+            json!({"user_agent": "bad\r\nX-Injected: 1"}),
+            json!({"user_agent": ""}),
+            json!({"user_agent": 7}),
             json!("not an object"),
         ] {
             assert!(validate(&config).is_err(), "{config}");
@@ -2061,7 +2064,7 @@ mod tests {
         mutate(&map(json!({"id": cid, "name": "D moved",
                            "config": {"provider": "openai-chat",
                                       "api_base": "https://d2.example/v1", "auth": "none",
-                                      "service_tier": "flex"}})))
+                                      "service_tier": "flex", "user_agent": "Mozilla/5.0 custom"}})))
         .unwrap();
         mutate(&map(
             json!({"operation": "activate", "id": cid, "model": "d-two"}),
@@ -2072,6 +2075,7 @@ mod tests {
         assert_eq!(settings["model"], json!("d-two"));
         assert_eq!(settings["api_base"], json!("https://d2.example/v1"));
         assert_eq!(settings["service_tier"], json!("flex"));
+        assert_eq!(settings["user_agent"], json!("Mozilla/5.0 custom"));
         // Activating the already-active connection with a model lands in profile and flat alike.
         mutate(&map(
             json!({"operation": "activate", "id": cid, "model": "d-three"}),
