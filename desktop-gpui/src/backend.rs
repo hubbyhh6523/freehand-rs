@@ -9,6 +9,11 @@ pub struct Session {
     pub title: String,
     pub busy: bool,
     pub pinned: bool,
+    /// Seconds since the epoch of the last activity; 0 when unknown.
+    pub updated: f64,
+    pub branch: String,
+    /// The project's name, for rows shown outside their project (the pinned list).
+    pub project: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -16,6 +21,8 @@ pub struct Project {
     pub name: String,
     pub path: Option<String>,
     pub count: usize,
+    pub archived: usize,
+    pub missing: bool,
     pub sessions: Vec<Session>,
 }
 
@@ -172,8 +179,10 @@ impl Backend {
         serde_json::from_str(&text).map_err(|e| format!("GET {path}: bad JSON ({e})"))
     }
 
-    pub fn projects(&self) -> Result<Vec<Project>, String> {
-        Ok(parse_projects(&self.get("/api/state")?))
+    /// The projects, and the sessions pinned in any of them.
+    pub fn sidebar(&self) -> Result<(Vec<Project>, Vec<Session>), String> {
+        let state = self.get("/api/state")?;
+        Ok((parse_projects(&state), parse_pinned(&state)))
     }
 
     pub fn history(&self, id: &str) -> Result<Vec<Entry>, String> {
@@ -220,24 +229,40 @@ impl Backend {
             .map(|_| ())
     }
 
+    /// A project's archived sessions, which the list leaves out.
+    pub fn archived(&self, path: Option<&str>) -> Result<Vec<Session>, String> {
+        let q = match path {
+            Some(p) => format!("path={}", encode(p)),
+            None => "no_project=1".to_string(),
+        };
+        Ok(parse_sessions(
+            self.get(&format!("/api/archived?{q}"))?.get("hits"),
+        ))
+    }
+
+    /// Takes a project off the sidebar (its sessions stay on disk).
+    pub fn remove_project(&self, path: &str) -> Result<(), String> {
+        self.post(
+            "/api/projects",
+            &serde_json::json!({ "path": path, "remove": true }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn trash(&self) -> Result<Vec<TrashItem>, String> {
+        Ok(parse_trash(&self.get("/api/workbench/trash")?))
+    }
+
+    pub fn restore(&self, id: &str) -> Result<(), String> {
+        self.post(
+            "/api/workbench/restore",
+            &serde_json::json!({ "id": id }),
+        )
+        .map(|_| ())
+    }
+
     pub fn search(&self, query: &str) -> Result<Vec<Hit>, String> {
-        let q: String = query
-            .chars()
-            .take(200)
-            .flat_map(|c| {
-                // Percent-encode everything but unreserved ASCII.
-                let mut buf = [0u8; 4];
-                c.encode_utf8(&mut buf)
-                    .bytes()
-                    .map(|b| match b {
-                        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                            (b as char).to_string()
-                        }
-                        _ => format!("%{b:02X}"),
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        let q = encode(&query.chars().take(200).collect::<String>());
         Ok(parse_hits(&self.get(&format!("/api/search?q={q}"))?))
     }
 
@@ -862,6 +887,45 @@ pub fn parse_hits(body: &Value) -> Vec<Hit> {
         .unwrap_or_default()
 }
 
+/// Percent-encodes everything but unreserved ASCII.
+fn encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// A session in the trash: its folder name is what restoring asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrashItem {
+    pub id: String,
+    pub title: String,
+}
+
+pub fn parse_trash(body: &Value) -> Vec<TrashItem> {
+    body.get("items")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    Some(TrashItem {
+                        id: row.get("id")?.as_str()?.to_string(),
+                        title: row
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// A session as the sidebar lists it.
 fn parse_session(row: &Value) -> Option<Session> {
     Some(Session {
@@ -873,6 +937,17 @@ fn parse_session(row: &Value) -> Option<Session> {
             .to_string(),
         busy: row.get("busy").and_then(Value::as_bool).unwrap_or(false),
         pinned: row.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+        updated: row.get("updated").and_then(Value::as_f64).unwrap_or(0.0),
+        branch: row
+            .get("branch")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        project: row
+            .get("project")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
     })
 }
 
@@ -914,6 +989,9 @@ pub fn merge_fresh(projects: &mut [Project], fresh: &[Fresh]) -> Vec<String> {
                     title: String::new(),
                     busy: false,
                     pinned: false,
+                    updated: 0.0,
+                    branch: String::new(),
+                    project: String::new(),
                 },
             );
             project.count += 1;
@@ -947,6 +1025,15 @@ pub fn parse_projects(state: &Value) -> Vec<Project> {
                             .and_then(Value::as_u64)
                             .map(|n| n as usize)
                             .unwrap_or(sessions.len()),
+                        archived: project
+                            .get("archived")
+                            .and_then(Value::as_u64)
+                            .map(|n| n as usize)
+                            .unwrap_or(0),
+                        missing: project
+                            .get("missing")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
                         sessions,
                     }
                 })
@@ -959,16 +1046,83 @@ pub fn parse_projects(state: &Value) -> Vec<Project> {
             name: "No project".to_string(),
             path: None,
             count: loose.len(),
+            archived: state
+                .pointer("/no_project/archived")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(0),
+            missing: false,
             sessions: loose,
         });
     }
     out
 }
 
+/// The pinned sessions of every project, listed above the projects.
+pub fn parse_pinned(state: &Value) -> Vec<Session> {
+    parse_sessions(state.get("pinned"))
+}
+
+/// "5m", "3h", "2d": how long ago, for a row's right edge. Empty when unknown.
+pub fn ago(updated: f64, now: f64) -> String {
+    if updated <= 0.0 || now < updated {
+        return String::new();
+    }
+    let s = (now - updated) as u64;
+    match s {
+        0..=59 => "now".to_string(),
+        60..=3599 => format!("{}m", s / 60),
+        3600..=86399 => format!("{}h", s / 3600),
+        86400..=2_591_999 => format!("{}d", s / 86400),
+        _ => format!("{}mo", s / 2_592_000),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sidebar_details_are_read() {
+        let state = json!({
+            "projects": [{"name": "Qoder", "path": "C:\\p", "count": 3, "archived": 2,
+                          "missing": true,
+                          "sessions": [{"id": "a", "title": "T", "updated": 1000.0,
+                                        "branch": "main", "project": "Qoder"}]}],
+            "sessions": [],
+            "pinned": [{"id": "b", "title": "P", "pinned": true, "project": "app"}],
+        });
+        let projects = parse_projects(&state);
+        assert_eq!(projects[0].archived, 2);
+        assert!(projects[0].missing);
+        assert_eq!(projects[0].sessions[0].branch, "main");
+        assert_eq!(projects[0].sessions[0].updated, 1000.0);
+        let pinned = parse_pinned(&state);
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].project, "app");
+        assert!(parse_pinned(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn ago_is_short_and_empty_when_unknown() {
+        assert_eq!(ago(0.0, 100.0), "");
+        assert_eq!(ago(200.0, 100.0), "");
+        assert_eq!(ago(100.0, 130.0), "now");
+        assert_eq!(ago(100.0, 100.0 + 5.0 * 60.0), "5m");
+        assert_eq!(ago(100.0, 100.0 + 3.0 * 3600.0), "3h");
+        assert_eq!(ago(100.0, 100.0 + 2.0 * 86400.0), "2d");
+        assert_eq!(ago(100.0, 100.0 + 70.0 * 86400.0), "2mo");
+    }
+
+    #[test]
+    fn trash_and_encoding() {
+        let items = parse_trash(&json!({"items": [{"id": "s1", "title": "Old"}, {"title": "x"}]}));
+        assert_eq!(items, vec![TrashItem { id: "s1".into(), title: "Old".into() }]);
+        assert_eq!(encode("C:\\a b"), "C%3A%5Ca%20b");
+        assert_eq!(encode("a-b_c.d~e"), "a-b_c.d~e");
+        assert_eq!(encode("中"), "%E4%B8%AD");
+    }
 
     #[test]
     fn prefs_are_read_from_settings() {

@@ -40,6 +40,17 @@ enum ModelState {
     Failed(String),
 }
 
+/// The sidebar's list: the projects, or one of the lists that sit beside them.
+enum SideView {
+    Projects,
+    Archived {
+        project: String,
+        path: Option<String>,
+        rows: Option<Result<Vec<backend::Session>, String>>,
+    },
+    Trash(Option<Result<Vec<backend::TrashItem>, String>>),
+}
+
 /// The settings page, shown in place of the conversation.
 struct Settings {
     /// Preferences tab instead of accounts.
@@ -70,6 +81,12 @@ struct Root {
     trust_ask: Option<String>,
     /// Sessions made in this window that the server does not list yet (no message).
     fresh: Vec<backend::Fresh>,
+    /// Pinned sessions of every project, listed above the projects.
+    pinned: Vec<backend::Session>,
+    /// Projects folded shut in the sidebar (by path, or "" for the loose ones).
+    folded: std::collections::HashSet<String>,
+    /// Which extra list replaces the projects: archived ones of a project, or the trash.
+    side_view: SideView,
     settings: Option<Settings>,
     models: ModelState,
     model_menu: bool,
@@ -202,15 +219,16 @@ impl Root {
                 .background_executor()
                 .spawn(async {
                     let backend = Backend::connect()?;
-                    let projects = backend.projects()?;
-                    Ok::<_, String>((backend, projects))
+                    let (projects, pinned) = backend.sidebar()?;
+                    Ok::<_, String>((backend, projects, pinned))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok((backend, projects)) => {
+                    Ok((backend, projects, pinned)) => {
                         this.backend = Some(backend);
                         this.load = Load::Ready(projects);
+                        this.pinned = pinned;
                     }
                     Err(message) => this.load = Load::Failed(message),
                 }
@@ -227,6 +245,9 @@ impl Root {
             notice: None,
             trust_ask: None,
             fresh: Vec::new(),
+            pinned: Vec::new(),
+            folded: std::collections::HashSet::new(),
+            side_view: SideView::Projects,
             settings: None,
             models: ModelState::Loading,
             model_menu: false,
@@ -333,6 +354,125 @@ impl Root {
         cx.notify();
     }
 
+    fn toggle_fold(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.folded.remove(&key) {
+            self.folded.insert(key);
+        }
+        cx.notify();
+    }
+
+    fn show_archived(&mut self, project: String, path: Option<String>, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.side_view = SideView::Archived {
+            project,
+            path: path.clone(),
+            rows: None,
+        };
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let asked = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.archived(asked.as_deref()) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let SideView::Archived { path: now, rows, .. } = &mut this.side_view {
+                    if *now == path {
+                        *rows = Some(result);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn show_trash(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.side_view = SideView::Trash(None);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.trash() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let SideView::Trash(rows) = &mut this.side_view {
+                    *rows = Some(result);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn back_to_projects(&mut self, cx: &mut Context<Self>) {
+        self.side_view = SideView::Projects;
+        self.refresh_sidebar(cx);
+        cx.notify();
+    }
+
+    fn unarchive(&mut self, id: String, project: String, path: Option<String>, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.flag(&id, "archived", false) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(message) = result {
+                    this.notice = Some(message);
+                }
+                this.show_archived(project, path, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn restore_session(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.restore(&id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(message) = result {
+                    this.notice = Some(message);
+                }
+                this.show_trash(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn remove_project(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.remove_project(&path) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(message) = result {
+                    this.notice = Some(message);
+                }
+                this.refresh_sidebar(cx);
+            });
+        })
+        .detach();
+    }
+
     fn run_search(&mut self, text: String, cx: &mut Context<Self>) {
         self.search_gen += 1;
         let generation = self.search_gen;
@@ -380,13 +520,14 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { backend.projects() })
+                .spawn(async move { backend.sidebar() })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Ok(mut projects) = result {
+                if let Ok((mut projects, pinned)) = result {
                     let caught_up = backend::merge_fresh(&mut projects, &this.fresh);
                     this.fresh.retain(|f| !caught_up.contains(&f.id));
                     this.load = Load::Ready(projects);
+                    this.pinned = pinned;
                     cx.notify();
                 }
             });
@@ -1650,11 +1791,17 @@ impl Root {
         };
         let active = self.selected.as_deref() == Some(session.id.as_str());
         let id = session.id.clone();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let when = backend::ago(session.updated, now);
         let mut row = div()
             .id(SharedString::from(format!("row-{}", session.id)))
             .flex()
             .flex_col()
             .pl_3()
+            .pr_2()
             .py_1()
             .text_sm()
             .rounded_sm()
@@ -1665,7 +1812,37 @@ impl Root {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open(id.clone(), cx);
             }))
-            .child(format!("{mark}{title}"));
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(format!("{mark}{title}")),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(0x6e6e6e))
+                            .child(when),
+                    ),
+            );
+        if !session.branch.is_empty() {
+            row = row.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x6e6e6e))
+                    .child(format!("branch {}", session.branch)),
+            );
+        }
         if let Some(subtitle) = subtitle.filter(|s| !s.is_empty()) {
             row = row.child(
                 div()
@@ -1706,6 +1883,115 @@ impl Root {
             }
             return self.sidebar_frame(list, cx);
         }
+        match &self.side_view {
+            SideView::Archived { project, path, rows } => {
+                let (name, folder) = (project.clone(), path.clone());
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_color(rgb(0xcccccc))
+                                .child(format!("Archived - {project}")),
+                        )
+                        .child(button("archived-back", "Back").on_click(cx.listener(
+                            |this, _, _, cx| this.back_to_projects(cx),
+                        ))),
+                );
+                match rows {
+                    None => {
+                        list = list.child(div().text_color(rgb(0x9d9d9d)).child("Loading..."));
+                    }
+                    Some(Err(message)) => {
+                        list = list.child(div().text_color(rgb(0xf14c4c)).child(message.clone()));
+                    }
+                    Some(Ok(rows)) if rows.is_empty() => {
+                        list = list.child(div().text_color(rgb(0x9d9d9d)).child("Nothing archived."));
+                    }
+                    Some(Ok(rows)) => {
+                        for (index, session) in rows.iter().enumerate() {
+                            let (id, name, folder) = (session.id.clone(), name.clone(), folder.clone());
+                            list = list.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(self.session_row(session, None, cx).flex_1().min_w_0())
+                                    .child(button(("unarchive", index), "Restore").on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.unarchive(id.clone(), name.clone(), folder.clone(), cx)
+                                        }),
+                                    )),
+                            );
+                        }
+                    }
+                }
+                return self.sidebar_frame(list, cx);
+            }
+            SideView::Trash(rows) => {
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_color(rgb(0xcccccc)).child("Deleted sessions"))
+                        .child(button("trash-back", "Back").on_click(cx.listener(
+                            |this, _, _, cx| this.back_to_projects(cx),
+                        ))),
+                );
+                match rows {
+                    None => {
+                        list = list.child(div().text_color(rgb(0x9d9d9d)).child("Loading..."));
+                    }
+                    Some(Err(message)) => {
+                        list = list.child(div().text_color(rgb(0xf14c4c)).child(message.clone()));
+                    }
+                    Some(Ok(rows)) if rows.is_empty() => {
+                        list = list.child(div().text_color(rgb(0x9d9d9d)).child("The trash is empty."));
+                    }
+                    Some(Ok(rows)) => {
+                        for (index, item) in rows.iter().enumerate() {
+                            let id = item.id.clone();
+                            list = list.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .p_2()
+                                    .rounded_sm()
+                                    .bg(rgb(0x2a2a2c))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_sm()
+                                            .text_color(rgb(0x9d9d9d))
+                                            .child(if item.title.is_empty() {
+                                                "(untitled)".to_string()
+                                            } else {
+                                                item.title.clone()
+                                            }),
+                                    )
+                                    .child(button(("restore", index), "Restore").on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.restore_session(id.clone(), cx)
+                                        }),
+                                    )),
+                            );
+                        }
+                    }
+                }
+                return self.sidebar_frame(list, cx);
+            }
+            SideView::Projects => {}
+        }
         match &self.load {
             Load::Loading => {
                 list = list.child(div().text_color(rgb(0x9d9d9d)).child("Connecting..."));
@@ -1717,15 +2003,69 @@ impl Root {
                 list = list.child(div().text_color(rgb(0x9d9d9d)).child("No sessions yet"));
             }
             Load::Ready(projects) => {
+                if !self.pinned.is_empty() {
+                    list = list.child(
+                        div()
+                            .mt_1()
+                            .text_xs()
+                            .text_color(rgb(0x7a7a7a))
+                            .child("PINNED"),
+                    );
+                    for session in &self.pinned {
+                        let from = session.project.clone();
+                        list = list.child(self.session_row(session, Some(from), cx));
+                    }
+                }
                 for (index, project) in projects.iter().enumerate() {
+                    let key = project.path.clone().unwrap_or_default();
+                    let folded = self.folded.contains(&key);
+                    let fold_key = key.clone();
                     let mut header = div()
                         .mt_2()
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_1()
                         .text_color(rgb(0xcccccc))
-                        .child(format!("{} ({})", project.name, project.count));
+                        .child(
+                            div()
+                                .id(("fold", index))
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_fold(fold_key.clone(), cx)
+                                }))
+                                .child(format!(
+                                    "{} {} ({}){}",
+                                    if folded { ">" } else { "v" },
+                                    project.name,
+                                    project.count,
+                                    if project.missing { " - folder missing" } else { "" },
+                                )),
+                        );
+                    if project.archived > 0 {
+                        let (name, folder) = (project.name.clone(), project.path.clone());
+                        header = header.child(
+                            div()
+                                .id(("archived", index))
+                                .px_2()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgb(0x7a7a7a))
+                                .hover(|style| style.bg(rgb(0x37373d)).text_color(rgb(0xffffff)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.show_archived(name.clone(), folder.clone(), cx)
+                                }))
+                                .child(format!("{} archived", project.archived)),
+                        );
+                    }
                     if let Some(path) = project.path.clone() {
+                        let new_path = path.clone();
                         header = header.child(
                             div()
                                 .id(("new-session", index))
@@ -1735,12 +2075,30 @@ impl Root {
                                 .text_color(rgb(0x9d9d9d))
                                 .hover(|style| style.bg(rgb(0x37373d)).text_color(rgb(0xffffff)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.new_session(path.clone(), false, cx);
+                                    this.new_session(new_path.clone(), false, cx);
                                 }))
                                 .child("+"),
                         );
+                        if project.count == 0 || project.missing {
+                            header = header.child(
+                                div()
+                                    .id(("remove-project", index))
+                                    .px_2()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_color(rgb(0x7a7a7a))
+                                    .hover(|style| style.bg(rgb(0x5a2f2f)).text_color(rgb(0xffffff)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_project(path.clone(), cx)
+                                    }))
+                                    .child("x"),
+                            );
+                        }
                     }
                     list = list.child(header);
+                    if folded {
+                        continue;
+                    }
                     for session in &project.sessions {
                         list = list.child(self.session_row(session, None, cx));
                     }
@@ -1773,6 +2131,7 @@ impl Root {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .p_3()
                     .border_t_1()
@@ -1790,6 +2149,9 @@ impl Root {
                                 s.prefs_tab = true;
                             }
                         },
+                    )))
+                    .child(button("open-trash", "Deleted").on_click(cx.listener(
+                        |this, _, _, cx| this.show_trash(cx),
                     ))),
             )
     }
