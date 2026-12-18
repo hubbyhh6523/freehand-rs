@@ -313,6 +313,30 @@ impl Backend {
         self.post("/api/workbench/connection", &body).map(|_| ())
     }
 
+    pub fn connections(&self) -> Result<Vec<Conn>, String> {
+        Ok(parse_connections(&self.get("/api/workbench/connections")?))
+    }
+
+    pub fn activate_connection(&self, id: &str) -> Result<(), String> {
+        self.post(
+            "/api/workbench/connection",
+            &serde_json::json!({ "operation": "activate", "id": id }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn session_models(&self, id: &str) -> Result<ModelList, String> {
+        Ok(parse_models(&self.get(&format!("/api/sessions/{id}/models"))?))
+    }
+
+    pub fn set_model(&self, id: &str, model: &str) -> Result<(), String> {
+        self.post(
+            &format!("/api/sessions/{id}/config"),
+            &serde_json::json!({ "key": "model", "value": model }),
+        )
+        .map(|_| ())
+    }
+
     pub fn sign_out(&self, service: &str) -> Result<(), String> {
         self.post("/api/logout", &serde_json::json!({ "service": service }))
             .map(|_| ())
@@ -444,6 +468,75 @@ pub fn backoff(attempt: u32) -> Duration {
         3 => 8,
         _ => 10,
     })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Conn {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub base: String,
+    pub active: bool,
+}
+
+pub fn parse_connections(body: &Value) -> Vec<Conn> {
+    let active = body.get("active").and_then(Value::as_str).unwrap_or_default();
+    body.get("items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let id = item.get("id")?.as_str()?.to_string();
+                    let config = item.get("config");
+                    let text = |key: &str| {
+                        config
+                            .and_then(|c| c.get(key))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    Some(Conn {
+                        name: item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&id)
+                            .to_string(),
+                        model: text("model"),
+                        base: text("api_base"),
+                        active: id == active,
+                        id,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The models a session's service offers, and the one it is on.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ModelList {
+    pub models: Vec<String>,
+    pub current: String,
+}
+
+pub fn parse_models(body: &Value) -> ModelList {
+    ModelList {
+        models: body
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|m| m.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        current: body
+            .get("current")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -755,6 +848,26 @@ pub fn parse_projects(state: &Value) -> Vec<Project> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn connections_and_models_are_read() {
+        let conns = parse_connections(&json!({
+            "active": "b",
+            "items": [
+                {"id": "a", "name": "A", "config": {"model": "m1", "api_base": "http://x/v1"}},
+                {"id": "b", "name": "openpangu", "config": {"model": "codearts/openpangu-2.1-pro"}},
+                {"name": "no id"}
+            ]
+        }));
+        assert_eq!(conns.len(), 2);
+        assert!(!conns[0].active && conns[1].active);
+        assert_eq!(conns[0].base, "http://x/v1");
+        assert_eq!(conns[1].model, "codearts/openpangu-2.1-pro");
+        let list = parse_models(&json!({"models": ["a", 3, "b"], "current": "b"}));
+        assert_eq!(list.models, vec!["a", "b"]);
+        assert_eq!(list.current, "b");
+        assert_eq!(parse_models(&json!({})), ModelList::default());
+    }
 
     #[test]
     fn state_file_gives_base_without_query() {

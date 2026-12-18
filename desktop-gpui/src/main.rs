@@ -33,8 +33,17 @@ enum Chat {
     Ready(Vec<Entry>),
 }
 
+/// The models the open session's service offers.
+enum ModelState {
+    Loading,
+    Ready(backend::ModelList),
+    Failed(String),
+}
+
 /// The settings page, shown in place of the conversation.
 struct Settings {
+    /// The saved model services, the active one marked.
+    connections: Vec<backend::Conn>,
     /// The custom model service form is open.
     custom: bool,
     /// The form talks Anthropic Messages instead of the OpenAI chat protocol.
@@ -57,6 +66,8 @@ struct Root {
     /// Sessions made in this window that the server does not list yet (no message).
     fresh: Vec<backend::Fresh>,
     settings: Option<Settings>,
+    models: ModelState,
+    model_menu: bool,
     key_input: Entity<TextInput>,
     custom_name: Entity<TextInput>,
     custom_base: Entity<TextInput>,
@@ -197,6 +208,8 @@ impl Root {
             trust_ask: None,
             fresh: Vec::new(),
             settings: None,
+            models: ModelState::Loading,
+            model_menu: false,
             key_input,
             custom_name,
             custom_base,
@@ -370,6 +383,7 @@ impl Root {
         self.stream_gen += 1;
         let generation = self.stream_gen;
         cx.notify();
+        self.load_models(id.clone(), cx);
         {
             let backend = backend.clone();
             let id = id.clone();
@@ -694,8 +708,86 @@ impl Root {
         .detach();
     }
 
+    fn load_models(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.models = ModelState::Loading;
+        self.model_menu = false;
+        cx.spawn(async move |this, cx| {
+            let asked = id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.session_models(&asked) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.selected.as_deref() != Some(id.as_str()) {
+                    return;
+                }
+                this.models = match result {
+                    Ok(list) => ModelState::Ready(list),
+                    Err(message) => ModelState::Failed(message),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pick_model(&mut self, model: String, cx: &mut Context<Self>) {
+        let (Some(backend), Some(id)) = (self.backend.clone(), self.selected.clone()) else {
+            return;
+        };
+        self.model_menu = false;
+        if let ModelState::Ready(list) = &mut self.models {
+            list.current = model.clone();
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn({
+                    let id = id.clone();
+                    async move { backend.set_model(&id, &model) }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(message) = result {
+                    this.notice = Some(message);
+                    this.load_models(id, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn use_connection(&mut self, id: String, name: String, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.activate_connection(&id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(settings) = this.settings.as_mut() {
+                    settings.message = Some(match result {
+                        Ok(()) => format!("Now using \"{name}\". New sessions use it."),
+                        Err(message) => message,
+                    });
+                }
+                this.reload_credentials(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.settings = Some(Settings {
+            connections: Vec::new(),
             custom: false,
             anthropic: false,
             credentials: Vec::new(),
@@ -714,23 +806,32 @@ impl Root {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    match backend.credentials() {
-                        Ok(rows) => Ok((rows, None)),
+                    let (rows, fresh) = match backend.credentials() {
+                        Ok(rows) => (rows, None),
                         Err(first) => match backend.rediscover() {
-                            Some(fresh) => fresh.credentials().map(|rows| (rows, Some(fresh))),
-                            None => Err(first),
+                            Some(fresh) => (fresh.credentials()?, Some(fresh)),
+                            None => return Err(first),
                         },
-                    }
+                    };
+                    let conns = fresh
+                        .as_ref()
+                        .unwrap_or(&backend)
+                        .connections()
+                        .unwrap_or_default();
+                    Ok::<_, String>((rows, conns, fresh))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Ok((_, Some(fresh))) = &result {
+                if let Ok((_, _, Some(fresh))) = &result {
                     this.backend = Some(fresh.clone());
                 }
-                let result = result.map(|(rows, _)| rows);
+                let result = result.map(|(rows, conns, _)| (rows, conns));
                 if let Some(settings) = this.settings.as_mut() {
                     match result {
-                        Ok(rows) => settings.credentials = rows,
+                        Ok((rows, conns)) => {
+                            settings.credentials = rows;
+                            settings.connections = conns;
+                        }
                         Err(message) => settings.message = Some(message),
                     }
                     cx.notify();
@@ -810,6 +911,7 @@ impl Root {
                     }
                 }
                 if saved {
+                    this.reload_credentials(cx);
                     for field in [
                         &this.custom_name,
                         &this.custom_base,
@@ -1049,6 +1151,49 @@ impl Root {
         }
         if settings.credentials.is_empty() {
             page = page.child(div().text_color(rgb(0x6e6e6e)).child("Loading..."));
+        }
+        if !settings.connections.is_empty() {
+            page = page.child(
+                div()
+                    .mt_2()
+                    .text_sm()
+                    .text_color(rgb(0x9d9d9d))
+                    .child("Saved model services"),
+            );
+        }
+        for (index, conn) in settings.connections.iter().enumerate() {
+            let (use_id, use_name) = (conn.id.clone(), conn.name.clone());
+            let detail = [conn.model.as_str(), conn.base.as_str()]
+                .iter()
+                .filter(|s| !s.is_empty())
+                .copied()
+                .collect::<Vec<_>>()
+                .join(" - ");
+            let mut row = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .p_3()
+                .rounded_md()
+                .bg(rgb(0x252526))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .child(div().child(if conn.active {
+                            format!("{} (in use)", conn.name)
+                        } else {
+                            conn.name.clone()
+                        }))
+                        .child(div().text_xs().text_color(rgb(0x7a7a7a)).child(detail)),
+                );
+            if !conn.active {
+                row = row.child(button(("use-conn", index), "Use").on_click(cx.listener(
+                    move |this, _, _, cx| this.use_connection(use_id.clone(), use_name.clone(), cx),
+                )));
+            }
+            page = page.child(row);
         }
         for (index, credential) in settings.credentials.iter().enumerate() {
             let id = credential.id.clone();
@@ -1344,6 +1489,23 @@ impl Root {
                 }),
         );
         let rename_from = title;
+        let model_label = match &self.models {
+            ModelState::Loading => "Model...".to_string(),
+            ModelState::Failed(_) => "Model: ?".to_string(),
+            ModelState::Ready(list) if list.current.is_empty() => "Model".to_string(),
+            ModelState::Ready(list) => format!("Model: {}", list.current),
+        };
+        bar = bar.child(
+            div()
+                .max_w(px(280.0))
+                .overflow_hidden()
+                .child(button_text("model", model_label).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.model_menu = !this.model_menu;
+                        cx.notify();
+                    },
+                ))),
+        );
         bar = bar.child(button("rename", "Rename").on_click(cx.listener(
             move |this, _, window, cx| {
                 this.renaming = true;
@@ -1379,6 +1541,60 @@ impl Root {
                 .bg(if sure { rgb(0x8a2f2f) } else { rgb(0x37373d) })
                 .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx))),
         ))
+    }
+
+    fn model_menu_view(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        if !self.model_menu {
+            return None;
+        }
+        let mut menu = div()
+            .id("model-menu")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .max_h(px(220.0))
+            .overflow_y_scroll()
+            .gap_1()
+            .p_2()
+            .border_b_1()
+            .border_color(rgb(0x333333))
+            .bg(rgb(0x252526));
+        match &self.models {
+            ModelState::Loading => {
+                menu = menu.child(div().text_color(rgb(0x9d9d9d)).child("Loading models..."));
+            }
+            ModelState::Failed(message) => {
+                menu = menu.child(div().text_color(rgb(0xf14c4c)).child(message.clone()));
+            }
+            ModelState::Ready(list) if list.models.is_empty() => {
+                menu = menu.child(div().text_color(rgb(0x9d9d9d)).child(
+                    "This service lists no models. Add the model ID in Accounts > Add custom model service.",
+                ));
+            }
+            ModelState::Ready(list) => {
+                for (index, model) in list.models.iter().enumerate() {
+                    let chosen = *model == list.current;
+                    let pick = model.clone();
+                    menu = menu.child(
+                        div()
+                            .id(("model-row", index))
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(if chosen { rgb(0xffffff) } else { rgb(0xcccccc) })
+                            .bg(if chosen { rgb(0x37373d) } else { rgb(0x252526) })
+                            .hover(|style| style.bg(rgb(0x2a2d2e)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pick_model(pick.clone(), cx)
+                            }))
+                            .child(model.clone()),
+                    );
+                }
+            }
+        }
+        Some(menu)
     }
 
     fn messages(&self) -> impl IntoElement {
@@ -1510,6 +1726,10 @@ impl Root {
 }
 
 fn button(id: impl Into<gpui::ElementId>, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    button_text(id, label.to_string())
+}
+
+fn button_text(id: impl Into<gpui::ElementId>, label: String) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .px_3()
@@ -1724,6 +1944,9 @@ impl Render for Root {
                     .h_full();
                 if let Some(bar) = self.session_bar(cx) {
                     pane = pane.child(bar);
+                }
+                if let Some(menu) = self.model_menu_view(cx) {
+                    pane = pane.child(menu);
                 }
                 pane.child(self.messages()).child(self.input_bar(cx))
             })
