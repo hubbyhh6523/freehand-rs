@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod attention;
 mod backend;
 mod input;
 mod markdown;
@@ -67,6 +68,10 @@ struct Root {
     search_gen: u64,
     /// Counts window moves/resizes, so only the last one in a burst is saved.
     bounds_gen: u64,
+    /// Turns that ended while the window was behind, for the taskbar flash.
+    unseen: attention::Unseen,
+    /// A turn just ended; the next render (which has the window) decides about flashing.
+    turn_done: bool,
 }
 
 impl Root {
@@ -92,6 +97,15 @@ impl Root {
         })
         .detach();
         window.focus(&input.read(cx).focus_handle_clone(), cx);
+        // Coming back to the window ends the blinking of its taskbar button.
+        cx.observe_window_activation(window, |this, window, _cx| {
+            if window.is_window_active() {
+                if let Some(what) = this.unseen.came_back() {
+                    attention::flash(window, what);
+                }
+            }
+        })
+        .detach();
         // Remember where the window is: after the person stops moving or resizing it.
         cx.observe_window_bounds(window, |this, window, cx| {
             this.bounds_gen += 1;
@@ -166,6 +180,8 @@ impl Root {
             search: None,
             search_gen: 0,
             bounds_gen: 0,
+            unseen: attention::Unseen::default(),
+            turn_done: false,
         }
     }
 
@@ -459,6 +475,7 @@ impl Root {
                         this.scroll.scroll_to_bottom();
                         cx.notify();
                         if finished {
+                            this.turn_done = true;
                             this.refresh_sidebar(cx);
                         }
                         true
@@ -1467,7 +1484,13 @@ fn bubble(index: usize, entry: &Entry) -> gpui::Div {
 }
 
 impl Render for Root {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A turn ended since the last frame: if the window is behind, blink its button.
+        if std::mem::take(&mut self.turn_done) {
+            if let Some(what) = self.unseen.turn_ended(window.is_window_active()) {
+                attention::flash(window, what);
+            }
+        }
         div()
             .flex()
             .size_full()
