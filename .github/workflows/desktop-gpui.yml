@@ -1,4 +1,4 @@
-name: desktop-gpui
+﻿name: desktop-gpui
 
 on:
   push:
@@ -36,24 +36,8 @@ jobs:
       - name: Build freehand.exe
         run: cargo build --release --target x86_64-pc-windows-msvc
 
-      - name: Diagnose saving a connection on Windows
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          $env:FREEHAND_HOME = "$PWD\diag-home"
-          New-Item -ItemType Directory $env:FREEHAND_HOME | Out-Null
-          $p = Start-Process target\x86_64-pc-windows-msvc\release\freehand.exe -ArgumentList 'web','--no-open' -RedirectStandardOutput diag-o.txt -RedirectStandardError diag-e.txt -PassThru
-          Start-Sleep 8
-          $line = (Get-Content diag-o.txt | Select-String 'token=' | Select-Object -First 1).Line
-          $null = $line -match '(http://[^\s"]+)'
-          $u = ($Matches[1] -split '\?')[0].TrimEnd('/'); $t = ($Matches[1] -split 'token=')[1]
-          $body = '{"operation":"save","name":"openpangu","default":true,"config":{"provider":"openai-chat","api_base":"http://127.0.0.1:3425/v1","model":"codearts/openpangu-2.1-pro","auth":"none"}}'
-          try { $r = Invoke-WebRequest "$u/api/workbench/connection" -Method Post -Headers @{Authorization="Bearer $t"} -ContentType 'application/json' -Body $body -UseBasicParsing; "SAVE $($r.StatusCode) $($r.Content)" }
-          catch { "SAVE FAILED: $($_.Exception.Message)"; if ($_.Exception.Response) { (New-Object IO.StreamReader($_.Exception.Response.GetResponseStream())).ReadToEnd() } }
-          "alive: $(-not $p.HasExited)"
-          "--- stderr"; Get-Content diag-e.txt
-          "--- config.json"; Get-Content "$env:FREEHAND_HOME\config.json" -ErrorAction SilentlyContinue
-          $p | Stop-Process -Force -ErrorAction SilentlyContinue
+      - name: Test the shell tool on Windows
+        run: cargo test --release --target x86_64-pc-windows-msvc --bin freehand bash_keeps_double_quotes_for_cmd
 
       - name: Stage files
         shell: pwsh

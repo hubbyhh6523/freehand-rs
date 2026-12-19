@@ -4207,9 +4207,22 @@ impl Agent {
         let stdout = file.try_clone()?;
         let stderr = file.try_clone()?;
         let mut command = std::process::Command::new(&shell);
+        command.args(&shell_args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // cmd.exe does not read `\"` as a quote, which `.arg` writes for every `"` in the
+            // command; with /S the outermost quotes are stripped and the rest is run as typed.
+            let is_cmd = shell_args.first().is_some_and(|a| a == "/D");
+            if is_cmd {
+                command.raw_arg(format!("\"{cmd}\""));
+            } else {
+                command.arg(&cmd);
+            }
+        }
+        #[cfg(not(windows))]
+        command.arg(&cmd);
         command
-            .args(&shell_args)
-            .arg(&cmd)
             .current_dir(&cwd)
             .stdin(std::process::Stdio::null())
             .stdout(stdout)
@@ -5459,6 +5472,35 @@ mod tests {
             base_model(Some(&json!("deepseek/deepseek-reasoner"))),
             "deepseek-reasoner"
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn bash_keeps_double_quotes_for_cmd() {
+        let (h, _work) = session("quotes", json!({}));
+        let mut agent = agent_at(&h);
+        let (_script, _seen) = scripted(
+            &mut agent,
+            vec![
+                Ok(call_bash(
+                    "c1",
+                    r#"echo "a b" & powershell -NoProfile -Command "try { 1/0 } catch { $_.Exception.Message }""#,
+                )),
+                Ok(say("done")),
+            ],
+        );
+        assert_eq!(agent.run().await.unwrap(), 0);
+        let items = transcript(&h);
+        let out = items
+            .iter()
+            .find(|i| i["type"] == "function_call_output")
+            .unwrap()["output"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(out.contains("\"a b\""), "{out}");
+        assert!(!out.contains("\\\"a b\\\""), "{out}");
+        assert!(out.contains("divide by zero"), "{out}");
     }
 
     #[tokio::test]

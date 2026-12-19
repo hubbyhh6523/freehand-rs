@@ -284,7 +284,11 @@ fn shell_command(command: &str) -> Command {
     {
         let shell = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
         let mut cmd = Command::new(shell);
-        cmd.arg("/c").arg(command);
+        {
+            use std::os::windows::process::CommandExt;
+            // `.arg` writes `\"` for each `"`, which cmd.exe does not read as a quote.
+            cmd.args(["/S", "/c"]).raw_arg(format!("\"{command}\""));
+        }
         cmd
     }
     #[cfg(not(windows))]
