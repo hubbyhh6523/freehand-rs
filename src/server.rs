@@ -38,8 +38,8 @@ use crate::control::{history, history_each, ControlError, Controller, IMAGES_MAX
 use crate::html_preview::{HtmlPreviews, HTML_FILES};
 use crate::workbench::{self, Failure as WorkbenchFailure, Workbench, WorkbenchError};
 use crate::{
-    attachments, connections, copilot, export, gitflow, mcp, modelicons, providers, session, ui,
-    usercommands, workbench_state,
+    attachments, compaction, connections, copilot, export, gitflow, mcp, modelicons, providers,
+    session, ui, usercommands, workbench_state,
 };
 
 const PING_S: f64 = 15.0; // a comment line this often keeps an idle event stream open
@@ -112,11 +112,13 @@ fn settings_value_ok(key: &str, value: &Value) -> bool {
                     .as_str()
                     .is_some_and(|m| !m.trim().is_empty() && m.chars().count() <= 256)
         }
+        // Compaction is an object of token budgets; the engine's own check is the shape.
+        "compaction" => value.is_null() || compaction::validate(Some(value)).is_ok(),
         _ => settings_values(key).is_some_and(|values| values.contains(value)),
     }
 }
 
-const SETTINGS_KEYS: [&str; 9] = [
+const SETTINGS_KEYS: [&str; 10] = [
     "show_thinking",
     "web_theme",
     "notify",
@@ -126,6 +128,7 @@ const SETTINGS_KEYS: [&str; 9] = [
     "subagent_max_total",
     "subagent_max_concurrent",
     "subagent_model",
+    "compaction",
 ];
 
 /// The services with an API key: name -> (label, provider, env), in SERVICES order.
@@ -4595,6 +4598,34 @@ mod tests {
         );
         assert_eq!(status, 200);
         assert_eq!(body["values"]["web_theme"], Value::Null);
+        // Compaction settings go through as a validated object and reach a new session.
+        let (status, body) = fx.post(
+            "/api/settings",
+            json!({"key": "compaction", "value": {"enabled": true, "threshold_tokens": 256000}}),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body["values"]["compaction"]["threshold_tokens"],
+            json!(256000)
+        );
+        let cfg = session::new_config(&fx.project, true, None).unwrap();
+        assert_eq!(cfg["compaction"]["enabled"], json!(true));
+        assert_eq!(cfg["compaction"]["threshold_tokens"], json!(256000));
+        for bad in [
+            json!({"enabled": "yes"}),
+            json!({"threshold_tokens": -1}),
+            json!({"unknown": 1}),
+            json!("on"),
+        ] {
+            let (status, _) = fx.post("/api/settings", json!({"key": "compaction", "value": bad}));
+            assert_eq!(status, 400, "{bad}");
+        }
+        let (status, body) = fx.post(
+            "/api/settings",
+            json!({"key": "compaction", "value": Value::Null}),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["values"]["compaction"], Value::Null);
     }
 
     #[test]

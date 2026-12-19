@@ -1799,6 +1799,17 @@ impl Root {
                     ("8", json!(8)),
                 ],
                 cx,
+            ))
+            .child(choice_row(
+                "Context compaction",
+                "compaction",
+                vec![
+                    ("Default (off)", serde_json::Value::Null),
+                    ("128k", json!({"enabled": true, "threshold_tokens": 128000})),
+                    ("256k", json!({"enabled": true, "threshold_tokens": 256000})),
+                    ("Model window", json!({"enabled": true})),
+                ],
+                cx,
             ));
         let sub_now = current("subagent_model");
         let mut sub_buttons = div().flex().flex_wrap().gap_1();
