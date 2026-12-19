@@ -36,8 +36,10 @@ fn home() -> PathBuf {
     if let Some(dir) = std::env::var_os("FREEHAND_HOME").filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
     }
-    let user = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
+    // HOME first, as the server's auth::home does, so a shell that sets HOME and the app
+    // (which would read USERPROFILE) name the same folder.
+    let user = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .unwrap_or_default();
     PathBuf::from(user).join(".freehand")
 }
@@ -410,8 +412,9 @@ impl Backend {
     }
 
     /// Updates a saved connection in place. Only the fields the form shows change; the rest of
-    /// its config (sign-in, key variable, tiers) is kept. An empty `key` keeps the saved key.
-    /// It becomes the default for new sessions only if it already was.
+    /// its config (sign-in, key variable, tiers) is kept. An empty `key` keeps the saved key
+    /// unless `clear_key` asks for it to go. It becomes the default for new sessions only if it
+    /// already was.
     pub fn update_connection(
         &self,
         conn: &Conn,
@@ -420,10 +423,11 @@ impl Backend {
         model: &str,
         key: &str,
         user_agent: &str,
+        clear_key: bool,
     ) -> Result<(), String> {
         self.post(
             "/api/workbench/connection",
-            &edit_body(conn, name, base, model, key, user_agent),
+            &edit_body(conn, name, base, model, key, user_agent, clear_key),
         )
         .map(|_| ())
     }
@@ -635,11 +639,46 @@ pub struct Skill {
     pub removable: bool,
 }
 
-/// Whether `path` (a SKILL.md) is `<home>/skills/<name>/SKILL.md`.
+/// A path in one spelling: backslashes, lower case, and an MSYS `/c/...` home written
+/// `c:\...`, so a server started from a shell (HOME) and the app (USERPROFILE) agree.
+fn norm_path(p: &str) -> String {
+    let swapped = p.replace('/', "\\");
+    let trimmed = swapped.trim_end_matches('\\');
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'\\' && bytes[1].is_ascii_alphabetic() && bytes[2] == b'\\' {
+        let mut out = String::with_capacity(trimmed.len());
+        out.push(bytes[1] as char);
+        out.push_str(&trimmed[2..]);
+        return out.to_lowercase();
+    }
+    trimmed.to_lowercase()
+}
+
+/// Whether `path` (a SKILL.md) is the person's own skill in the folder of its name, under the
+/// home directory either side reads.
 pub fn removable_skill(name: &str, path: &str, home: &std::path::Path) -> bool {
-    let norm = |p: &str| p.replace('/', "\\").trim_end_matches('\\').to_lowercase();
-    let want = home.join("skills").join(name).join("SKILL.md");
-    !name.is_empty() && !path.is_empty() && norm(path) == norm(want.to_string_lossy().as_ref())
+    if name.is_empty() || path.is_empty() {
+        return false;
+    }
+    let want = norm_path(path);
+    let mut homes = vec![home.to_path_buf()];
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(dir) = std::env::var_os(var).filter(|d| !d.is_empty()) {
+            let candidate = std::path::PathBuf::from(dir).join(".freehand");
+            if !homes.contains(&candidate) {
+                homes.push(candidate);
+            }
+        }
+    }
+    homes.iter().any(|home| {
+        want == norm_path(
+            &home
+                .join("skills")
+                .join(name)
+                .join("SKILL.md")
+                .to_string_lossy(),
+        )
+    })
 }
 
 pub fn parse_prefs(body: &Value) -> Prefs {
@@ -788,7 +827,9 @@ impl Conn {
 }
 
 /// The save request for an edited connection: its saved config with the form's fields laid
-/// over it. A new key switches it to key auth; without one the saved auth and key stay.
+/// over it. A new key switches it to key auth; without one the saved auth and key stay, unless
+/// `remove_key` asks for the key to go. An empty `base` falls back to the service's default
+/// address.
 pub fn edit_body(
     conn: &Conn,
     name: &str,
@@ -796,9 +837,14 @@ pub fn edit_body(
     model: &str,
     key: &str,
     user_agent: &str,
+    remove_key: bool,
 ) -> Value {
     let mut config = conn.config.clone();
-    config.insert("api_base".into(), Value::String(base.to_string()));
+    if base.is_empty() {
+        config.remove("api_base");
+    } else {
+        config.insert("api_base".into(), Value::String(base.to_string()));
+    }
     config.insert("model".into(), Value::String(model.to_string()));
     if user_agent.is_empty() {
         config.remove("user_agent");
@@ -813,6 +859,10 @@ pub fn edit_body(
     if !key.is_empty() {
         config.insert("auth".into(), Value::String("api_key".into()));
         body["key"] = Value::String(key.to_string());
+    } else if remove_key {
+        // No sign-in, and the server deletes the stored key.
+        config.insert("auth".into(), Value::String("none".into()));
+        body["remove_key"] = Value::Bool(true);
     }
     if conn.active {
         body["default"] = Value::Bool(true);
@@ -1458,7 +1508,7 @@ mod tests {
         let editable: Vec<bool> = conns.iter().map(Conn::editable).collect();
         assert_eq!(editable, vec![true, true, false, false, false]);
 
-        let body = edit_body(&conns[0], "A2", "http://y/v1", "m2", "", "");
+        let body = edit_body(&conns[0], "A2", "http://y/v1", "m2", "", "", false);
         assert_eq!(body["id"], json!("a"));
         assert_eq!(body["name"], json!("A2"));
         assert_eq!(body["config"]["auth"], json!("api_key"));
@@ -1469,12 +1519,27 @@ mod tests {
         assert!(body["config"].get("user_agent").is_none());
         assert!(body.get("key").is_none() && body.get("default").is_none());
 
-        let body = edit_body(&conns[1], "B", "http://z", "claude", "sk-new", "ua");
+        let body = edit_body(&conns[1], "B", "http://z", "claude", "sk-new", "ua", false);
         assert_eq!(body["key"], json!("sk-new"));
         assert_eq!(body["config"]["auth"], json!("api_key"));
         assert_eq!(body["config"]["provider"], json!("anthropic"));
         assert_eq!(body["config"]["user_agent"], json!("ua"));
         assert_eq!(body["default"], json!(true));
+
+        // Clearing the address lets the service's own default stand again.
+        let body = edit_body(&conns[0], "A", "", "m1", "", "", false);
+        assert!(body["config"].get("api_base").is_none());
+
+        // Removing the key switches it to no sign-in and asks the server to delete the key.
+        let body = edit_body(&conns[0], "A", "http://x/v1", "m1", "", "", true);
+        assert_eq!(body["config"]["auth"], json!("none"));
+        assert_eq!(body["remove_key"], json!(true));
+        assert!(body.get("key").is_none());
+        // A new key wins over the removal request.
+        let body = edit_body(&conns[0], "A", "http://x/v1", "m1", "sk-new", "", true);
+        assert_eq!(body["config"]["auth"], json!("api_key"));
+        assert_eq!(body["key"], json!("sk-new"));
+        assert!(body.get("remove_key").is_none());
     }
 
     #[test]
@@ -1483,6 +1548,12 @@ mod tests {
         let own = "C:\\Users\\me\\.freehand\\skills\\review\\SKILL.md";
         assert!(removable_skill("review", own, home));
         assert!(removable_skill("review", &own.replace('\\', "/"), home));
+        // a server started from git-bash names the same folder /c/Users/me/.freehand
+        assert!(removable_skill(
+            "review",
+            "/c/Users/me/.freehand/skills/review/SKILL.md",
+            home
+        ));
         // the front matter names it differently from its folder
         assert!(!removable_skill("code-review", own, home));
         // a project's skill

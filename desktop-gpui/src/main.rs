@@ -76,6 +76,8 @@ struct Settings {
     confirm_conn: Option<String>,
     /// The saved connection the custom form is editing.
     editing_conn: Option<String>,
+    /// The edit form asks for the saved key to be removed.
+    clear_key: bool,
     /// The skill whose Remove button was pressed once.
     confirm_skill: Option<String>,
     message: Option<String>,
@@ -575,6 +577,14 @@ impl Root {
                     this.fresh.retain(|f| !caught_up.contains(&f.id));
                     this.load = Load::Ready(projects);
                     this.pinned = pinned;
+                    // A menu whose session left the list closes rather than stay set, unseen.
+                    let gone = this
+                        .row_menu
+                        .as_ref()
+                        .is_some_and(|(id, _)| this.find_session(id).is_none());
+                    if gone {
+                        this.row_menu = None;
+                    }
                     cx.notify();
                 }
             });
@@ -1066,6 +1076,7 @@ impl Root {
             skill_form: false,
             confirm_conn: None,
             editing_conn: None,
+            clear_key: false,
             confirm_skill: None,
             message: None,
         });
@@ -1240,8 +1251,17 @@ impl Root {
         let model = self.custom_model.read(cx).text();
         let key = self.custom_key.read(cx).text();
         let user_agent = self.custom_agent.read(cx).text().trim().to_string();
-        if name.is_empty() || base.is_empty() || model.is_empty() {
-            settings.message = Some("Fill in the name, address and model ID.".into());
+        let editing_saved = settings.editing_conn.is_some();
+        // A saved connection whose address was left empty keeps the service's own one.
+        if name.is_empty() || model.is_empty() || (base.is_empty() && !editing_saved) {
+            settings.message = Some(
+                if editing_saved {
+                    "Fill in the name and model ID."
+                } else {
+                    "Fill in the name, address and model ID."
+                }
+                .into(),
+            );
             cx.notify();
             return;
         }
@@ -1272,6 +1292,7 @@ impl Root {
             Some(conn) if !conn.active => "Saved.",
             _ => "Saved. New sessions use this model.",
         };
+        let clear_key = settings.clear_key && key.is_empty();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -1284,6 +1305,7 @@ impl Root {
                             &model,
                             &key,
                             &user_agent,
+                            clear_key,
                         ),
                         None => backend
                             .save_connection(&name, provider, &base, &model, &key, &user_agent),
@@ -1300,6 +1322,7 @@ impl Root {
                     if saved {
                         settings.custom = false;
                         settings.editing_conn = None;
+                        settings.clear_key = false;
                     }
                 }
                 if saved {
@@ -1364,12 +1387,16 @@ impl Root {
             settings.editing_conn = Some(id);
             settings.anthropic = conn.provider == "anthropic";
             settings.confirm_conn = None;
+            settings.clear_key = false;
         }
         self.custom_name.update(cx, |f, cx| f.set_text(&conn.name, window, cx));
         self.custom_base.update(cx, |f, cx| f.set_text(&conn.base, window, cx));
         self.custom_model.update(cx, |f, cx| f.set_text(&conn.model, window, cx));
         self.custom_agent.update(cx, |f, cx| f.set_text(&conn.user_agent, window, cx));
-        self.custom_key.update(cx, |f, cx| f.set_text("", window, cx));
+        self.custom_key.update(cx, |f, cx| {
+            f.set_text("", window, cx);
+            f.set_placeholder("API key (leave empty to keep the saved one)", cx);
+        });
         let handle = self.custom_name.read(cx).focus_handle_clone();
         window.focus(&handle, cx);
         cx.notify();
@@ -2028,6 +2055,30 @@ impl Root {
             return self.prefs_view(page, cx);
         }
         if settings.custom {
+            // Only a key-signed OpenAI-compatible service can drop its key here.
+            let can_clear_key = settings.editing_conn.as_ref().is_some_and(|id| {
+                settings.connections.iter().any(|c| {
+                    &c.id == id
+                        && c.provider == "openai-chat"
+                        && c.config.get("auth").and_then(|v| v.as_str()) == Some("api_key")
+                })
+            });
+            let clear_key_button = can_clear_key.then(|| {
+                button(
+                    "custom-clear-key",
+                    if settings.clear_key {
+                        "Saved key will be removed (click to undo)"
+                    } else {
+                        "Remove saved key"
+                    },
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(s) = this.settings.as_mut() {
+                        s.clear_key = !s.clear_key;
+                    }
+                    cx.notify();
+                }))
+            });
             let field = |input: &Entity<TextInput>| {
                 div()
                     .px_3()
@@ -2075,6 +2126,7 @@ impl Root {
                                     cx.notify();
                                 })),
                             )
+                            .children(clear_key_button)
                             .child(button("custom-save", "Save").on_click(cx.listener(
                                 |this, _, window, cx| this.save_custom(window, cx),
                             )))
@@ -2083,6 +2135,7 @@ impl Root {
                                     if let Some(s) = this.settings.as_mut() {
                                         s.custom = false;
                                         s.editing_conn = None;
+                                        s.clear_key = false;
                                     }
                                     cx.notify();
                                 },
@@ -2095,6 +2148,7 @@ impl Root {
                     if let Some(s) = this.settings.as_mut() {
                         s.custom = true;
                         s.editing_conn = None;
+                        s.clear_key = false;
                     }
                     for field in [
                         &this.custom_name,
@@ -2105,6 +2159,8 @@ impl Root {
                     ] {
                         field.update(cx, |f, cx| f.set_text("", window, cx));
                     }
+                    this.custom_key
+                        .update(cx, |f, cx| f.set_placeholder("API key (leave empty if none)", cx));
                     let handle = this.custom_name.read(cx).focus_handle_clone();
                     window.focus(&handle, cx);
                     cx.notify();
@@ -2385,9 +2441,14 @@ impl Root {
             .on_mouse_down(
                 gpui::MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    // A row whose session is not known gets no menu, so nothing stale is left
+                    // for Esc to swallow.
+                    if this.find_session(&menu_id).is_none() {
+                        return;
+                    }
                     this.row_menu = Some((menu_id.clone(), event.position));
                     this.confirm_delete = false;
-                    cx.stop_propagation();
                     cx.notify();
                 }),
             )
@@ -2885,13 +2946,19 @@ impl Root {
         )
     }
 
-    /// What a session row is known as, wherever it is listed.
+    /// What a session row is known as, wherever it is listed: the projects, the archived view,
+    /// the pinned list and the search results.
     fn find_session(&self, id: &str) -> Option<backend::Session> {
         let listed = match &self.load {
             Load::Ready(projects) => projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id),
             _ => None,
         };
+        let archived = match &self.side_view {
+            SideView::Archived { rows: Some(Ok(rows)), .. } => rows.iter().find(|s| s.id == id),
+            _ => None,
+        };
         listed
+            .or(archived)
             .or_else(|| self.pinned.iter().find(|s| s.id == id))
             .or_else(|| self.search.iter().flatten().map(|h| &h.session).find(|s| s.id == id))
             .cloned()

@@ -16,7 +16,7 @@ actions!(
     text_input,
     [
         Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, Paste, Cut,
-        Copy, Submit, Newline, Up, Down,
+        Copy, Submit, Newline, CtrlSubmit, Up, Down,
     ]
 );
 
@@ -40,7 +40,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("end", End, Some("TextInput")),
         KeyBinding::new("enter", Submit, Some("TextInput")),
         KeyBinding::new("shift-enter", Newline, Some("TextInput")),
-        KeyBinding::new("ctrl-enter", Newline, Some("TextInput")),
+        KeyBinding::new("ctrl-enter", CtrlSubmit, Some("TextInput")),
     ]);
 }
 
@@ -109,8 +109,8 @@ impl TextInput {
         input
     }
 
-    /// A multi-line text area for a form: Enter adds a line; Ctrl+Enter reports the text but
-    /// leaves it in place.
+    /// A multi-line text area for a form: Enter and Shift+Enter add a line; Ctrl+Enter reports
+    /// the text but leaves it in place.
     pub fn area(placeholder: &str, cx: &mut Context<Self>) -> Self {
         let mut input = Self::field(placeholder, false, cx);
         input.multiline = true;
@@ -130,6 +130,12 @@ impl TextInput {
 
     pub fn text(&self) -> String {
         self.content.trim().to_string()
+    }
+
+    /// Replaces the hint shown while the text is empty (a form opened in edit mode).
+    pub fn set_placeholder(&mut self, placeholder: &str, cx: &mut Context<Self>) {
+        self.placeholder = placeholder.to_string().into();
+        cx.notify();
     }
 
     /// Replaces the text (and puts the cursor at its end), as typing it would.
@@ -152,9 +158,15 @@ impl TextInput {
         }
     }
 
-    /// Shift+Enter or Ctrl+Enter: a new line in the message box, the text in a text area.
-    /// A single-line field ignores it.
+    /// Shift+Enter: a new line in the message box and in a text area. A single-line field
+    /// ignores it.
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_line(window, cx);
+    }
+
+    /// Ctrl+Enter: sends in the message box, saves in a text area. A single-line field ignores
+    /// the new line it stands for there.
+    fn ctrl_submit(&mut self, _: &CtrlSubmit, window: &mut Window, cx: &mut Context<Self>) {
         if self.enter_newline {
             self.submit_now(window, cx);
         } else {
@@ -896,6 +908,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::up))
             .on_action(cx.listener(Self::down))
             .on_action(cx.listener(Self::newline))
+            .on_action(cx.listener(Self::ctrl_submit))
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
             .on_action(cx.listener(Self::select_all))
