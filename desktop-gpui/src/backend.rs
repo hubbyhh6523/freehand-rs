@@ -368,10 +368,8 @@ impl Backend {
 
     /// Saves a connection to a model service at `base` and makes it the default for new
     /// sessions. Without a key the service is reached unauthenticated (a local server).
-    /// With `id` the saved connection of that id is updated in place.
     pub fn save_connection(
         &self,
-        id: Option<&str>,
         name: &str,
         provider: &str,
         base: &str,
@@ -390,9 +388,6 @@ impl Backend {
                 "auth": if key.is_empty() { "none" } else { "api_key" },
             },
         });
-        if let Some(id) = id {
-            body["id"] = Value::String(id.to_string());
-        }
         if !user_agent.is_empty() {
             body["config"]["user_agent"] = Value::String(user_agent.to_string());
         }
@@ -410,6 +405,25 @@ impl Backend {
         self.post(
             "/api/workbench/connection",
             &serde_json::json!({ "operation": "activate", "id": id }),
+        )
+        .map(|_| ())
+    }
+
+    /// Updates a saved connection in place. Only the fields the form shows change; the rest of
+    /// its config (sign-in, key variable, tiers) is kept. An empty `key` keeps the saved key.
+    /// It becomes the default for new sessions only if it already was.
+    pub fn update_connection(
+        &self,
+        conn: &Conn,
+        name: &str,
+        base: &str,
+        model: &str,
+        key: &str,
+        user_agent: &str,
+    ) -> Result<(), String> {
+        self.post(
+            "/api/workbench/connection",
+            &edit_body(conn, name, base, model, key, user_agent),
         )
         .map(|_| ())
     }
@@ -605,11 +619,27 @@ pub fn backoff(attempt: u32) -> Duration {
 pub struct Prefs {
     pub values: std::collections::BTreeMap<String, Value>,
     pub mcp: Vec<(String, String)>,
-    pub skills: Vec<(String, String)>,
+    pub skills: Vec<Skill>,
     /// The models the subagent model picker offers.
     pub subagent_models: Vec<String>,
     pub version: String,
     pub config_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+    /// It is the person's own skill, in a folder of its name, so the server's remove (which
+    /// takes a folder under ~/.freehand/skills) removes this one and no other.
+    pub removable: bool,
+}
+
+/// Whether `path` (a SKILL.md) is `<home>/skills/<name>/SKILL.md`.
+pub fn removable_skill(name: &str, path: &str, home: &std::path::Path) -> bool {
+    let norm = |p: &str| p.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let want = home.join("skills").join(name).join("SKILL.md");
+    !name.is_empty() && !path.is_empty() && norm(path) == norm(want.to_string_lossy().as_ref())
 }
 
 pub fn parse_prefs(body: &Value) -> Prefs {
@@ -638,7 +668,22 @@ pub fn parse_prefs(body: &Value) -> Prefs {
             .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
             .unwrap_or_default(),
         mcp: pairs("mcp", "name", "target"),
-        skills: pairs("skills", "name", "description"),
+        skills: body
+            .get("skills")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        let text = |key: &str| {
+                            row.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
+                        };
+                        let name = row.get("name")?.as_str()?.to_string();
+                        let removable = removable_skill(&name, &text("path"), &home());
+                        Some(Skill { name, description: text("description"), removable })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         subagent_models: body
             .get("subagent_models")
             .and_then(Value::as_array)
@@ -726,6 +771,54 @@ pub struct Conn {
     pub base: String,
     pub user_agent: String,
     pub active: bool,
+    /// The whole saved config, so an edit can keep what the form does not show.
+    pub config: serde_json::Map<String, Value>,
+}
+
+impl Conn {
+    /// The form edits only services it could have made: an OpenAI-compatible or Anthropic
+    /// address reached with a key or none. Sign-ins have fields it does not know.
+    pub fn editable(&self) -> bool {
+        matches!(self.provider.as_str(), "openai-chat" | "anthropic")
+            && matches!(
+                self.config.get("auth").and_then(Value::as_str),
+                None | Some("api_key" | "none" | "auto")
+            )
+    }
+}
+
+/// The save request for an edited connection: its saved config with the form's fields laid
+/// over it. A new key switches it to key auth; without one the saved auth and key stay.
+pub fn edit_body(
+    conn: &Conn,
+    name: &str,
+    base: &str,
+    model: &str,
+    key: &str,
+    user_agent: &str,
+) -> Value {
+    let mut config = conn.config.clone();
+    config.insert("api_base".into(), Value::String(base.to_string()));
+    config.insert("model".into(), Value::String(model.to_string()));
+    if user_agent.is_empty() {
+        config.remove("user_agent");
+    } else {
+        config.insert("user_agent".into(), Value::String(user_agent.to_string()));
+    }
+    let mut body = serde_json::json!({
+        "operation": "save",
+        "id": &conn.id,
+        "name": name,
+    });
+    if !key.is_empty() {
+        config.insert("auth".into(), Value::String("api_key".into()));
+        body["key"] = Value::String(key.to_string());
+    }
+    if conn.active {
+        body["default"] = Value::Bool(true);
+    }
+    body["config"] = Value::Object(config);
+    body
 }
 
 pub fn parse_connections(body: &Value) -> Vec<Conn> {
@@ -756,6 +849,10 @@ pub fn parse_connections(body: &Value) -> Vec<Conn> {
                         base: text("api_base"),
                         user_agent: text("user_agent"),
                         active: id == active,
+                        config: config
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default(),
                         id,
                     })
                 })
@@ -1303,7 +1400,8 @@ mod tests {
         assert_eq!(p.values["web_theme"], json!("dark"));
         assert_eq!(p.values["notify"], Value::Null);
         assert_eq!(p.mcp, vec![("docs".to_string(), "npx -y docs".to_string())]);
-        assert_eq!(p.skills[0].0, "review");
+        assert_eq!(p.skills[0].name, "review");
+        assert!(!p.skills[0].removable);
         assert_eq!(p.subagent_models, vec!["a/b".to_string(), "c".to_string()]);
         assert_eq!(p.version, "1.2.3");
         assert!(p.config_path.ends_with("config.json"));
@@ -1341,6 +1439,55 @@ mod tests {
         assert_eq!(list.models, vec!["a", "b"]);
         assert_eq!(list.current, "b");
         assert_eq!(parse_models(&json!({})), ModelList::default());
+    }
+
+    #[test]
+    fn an_edit_keeps_the_saved_config_and_key() {
+        let conns = parse_connections(&json!({
+            "active": "b",
+            "items": [
+                {"id": "a", "name": "A", "config": {"provider": "openai-chat", "auth": "api_key",
+                    "api_base": "http://x/v1", "model": "m1", "service_tier": "flex",
+                    "api_key_env": "FREEHAND_CONNECTION_A_API_KEY", "user_agent": "old"}},
+                {"id": "b", "name": "B", "config": {"provider": "anthropic"}},
+                {"id": "c", "name": "ChatGPT", "config": {"provider": "openai-responses", "auth": "chatgpt"}},
+                {"id": "d", "name": "Copilot", "config": {"provider": "copilot"}},
+                {"id": "e", "name": "Vertex", "config": {"provider": "anthropic", "auth": "google"}}
+            ]
+        }));
+        let editable: Vec<bool> = conns.iter().map(Conn::editable).collect();
+        assert_eq!(editable, vec![true, true, false, false, false]);
+
+        let body = edit_body(&conns[0], "A2", "http://y/v1", "m2", "", "");
+        assert_eq!(body["id"], json!("a"));
+        assert_eq!(body["name"], json!("A2"));
+        assert_eq!(body["config"]["auth"], json!("api_key"));
+        assert_eq!(body["config"]["service_tier"], json!("flex"));
+        assert_eq!(body["config"]["api_key_env"], json!("FREEHAND_CONNECTION_A_API_KEY"));
+        assert_eq!(body["config"]["api_base"], json!("http://y/v1"));
+        assert_eq!(body["config"]["model"], json!("m2"));
+        assert!(body["config"].get("user_agent").is_none());
+        assert!(body.get("key").is_none() && body.get("default").is_none());
+
+        let body = edit_body(&conns[1], "B", "http://z", "claude", "sk-new", "ua");
+        assert_eq!(body["key"], json!("sk-new"));
+        assert_eq!(body["config"]["auth"], json!("api_key"));
+        assert_eq!(body["config"]["provider"], json!("anthropic"));
+        assert_eq!(body["config"]["user_agent"], json!("ua"));
+        assert_eq!(body["default"], json!(true));
+    }
+
+    #[test]
+    fn only_own_skills_in_their_own_folder_can_be_removed() {
+        let home = std::path::Path::new("C:\\Users\\me\\.freehand");
+        let own = "C:\\Users\\me\\.freehand\\skills\\review\\SKILL.md";
+        assert!(removable_skill("review", own, home));
+        assert!(removable_skill("review", &own.replace('\\', "/"), home));
+        // the front matter names it differently from its folder
+        assert!(!removable_skill("code-review", own, home));
+        // a project's skill
+        assert!(!removable_skill("review", "C:\\app\\.agents\\skills\\review\\SKILL.md", home));
+        assert!(!removable_skill("review", "", home));
     }
 
     #[test]

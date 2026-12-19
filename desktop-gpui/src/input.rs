@@ -63,6 +63,9 @@ pub struct TextInput {
     /// Shift+Enter or Ctrl+Enter adds a line; long lines wrap. Off: one line, a paste's
     /// line breaks become spaces.
     multiline: bool,
+    /// A text area: Enter adds a line and Ctrl+Enter submits (the message box has it the
+    /// other way round).
+    enter_newline: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -81,6 +84,7 @@ impl TextInput {
             masked: false,
             keeps: false,
             multiline: false,
+            enter_newline: false,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -105,10 +109,12 @@ impl TextInput {
         input
     }
 
-    /// A multi-line text area for a form: Enter reports the text but leaves it in place.
+    /// A multi-line text area for a form: Enter adds a line; Ctrl+Enter reports the text but
+    /// leaves it in place.
     pub fn area(placeholder: &str, cx: &mut Context<Self>) -> Self {
         let mut input = Self::field(placeholder, false, cx);
         input.multiline = true;
+        input.enter_newline = true;
         input
     }
 
@@ -139,11 +145,24 @@ impl TextInput {
     }
 
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
-        self.submit_now(window, cx);
+        if self.enter_newline {
+            self.add_line(window, cx);
+        } else {
+            self.submit_now(window, cx);
+        }
     }
 
-    /// Shift+Enter: a new line in the message box. A single-line field ignores it.
+    /// Shift+Enter or Ctrl+Enter: a new line in the message box, the text in a text area.
+    /// A single-line field ignores it.
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
+        if self.enter_newline {
+            self.submit_now(window, cx);
+        } else {
+            self.add_line(window, cx);
+        }
+    }
+
+    fn add_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.multiline && self.marked_range.is_none() {
             self.replace_text_in_range(None, "\n", window, cx);
         }

@@ -124,6 +124,8 @@ struct Root {
     confirm_delete: bool,
     /// The session's own actions row is open.
     session_menu: bool,
+    /// A right-clicked session row's menu: the session and where the mouse was.
+    row_menu: Option<(String, gpui::Point<gpui::Pixels>)>,
     /// Tool calls (by place in the chat) whose output is shown in full.
     expanded_tools: std::collections::HashSet<usize>,
     search_input: Entity<TextInput>,
@@ -164,7 +166,10 @@ impl Root {
         let search_input = cx.new(|cx| TextInput::new("Search sessions", cx));
         let skill_name = cx.new(|cx| TextInput::field("Skill name, e.g. review", false, cx));
         let skill_text =
-            cx.new(|cx| TextInput::area("SKILL.md text (frontmatter and instructions)", cx));
+            cx.new(|cx| TextInput::area(
+                "SKILL.md text (frontmatter and instructions). Enter adds a line, Ctrl+Enter saves.",
+                cx,
+            ));
         let custom_name = cx.new(|cx| TextInput::field("Name, e.g. My gateway", false, cx));
         let custom_base = cx.new(|cx| TextInput::field("Address, e.g. https://host/v1", false, cx));
         let custom_model = cx.new(|cx| TextInput::field("Model ID, e.g. gpt-4o", false, cx));
@@ -300,6 +305,7 @@ impl Root {
             rename_input,
             confirm_delete: false,
             session_menu: false,
+            row_menu: None,
             expanded_tools: std::collections::HashSet::new(),
             search_input,
             skill_name,
@@ -371,19 +377,25 @@ impl Root {
     }
 
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
+        if let Some(id) = self.selected.clone() {
+            self.delete_session(id, cx);
+        }
+    }
+
+    /// The first press asks; the second moves the session to the trash.
+    fn delete_session(&mut self, id: String, cx: &mut Context<Self>) {
         if !self.confirm_delete {
             self.confirm_delete = true;
             cx.notify();
             return;
         }
         self.confirm_delete = false;
-        self.selected = None;
-        self.chat = Chat::None;
-        self.busy = false;
-        self.stream_gen += 1; // stops following the stream of the removed session
+        if self.selected.as_deref() == Some(id.as_str()) {
+            self.selected = None;
+            self.chat = Chat::None;
+            self.busy = false;
+            self.stream_gen += 1; // stops following the stream of the removed session
+        }
         self.fresh.retain(|f| f.id != id);
         self.change_session(cx, move |b| b.delete(&id));
         cx.notify();
@@ -581,6 +593,7 @@ impl Root {
         self.renaming = false;
         self.confirm_delete = false;
         self.session_menu = false;
+        self.row_menu = None;
         self.expanded_tools.clear();
         self.notice = None;
         self.stream_gen += 1;
@@ -1237,29 +1250,51 @@ impl Root {
         } else {
             "openai-chat"
         };
-        let editing = settings.editing_conn.clone();
+        // An edit starts from the saved connection, so what the form leaves out is kept.
+        let editing = settings
+            .editing_conn
+            .as_ref()
+            .and_then(|id| settings.connections.iter().find(|c| &c.id == id))
+            .cloned()
+            .map(|mut conn| {
+                conn.config
+                    .insert("provider".into(), serde_json::Value::String(provider.into()));
+                conn
+            });
+        if settings.editing_conn.is_some() && editing.is_none() {
+            settings.message = Some("That connection is gone; reopen Settings.".into());
+            cx.notify();
+            return;
+        }
         settings.message = Some("Saving...".into());
         cx.notify();
+        let saved_text = match &editing {
+            Some(conn) if !conn.active => "Saved.",
+            _ => "Saved. New sessions use this model.",
+        };
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    backend.save_connection(
-                        editing.as_deref(),
-                        &name,
-                        provider,
-                        &base,
-                        &model,
-                        &key,
-                        &user_agent,
-                    )
+                    match &editing {
+                        Some(conn) => backend.update_connection(
+                            conn,
+                            &name,
+                            &base,
+                            &model,
+                            &key,
+                            &user_agent,
+                        ),
+                        None => backend
+                            .save_connection(&name, provider, &base, &model, &key, &user_agent),
+                    }
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let saved = result.is_ok();
                 if let Some(settings) = this.settings.as_mut() {
                     settings.message = Some(match result {
-                        Ok(()) => "Saved. New sessions use this model.".to_string(),
+                        Ok(()) => saved_text.to_string(),
                         Err(message) => message,
                     });
                     if saved {
@@ -1320,6 +1355,7 @@ impl Root {
             .settings
             .as_ref()
             .and_then(|s| s.connections.iter().find(|c| c.id == id).cloned())
+            .filter(backend::Conn::editable)
         else {
             return;
         };
@@ -1831,34 +1867,9 @@ impl Root {
                             .child(div().child(name.clone()))
                             .child(div().text_xs().text_color(rgb(0x7a7a7a)).child(target.clone())),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(button(("mcp-edit", index), "Edit").on_click({
-                                let (edit_name, edit_target) = (name.clone(), target.clone());
-                                cx.listener(move |this, _, window, cx| {
-                                    if let Some(s) = this.settings.as_mut() {
-                                        s.mcp_form = true;
-                                    }
-                                    this.mcp_name.update(cx, |f, cx| {
-                                        f.set_text(&edit_name, window, cx)
-                                    });
-                                    this.mcp_target.update(cx, |f, cx| {
-                                        f.set_text(&edit_target, window, cx)
-                                    });
-                                    this.mcp_pairs.update(cx, |f, cx| {
-                                        f.set_text("", window, cx)
-                                    });
-                                    let handle = this.mcp_name.read(cx).focus_handle_clone();
-                                    window.focus(&handle, cx);
-                                    cx.notify();
-                                })
-                            }))
-                            .child(button(("mcp-del", index), "Remove").on_click(cx.listener(
-                                move |this, _, _, cx| this.remove_mcp(gone.clone(), cx),
-                            ))),
-                    ),
+                    .child(button(("mcp-del", index), "Remove").on_click(cx.listener(
+                        move |this, _, _, cx| this.remove_mcp(gone.clone(), cx),
+                    ))),
             );
         }
         page = page.child(
@@ -1905,9 +1916,18 @@ impl Root {
                     )),
             );
         }
-        for (index, (name, description)) in prefs.skills.iter().enumerate() {
+        for (index, skill) in prefs.skills.iter().enumerate() {
+            let (name, description) = (&skill.name, &skill.description);
             let gone = name.clone();
             let sure = settings.confirm_skill.as_deref() == Some(name.as_str());
+            let remove = skill.removable.then(|| {
+                button(
+                    ("skill-del", index),
+                    if sure { "Click again to remove" } else { "Remove" },
+                )
+                .bg(if sure { rgb(0x8a2f2f) } else { rgb(0x37373d) })
+                .on_click(cx.listener(move |this, _, _, cx| this.remove_skill(gone.clone(), cx)))
+            });
             page = page.child(
                 div()
                     .flex()
@@ -1930,16 +1950,7 @@ impl Root {
                                     .child(description.clone()),
                             ),
                     )
-                    .child(
-                        button(
-                            ("skill-del", index),
-                            if sure { "Click again to remove" } else { "Remove" },
-                        )
-                        .bg(if sure { rgb(0x8a2f2f) } else { rgb(0x37373d) })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.remove_skill(gone.clone(), cx)
-                        })),
-                    ),
+                    .children(remove),
             );
         }
         page.child(
@@ -2235,11 +2246,13 @@ impl Root {
                         })),
                     );
             }
-            actions = actions.child(button(("edit-conn", index), "Edit").on_click(
-                cx.listener(move |this, _, window, cx| {
-                    this.edit_connection(edit_id.clone(), window, cx)
-                }),
-            ));
+            if conn.editable() {
+                actions = actions.child(button(("edit-conn", index), "Edit").on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.edit_connection(edit_id.clone(), window, cx)
+                    }),
+                ));
+            }
             page = page.child(row.child(actions));
         }
         for (index, credential) in settings.credentials.iter().enumerate() {
@@ -2371,10 +2384,10 @@ impl Root {
             }))
             .on_mouse_down(
                 gpui::MouseButton::Right,
-                cx.listener(move |this, _, _, cx| {
-                    this.open(menu_id.clone(), cx);
-                    this.session_menu = true;
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    this.row_menu = Some((menu_id.clone(), event.position));
                     this.confirm_delete = false;
+                    cx.stop_propagation();
                     cx.notify();
                 }),
             )
@@ -2870,6 +2883,111 @@ impl Root {
                 .child(bar)
                 .child(menu),
         )
+    }
+
+    /// What a session row is known as, wherever it is listed.
+    fn find_session(&self, id: &str) -> Option<backend::Session> {
+        let listed = match &self.load {
+            Load::Ready(projects) => projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id),
+            _ => None,
+        };
+        listed
+            .or_else(|| self.pinned.iter().find(|s| s.id == id))
+            .or_else(|| self.search.iter().flatten().map(|h| &h.session).find(|s| s.id == id))
+            .cloned()
+    }
+
+    /// The menu a right-click on a session row opens, at the mouse. A press outside closes it.
+    fn row_menu_view(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (id, at) = self.row_menu.clone()?;
+        let session = self.find_session(&id)?;
+        let pinned = session.pinned;
+        let item = |key: &'static str, label: &'static str| {
+            div()
+                .id(key)
+                .px_3()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(0x094771)))
+                .child(label)
+        };
+        let open_id = id.clone();
+        let rename_id = id.clone();
+        let rename_from = session.title.clone();
+        let pin_id = id.clone();
+        let archive_id = id.clone();
+        let delete_id = id;
+        let sure = self.confirm_delete;
+        let menu = div()
+            .id("row-menu")
+            .occlude()
+            .flex()
+            .flex_col()
+            .min_w(px(160.0))
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0x454545))
+            .bg(rgb(0x252526))
+            .text_sm()
+            .text_color(rgb(0xcccccc))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.row_menu = None;
+                this.confirm_delete = false;
+                cx.notify();
+            }))
+            .child(item("row-open", "Open").on_click(cx.listener(move |this, _, _, cx| {
+                this.row_menu = None;
+                this.open(open_id.clone(), cx);
+            })))
+            .child(item("row-rename", "Rename").on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.row_menu = None;
+                    if this.selected.as_deref() != Some(rename_id.as_str()) {
+                        this.open(rename_id.clone(), cx);
+                    }
+                    this.renaming = true;
+                    let text = rename_from.clone();
+                    this.rename_input
+                        .update(cx, |input, cx| input.set_text(&text, window, cx));
+                    let handle = this.rename_input.read(cx).focus_handle_clone();
+                    window.focus(&handle, cx);
+                    cx.notify();
+                },
+            )))
+            .child(
+                item("row-pin", if pinned { "Unpin" } else { "Pin" }).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.row_menu = None;
+                        this.flag(pin_id.clone(), "pinned", !pinned, cx);
+                    },
+                )),
+            )
+            .child(item("row-archive", "Archive").on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.row_menu = None;
+                    this.flag(archive_id.clone(), "archived", true, cx);
+                    if this.selected.as_deref() == Some(archive_id.as_str()) {
+                        // An archived session leaves the list: close it here as well.
+                        this.selected = None;
+                        this.chat = Chat::None;
+                        this.stream_gen += 1;
+                    }
+                    cx.notify();
+                },
+            )))
+            .child(
+                item("row-delete", if sure { "Click again to delete" } else { "Delete" })
+                    .text_color(if sure { rgb(0xf48771) } else { rgb(0xcccccc) })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.confirm_delete {
+                            this.row_menu = None;
+                        }
+                        this.delete_session(delete_id.clone(), cx);
+                    })),
+            );
+        Some(gpui::deferred(gpui::anchored().position(at).snap_to_window().child(menu)).with_priority(1))
     }
 
     fn effort_menu_view(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
@@ -3604,6 +3722,7 @@ impl Render for Root {
                 }
                 pane.child(self.input_bar(cx))
             });
+        let row_menu = self.row_menu_view(cx);
         div()
             .key_context("Root")
             .on_action(cx.listener(|this, _: &NewSession, _, cx| {
@@ -3624,7 +3743,13 @@ impl Render for Root {
                 if this.settings.is_some() {
                     this.settings = None;
                     cx.notify();
-                } else if this.session_menu || this.model_menu || this.effort_menu || this.renaming {
+                } else if this.row_menu.is_some()
+                    || this.session_menu
+                    || this.model_menu
+                    || this.effort_menu
+                    || this.renaming
+                {
+                    this.row_menu = None;
                     this.session_menu = false;
                     this.model_menu = false;
                     this.effort_menu = false;
@@ -3642,6 +3767,7 @@ impl Render for Root {
             .text_color(rgb(0xffffff))
             .child(title_bar(window.is_maximized()))
             .child(body)
+            .children(row_menu)
     }
 }
 
