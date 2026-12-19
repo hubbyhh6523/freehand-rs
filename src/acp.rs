@@ -766,7 +766,18 @@ impl Server {
         if method == "session/new" || method == "session/load" {
             return self.open(params, method == "session/load");
         }
-        if method != "session/prompt" && method != "session/cancel" {
+        if method == "session/list" {
+            return Ok(obj(json!({"sessions": []})));
+        }
+        if !matches!(
+            method,
+            "session/prompt"
+                | "session/cancel"
+                | "session/set_model"
+                | "session/set_mode"
+                | "session/set_config_option"
+                | "session/close"
+        ) {
             return Err(RpcError::new(-32601, "Method not found").into());
         }
         let sid = string(params, "sessionId")?;
@@ -786,6 +797,43 @@ impl Server {
         };
         if method == "session/cancel" {
             conv.cancel();
+        } else if method == "session/set_model" {
+            let model = string(params, "modelId")?;
+            conv.ctl
+                .configure("model", json!(model))
+                .map_err(|exc| RpcError::new(-32602, exc.message))?;
+        } else if method == "session/set_mode" {
+            let _ = string(params, "modeId")?;
+        } else if method == "session/set_config_option" {
+            let config_id = string(params, "configId")?;
+            let Some(value) = params.get("value") else {
+                return Err(RpcError::new(-32602, "value is required.").into());
+            };
+            let key = match config_id.as_str() {
+                "model" => Some("model"),
+                "reasoning_effort" | "thought_level" | "effort" => Some("reasoning_effort"),
+                _ => None,
+            };
+            if let Some(key) = key {
+                conv.ctl
+                    .configure(key, value.clone())
+                    .map_err(|exc| RpcError::new(-32602, exc.message))?;
+            }
+            let option = if value.is_boolean() {
+                json!({"id": config_id, "name": config_id, "type": "boolean", "currentValue": value})
+            } else {
+                json!({"id": config_id, "name": config_id, "type": "select",
+                       "currentValue": value,
+                       "options": [{"value": value, "name": value}]})
+            };
+            return Ok(obj(json!({"configOptions": [option]})));
+        } else if method == "session/close" {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sessions
+                .remove(&sid);
+            conv.close();
         } else {
             let server = Arc::clone(self);
             let finish: Arc<dyn Fn(Value, Map<String, Value>) + Send + Sync> =
@@ -1581,6 +1629,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config["project_instructions"], json!(false));
+
+        // The ACP methods Orca calls to switch a session's model, modes and config
+        // options, and to close it, are answered rather than rejected as unknown.
+        let model = peer.request(
+            "session/set_model",
+            json!({"sessionId": sid, "modelId": "switched-model"}),
+        );
+        assert!(model.is_object());
+        let config: Value = serde_json::from_str(
+            &std::fs::read_to_string(session::sessions_dir().join(&sid).join("config.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config["model"], json!("switched-model"));
+        let options = peer.request(
+            "session/set_config_option",
+            json!({"sessionId": sid, "configId": "reasoning_effort",
+                   "value": "low"}),
+        );
+        assert_eq!(options["configOptions"][0]["id"], json!("reasoning_effort"));
+        assert_eq!(options["configOptions"][0]["currentValue"], json!("low"));
+        let flagged = peer.request(
+            "session/set_config_option",
+            json!({"sessionId": sid, "configId": "auto_approve", "value": true}),
+        );
+        assert_eq!(flagged["configOptions"][0]["type"], json!("boolean"));
+        assert!(flagged["configOptions"][0]["currentValue"].as_bool().unwrap());
+        let mode = peer.request(
+            "session/set_mode",
+            json!({"sessionId": sid, "modeId": "plan"}),
+        );
+        assert!(mode.is_object());
+        let listed = peer.request("session/list", json!({}));
+        assert_eq!(listed["sessions"], json!([]));
+        let closed = peer.request("session/close", json!({"sessionId": sid}));
+        assert!(closed.is_object());
+        let gone = {
+            let rid = peer.send(
+                "session/set_model",
+                json!({"sessionId": sid, "modelId": "again"}),
+            );
+            peer.response(rid)
+        };
+        assert_eq!(gone["error"]["code"], json!(-32602));
         peer.close();
     }
 
