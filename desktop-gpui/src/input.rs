@@ -105,6 +105,13 @@ impl TextInput {
         input
     }
 
+    /// A multi-line text area for a form: Enter reports the text but leaves it in place.
+    pub fn area(placeholder: &str, cx: &mut Context<Self>) -> Self {
+        let mut input = Self::field(placeholder, false, cx);
+        input.multiline = true;
+        input
+    }
+
     pub fn secret(placeholder: &str, cx: &mut Context<Self>) -> Self {
         let mut input = Self::new(placeholder, cx);
         input.masked = true;

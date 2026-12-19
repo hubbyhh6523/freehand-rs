@@ -262,6 +262,32 @@ impl Backend {
         .map(|_| ())
     }
 
+    /// Erases a session from the trash for good; the server asks for its id as the confirmation.
+    pub fn purge(&self, id: &str) -> Result<(), String> {
+        self.post(
+            "/api/workbench/purge",
+            &serde_json::json!({ "id": id, "confirm": id }),
+        )
+        .map(|_| ())
+    }
+
+    /// Writes a skill's SKILL.md (replacing one of the same name).
+    pub fn save_skill(&self, name: &str, text: &str) -> Result<(), String> {
+        self.post(
+            "/api/workbench/skill",
+            &serde_json::json!({ "name": name, "text": text, "replace": true }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn remove_skill(&self, name: &str) -> Result<(), String> {
+        self.post(
+            "/api/workbench/skill",
+            &serde_json::json!({ "name": name, "remove": true, "confirm": true }),
+        )
+        .map(|_| ())
+    }
+
     pub fn search(&self, query: &str) -> Result<Vec<Hit>, String> {
         let q = encode(&query.chars().take(200).collect::<String>());
         Ok(parse_hits(&self.get(&format!("/api/search?q={q}"))?))
@@ -342,8 +368,10 @@ impl Backend {
 
     /// Saves a connection to a model service at `base` and makes it the default for new
     /// sessions. Without a key the service is reached unauthenticated (a local server).
+    /// With `id` the saved connection of that id is updated in place.
     pub fn save_connection(
         &self,
+        id: Option<&str>,
         name: &str,
         provider: &str,
         base: &str,
@@ -362,6 +390,9 @@ impl Backend {
                 "auth": if key.is_empty() { "none" } else { "api_key" },
             },
         });
+        if let Some(id) = id {
+            body["id"] = Value::String(id.to_string());
+        }
         if !user_agent.is_empty() {
             body["config"]["user_agent"] = Value::String(user_agent.to_string());
         }
@@ -379,6 +410,15 @@ impl Backend {
         self.post(
             "/api/workbench/connection",
             &serde_json::json!({ "operation": "activate", "id": id }),
+        )
+        .map(|_| ())
+    }
+
+    /// Removes a saved connection (the server refuses the one in use).
+    pub fn delete_connection(&self, id: &str) -> Result<(), String> {
+        self.post(
+            "/api/workbench/connection",
+            &serde_json::json!({ "operation": "delete", "id": id, "confirm": true }),
         )
         .map(|_| ())
     }
@@ -566,6 +606,8 @@ pub struct Prefs {
     pub values: std::collections::BTreeMap<String, Value>,
     pub mcp: Vec<(String, String)>,
     pub skills: Vec<(String, String)>,
+    /// The models the subagent model picker offers.
+    pub subagent_models: Vec<String>,
     pub version: String,
     pub config_path: String,
 }
@@ -597,6 +639,15 @@ pub fn parse_prefs(body: &Value) -> Prefs {
             .unwrap_or_default(),
         mcp: pairs("mcp", "name", "target"),
         skills: pairs("skills", "name", "description"),
+        subagent_models: body
+            .get("subagent_models")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|m| m.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
         version: body
             .get("version")
             .and_then(Value::as_str)
@@ -670,8 +721,10 @@ pub fn parse_effort(body: &Value) -> EffortInfo {
 pub struct Conn {
     pub id: String,
     pub name: String,
+    pub provider: String,
     pub model: String,
     pub base: String,
+    pub user_agent: String,
     pub active: bool,
 }
 
@@ -698,8 +751,10 @@ pub fn parse_connections(body: &Value) -> Vec<Conn> {
                             .and_then(Value::as_str)
                             .unwrap_or(&id)
                             .to_string(),
+                        provider: text("provider"),
                         model: text("model"),
                         base: text("api_base"),
+                        user_agent: text("user_agent"),
                         active: id == active,
                         id,
                     })
@@ -1241,6 +1296,7 @@ mod tests {
             "values": {"web_theme": "dark", "notify": null, "subagents_enabled": false},
             "mcp": [{"name": "docs", "target": "npx -y docs"}, {"target": "x"}],
             "skills": [{"name": "review", "description": "Reviews code"}],
+            "subagent_models": ["a/b", 3, "c"],
             "version": "1.2.3",
             "paths": {"config": "C:\\Users\\a\\.freehand\\config.json"}
         }));
@@ -1248,6 +1304,7 @@ mod tests {
         assert_eq!(p.values["notify"], Value::Null);
         assert_eq!(p.mcp, vec![("docs".to_string(), "npx -y docs".to_string())]);
         assert_eq!(p.skills[0].0, "review");
+        assert_eq!(p.subagent_models, vec!["a/b".to_string(), "c".to_string()]);
         assert_eq!(p.version, "1.2.3");
         assert!(p.config_path.ends_with("config.json"));
         assert_eq!(parse_prefs(&json!({})), Prefs::default());
@@ -1269,7 +1326,7 @@ mod tests {
         let conns = parse_connections(&json!({
             "active": "b",
             "items": [
-                {"id": "a", "name": "A", "config": {"model": "m1", "api_base": "http://x/v1"}},
+                {"id": "a", "name": "A", "config": {"model": "m1", "api_base": "http://x/v1", "provider": "openai-chat", "user_agent": "ua"}},
                 {"id": "b", "name": "openpangu", "config": {"model": "codearts/openpangu-2.1-pro"}},
                 {"name": "no id"}
             ]
@@ -1277,6 +1334,8 @@ mod tests {
         assert_eq!(conns.len(), 2);
         assert!(!conns[0].active && conns[1].active);
         assert_eq!(conns[0].base, "http://x/v1");
+        assert_eq!(conns[0].provider, "openai-chat");
+        assert_eq!(conns[0].user_agent, "ua");
         assert_eq!(conns[1].model, "codearts/openpangu-2.1-pro");
         let list = parse_models(&json!({"models": ["a", 3, "b"], "current": "b"}));
         assert_eq!(list.models, vec!["a", "b"]);

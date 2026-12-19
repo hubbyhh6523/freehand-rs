@@ -70,6 +70,14 @@ struct Settings {
     credentials: Vec<Credential>,
     /// The service whose API key is being typed.
     key_for: Option<String>,
+    /// The add-skill form is open.
+    skill_form: bool,
+    /// The saved connection whose Delete button was pressed once.
+    confirm_conn: Option<String>,
+    /// The saved connection the custom form is editing.
+    editing_conn: Option<String>,
+    /// The skill whose Remove button was pressed once.
+    confirm_skill: Option<String>,
     message: Option<String>,
 }
 
@@ -119,6 +127,10 @@ struct Root {
     /// Tool calls (by place in the chat) whose output is shown in full.
     expanded_tools: std::collections::HashSet<usize>,
     search_input: Entity<TextInput>,
+    skill_name: Entity<TextInput>,
+    skill_text: Entity<TextInput>,
+    /// The trash entry whose permanent-delete button was pressed once.
+    confirm_purge: Option<String>,
     /// Search results for the text in the search box; None when the box is empty.
     search: Option<Vec<backend::Hit>>,
     search_gen: u64,
@@ -150,6 +162,9 @@ impl Root {
         })
         .detach();
         let search_input = cx.new(|cx| TextInput::new("Search sessions", cx));
+        let skill_name = cx.new(|cx| TextInput::field("Skill name, e.g. review", false, cx));
+        let skill_text =
+            cx.new(|cx| TextInput::area("SKILL.md text (frontmatter and instructions)", cx));
         let custom_name = cx.new(|cx| TextInput::field("Name, e.g. My gateway", false, cx));
         let custom_base = cx.new(|cx| TextInput::field("Address, e.g. https://host/v1", false, cx));
         let custom_model = cx.new(|cx| TextInput::field("Model ID, e.g. gpt-4o", false, cx));
@@ -165,6 +180,12 @@ impl Root {
         for field in [&mcp_name, &mcp_target, &mcp_pairs] {
             cx.subscribe_in(field, window, |this, _, _: &Submitted, _, cx| this.add_mcp(cx))
                 .detach();
+        }
+        for field in [&skill_name, &skill_text] {
+            cx.subscribe_in(field, window, |this, _, _: &Submitted, window, cx| {
+                this.add_skill(window, cx)
+            })
+            .detach();
         }
         for field in [
             &custom_name,
@@ -281,6 +302,9 @@ impl Root {
             session_menu: false,
             expanded_tools: std::collections::HashSet::new(),
             search_input,
+            skill_name,
+            skill_text,
+            confirm_purge: None,
             search: None,
             search_gen: 0,
             bounds_gen: 0,
@@ -1026,6 +1050,10 @@ impl Root {
             anthropic: false,
             credentials: Vec::new(),
             key_for: None,
+            skill_form: false,
+            confirm_conn: None,
+            editing_conn: None,
+            confirm_skill: None,
             message: None,
         });
         self.reload_credentials(cx);
@@ -1209,13 +1237,22 @@ impl Root {
         } else {
             "openai-chat"
         };
+        let editing = settings.editing_conn.clone();
         settings.message = Some("Saving...".into());
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    backend.save_connection(&name, provider, &base, &model, &key, &user_agent)
+                    backend.save_connection(
+                        editing.as_deref(),
+                        &name,
+                        provider,
+                        &base,
+                        &model,
+                        &key,
+                        &user_agent,
+                    )
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -1227,6 +1264,7 @@ impl Root {
                     });
                     if saved {
                         settings.custom = false;
+                        settings.editing_conn = None;
                     }
                 }
                 if saved {
@@ -1242,6 +1280,154 @@ impl Root {
                     }
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn delete_connection(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(settings) = self.settings.as_mut() else {
+            return;
+        };
+        if settings.confirm_conn.as_deref() != Some(id.as_str()) {
+            settings.confirm_conn = Some(id);
+            cx.notify();
+            return;
+        }
+        settings.confirm_conn = None;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.delete_connection(&id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let (Err(message), Some(settings)) = (result, this.settings.as_mut()) {
+                    settings.message = Some(message);
+                }
+                this.reload_credentials(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the model service form on a saved connection, its fields filled in.
+    fn edit_connection(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conn) = self
+            .settings
+            .as_ref()
+            .and_then(|s| s.connections.iter().find(|c| c.id == id).cloned())
+        else {
+            return;
+        };
+        if let Some(settings) = self.settings.as_mut() {
+            settings.custom = true;
+            settings.editing_conn = Some(id);
+            settings.anthropic = conn.provider == "anthropic";
+            settings.confirm_conn = None;
+        }
+        self.custom_name.update(cx, |f, cx| f.set_text(&conn.name, window, cx));
+        self.custom_base.update(cx, |f, cx| f.set_text(&conn.base, window, cx));
+        self.custom_model.update(cx, |f, cx| f.set_text(&conn.model, window, cx));
+        self.custom_agent.update(cx, |f, cx| f.set_text(&conn.user_agent, window, cx));
+        self.custom_key.update(cx, |f, cx| f.set_text("", window, cx));
+        let handle = self.custom_name.read(cx).focus_handle_clone();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn add_skill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let name = self.skill_name.read(cx).text();
+        let text = self.skill_text.read(cx).text();
+        if name.is_empty() || text.is_empty() {
+            if let Some(settings) = self.settings.as_mut() {
+                settings.message = Some("Give the skill a name and its text.".into());
+            }
+            cx.notify();
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.save_skill(&name, &text) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let saved = result.is_ok();
+                if let Some(settings) = this.settings.as_mut() {
+                    settings.message = Some(match result {
+                        Ok(()) => "Skill saved.".to_string(),
+                        Err(message) => message,
+                    });
+                    if saved {
+                        settings.skill_form = false;
+                    }
+                }
+                if saved {
+                    this.reload_credentials(cx);
+                    this.skill_name.update(cx, |f, cx| f.set_text("", window, cx));
+                    this.skill_text.update(cx, |f, cx| f.set_text("", window, cx));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn remove_skill(&mut self, name: String, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(settings) = self.settings.as_mut() else {
+            return;
+        };
+        if settings.confirm_skill.as_deref() != Some(name.as_str()) {
+            settings.confirm_skill = Some(name);
+            cx.notify();
+            return;
+        }
+        settings.confirm_skill = None;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.remove_skill(&name) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let (Err(message), Some(settings)) = (result, this.settings.as_mut()) {
+                    settings.message = Some(message);
+                }
+                this.reload_credentials(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn purge_session(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        if self.confirm_purge.as_deref() != Some(id.as_str()) {
+            self.confirm_purge = Some(id);
+            cx.notify();
+            return;
+        }
+        self.confirm_purge = None;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.purge(&id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(message) = result {
+                    this.notice = Some(message);
+                }
+                this.show_trash(cx);
             });
         })
         .detach();
@@ -1527,7 +1713,63 @@ impl Root {
             ))
             .child(choice_row("Progress updates", "progress_updates", on_off(true), cx))
             .child(choice_row("Suggest a next question", "next_question", on_off(false), cx))
-            .child(choice_row("Subagents", "subagents_enabled", on_off(true), cx));
+            .child(choice_row("Subagents", "subagents_enabled", on_off(true), cx))
+            .child(choice_row(
+                "Subagent max total",
+                "subagent_max_total",
+                vec![
+                    ("Default", serde_json::Value::Null),
+                    ("2", json!(2)),
+                    ("4", json!(4)),
+                    ("8", json!(8)),
+                    ("16", json!(16)),
+                ],
+                cx,
+            ))
+            .child(choice_row(
+                "Subagent max concurrent",
+                "subagent_max_concurrent",
+                vec![
+                    ("Default", serde_json::Value::Null),
+                    ("2", json!(2)),
+                    ("4", json!(4)),
+                    ("8", json!(8)),
+                ],
+                cx,
+            ));
+        let sub_now = current("subagent_model");
+        let mut sub_buttons = div().flex().flex_wrap().gap_1();
+        let default_lit = !sub_now.as_str().is_some_and(|m| !m.is_empty());
+        sub_buttons = sub_buttons.child(
+            button_text(("subagent_model", 0usize), "Default".to_string())
+                .bg(if default_lit { rgb(0x0e639c) } else { rgb(0x37373d) })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_pref("subagent_model", serde_json::Value::Null, cx)
+                })),
+        );
+        for (index, model) in prefs.subagent_models.iter().enumerate() {
+            let lit = sub_now.as_str() == Some(model.as_str());
+            let set = json!(model);
+            sub_buttons = sub_buttons.child(
+                button_text(("subagent_model", index + 1), short_model(model))
+                    .bg(if lit { rgb(0x0e639c) } else { rgb(0x37373d) })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_pref("subagent_model", set.clone(), cx)
+                    })),
+            );
+        }
+        page = page.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .p_3()
+                .rounded_md()
+                .bg(rgb(0x252526))
+                .child(div().text_sm().child("Subagent model"))
+                .child(sub_buttons),
+        );
         page = page.child(
             div()
                 .mt_2()
@@ -1589,27 +1831,115 @@ impl Root {
                             .child(div().child(name.clone()))
                             .child(div().text_xs().text_color(rgb(0x7a7a7a)).child(target.clone())),
                     )
-                    .child(button(("mcp-del", index), "Remove").on_click(cx.listener(
-                        move |this, _, _, cx| this.remove_mcp(gone.clone(), cx),
-                    ))),
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(button(("mcp-edit", index), "Edit").on_click({
+                                let (edit_name, edit_target) = (name.clone(), target.clone());
+                                cx.listener(move |this, _, window, cx| {
+                                    if let Some(s) = this.settings.as_mut() {
+                                        s.mcp_form = true;
+                                    }
+                                    this.mcp_name.update(cx, |f, cx| {
+                                        f.set_text(&edit_name, window, cx)
+                                    });
+                                    this.mcp_target.update(cx, |f, cx| {
+                                        f.set_text(&edit_target, window, cx)
+                                    });
+                                    this.mcp_pairs.update(cx, |f, cx| {
+                                        f.set_text("", window, cx)
+                                    });
+                                    let handle = this.mcp_name.read(cx).focus_handle_clone();
+                                    window.focus(&handle, cx);
+                                    cx.notify();
+                                })
+                            }))
+                            .child(button(("mcp-del", index), "Remove").on_click(cx.listener(
+                                move |this, _, _, cx| this.remove_mcp(gone.clone(), cx),
+                            ))),
+                    ),
             );
         }
         page = page.child(
-            div().mt_2().text_sm().text_color(rgb(0x9d9d9d)).child(format!(
-                "Skills ({}) - folders with a SKILL.md under ~/.freehand/skills",
-                prefs.skills.len()
-            )),
+            div()
+                .mt_2()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(div().text_sm().text_color(rgb(0x9d9d9d)).child(format!(
+                    "Skills ({}) - folders with a SKILL.md under ~/.freehand/skills",
+                    prefs.skills.len()
+                )))
+                .child(
+                    button(
+                        "skill-open",
+                        if settings.skill_form { "Close form" } else { "Add skill" },
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(s) = this.settings.as_mut() {
+                            s.skill_form = !s.skill_form;
+                        }
+                        let handle = this.skill_name.read(cx).focus_handle_clone();
+                        window.focus(&handle, cx);
+                        cx.notify();
+                    })),
+                ),
         );
-        for (name, description) in &prefs.skills {
+        if settings.skill_form {
+            let field = |input: &Entity<TextInput>| {
+                div().px_3().py_2().rounded_md().bg(rgb(0x1e1e1e)).child(input.clone())
+            };
             page = page.child(
                 div()
                     .flex()
                     .flex_col()
+                    .gap_2()
                     .p_3()
                     .rounded_md()
                     .bg(rgb(0x252526))
-                    .child(div().child(name.clone()))
-                    .child(div().text_xs().text_color(rgb(0x7a7a7a)).child(description.clone())),
+                    .child(field(&self.skill_name))
+                    .child(field(&self.skill_text))
+                    .child(button("skill-save", "Save").on_click(
+                        cx.listener(|this, _, window, cx| this.add_skill(window, cx)),
+                    )),
+            );
+        }
+        for (index, (name, description)) in prefs.skills.iter().enumerate() {
+            let gone = name.clone();
+            let sure = settings.confirm_skill.as_deref() == Some(name.as_str());
+            page = page.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(0x252526))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(div().child(name.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x7a7a7a))
+                                    .child(description.clone()),
+                            ),
+                    )
+                    .child(
+                        button(
+                            ("skill-del", index),
+                            if sure { "Click again to remove" } else { "Remove" },
+                        )
+                        .bg(if sure { rgb(0x8a2f2f) } else { rgb(0x37373d) })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_skill(gone.clone(), cx)
+                        })),
+                    ),
             );
         }
         page.child(
@@ -1704,7 +2034,11 @@ impl Root {
                     .p_3()
                     .rounded_md()
                     .bg(rgb(0x252526))
-                    .child(div().text_sm().child("Custom model service"))
+                    .child(div().text_sm().child(if settings.editing_conn.is_some() {
+                        "Edit model service"
+                    } else {
+                        "Custom model service"
+                    }))
                     .child(field(&self.custom_name))
                     .child(field(&self.custom_base))
                     .child(field(&self.custom_model))
@@ -1737,6 +2071,7 @@ impl Root {
                                 |this, _, _, cx| {
                                     if let Some(s) = this.settings.as_mut() {
                                         s.custom = false;
+                                        s.editing_conn = None;
                                     }
                                     cx.notify();
                                 },
@@ -1748,6 +2083,16 @@ impl Root {
                 cx.listener(|this, _, window, cx| {
                     if let Some(s) = this.settings.as_mut() {
                         s.custom = true;
+                        s.editing_conn = None;
+                    }
+                    for field in [
+                        &this.custom_name,
+                        &this.custom_base,
+                        &this.custom_model,
+                        &this.custom_key,
+                        &this.custom_agent,
+                    ] {
+                        field.update(cx, |f, cx| f.set_text("", window, cx));
                     }
                     let handle = this.custom_name.read(cx).focus_handle_clone();
                     window.focus(&handle, cx);
@@ -1868,12 +2213,34 @@ impl Root {
                         }))
                         .child(div().text_xs().text_color(rgb(0x7a7a7a)).child(detail)),
                 );
+            let edit_id = conn.id.clone();
+            let del_id = conn.id.clone();
+            let sure = settings.confirm_conn.as_deref() == Some(conn.id.as_str());
+            let mut actions = div().flex().flex_wrap().gap_2();
             if !conn.active {
-                row = row.child(button(("use-conn", index), "Use").on_click(cx.listener(
-                    move |this, _, _, cx| this.use_connection(use_id.clone(), use_name.clone(), cx),
-                )));
+                actions = actions
+                    .child(button(("use-conn", index), "Use").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.use_connection(use_id.clone(), use_name.clone(), cx)
+                        },
+                    )))
+                    .child(
+                        button(
+                            ("del-conn", index),
+                            if sure { "Click again" } else { "Delete" },
+                        )
+                        .bg(if sure { rgb(0x8a2f2f) } else { rgb(0x37373d) })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.delete_connection(del_id.clone(), cx)
+                        })),
+                    );
             }
-            page = page.child(row);
+            actions = actions.child(button(("edit-conn", index), "Edit").on_click(
+                cx.listener(move |this, _, window, cx| {
+                    this.edit_connection(edit_id.clone(), window, cx)
+                }),
+            ));
+            page = page.child(row.child(actions));
         }
         for (index, credential) in settings.credentials.iter().enumerate() {
             let id = credential.id.clone();
@@ -1980,6 +2347,7 @@ impl Root {
         };
         let active = self.selected.as_deref() == Some(session.id.as_str());
         let id = session.id.clone();
+        let menu_id = session.id.clone();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
@@ -2001,6 +2369,15 @@ impl Root {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open(id.clone(), cx);
             }))
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, _, _, cx| {
+                    this.open(menu_id.clone(), cx);
+                    this.session_menu = true;
+                    this.confirm_delete = false;
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -2144,6 +2521,8 @@ impl Root {
                     Some(Ok(rows)) => {
                         for (index, item) in rows.iter().enumerate() {
                             let id = item.id.clone();
+                            let purge_id = item.id.clone();
+                            let sure = self.confirm_purge.as_deref() == Some(item.id.as_str());
                             list = list.child(
                                 div()
                                     .flex()
@@ -2168,11 +2547,27 @@ impl Root {
                                                 item.title.clone()
                                             }),
                                     )
-                                    .child(button(("restore", index), "Restore").on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.restore_session(id.clone(), cx)
-                                        }),
-                                    )),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .child(button(("restore", index), "Restore").on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.restore_session(id.clone(), cx)
+                                                }),
+                                            ))
+                                            .child(
+                                                button(
+                                                    ("purge", index),
+                                                    if sure { "Click again" } else { "Delete forever" },
+                                                )
+                                                .bg(if sure { rgb(0x8a2f2f) } else { rgb(0x37373d) })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.purge_session(purge_id.clone(), cx)
+                                                })),
+                                            ),
+                                    ),
                             );
                         }
                     }
