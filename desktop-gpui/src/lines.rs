@@ -54,6 +54,7 @@ pub fn down(text: &str, offset: usize) -> usize {
 }
 
 /// How many lines the text has (an empty text has one).
+#[cfg(test)]
 pub fn count(text: &str) -> usize {
     text.matches('\n').count() + 1
 }

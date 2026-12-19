@@ -133,7 +133,7 @@ struct Root {
 impl Root {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
-            TextInput::message("Message freehand (Enter to send, Shift+Enter for a new line)", cx)
+            TextInput::message("Message freehand...", cx)
         });
         let key_input = cx.new(|cx| TextInput::secret("Paste the API key, then press Enter", cx));
         cx.subscribe(&key_input, |this, _, event: &Submitted, cx| {
@@ -2942,7 +2942,7 @@ fn markdown_view(key: usize, source: &str) -> gpui::Div {
                 .gap_2()
                 .pl(px(14.0 * depth as f32))
                 .child(div().flex_none().text_color(rgb(0x9d9d9d)).child(marker))
-                .child(div().flex_1().child(inline_text(id, &body))),
+                .child(div().flex_1().min_w_0().child(inline_text(id, &body))),
             markdown::Block::Quote(q) => div()
                 .pl_3()
                 .border_l_2()

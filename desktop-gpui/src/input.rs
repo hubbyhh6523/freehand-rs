@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use gpui::{
-    actions, div, fill, point, prelude::*, px, relative, rgb, size, App, Bounds, ClipboardItem,
+    actions, div, fill, AvailableSpace, point, prelude::*, px, relative, rgb, size, App, Bounds, ClipboardItem,
     Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
     FocusHandle,
     Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -618,17 +618,48 @@ impl gpui::Element for TextElement {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let input = self.input.read(cx);
-        // A guess from the text's own line count, before wrapping is known: enough that a
-        // paragraph pasted in shows its lines, and the box does not jump on every key.
-        let rows = if input.multiline {
-            lines::count(&input.content).clamp(1, MAX_ROWS)
-        } else {
-            1
-        };
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        style.size.height = (window.line_height() * rows).into();
-        (window.request_layout(style, [], cx), ())
+        if !input.multiline {
+            style.size.height = window.line_height().into();
+            return (window.request_layout(style, [], cx), ());
+        }
+        // Height follows the wrapped row count, measured at the width layout offers.
+        let text: SharedString = if input.content.is_empty() {
+            input.placeholder.clone()
+        } else {
+            input.content.clone()
+        };
+        let text_style = window.text_style();
+        let font_size = text_style.font_size.to_pixels(window.rem_size());
+        let line_height = window.line_height();
+        let run = TextRun {
+            len: text.len(),
+            font: text_style.font(),
+            color: text_style.color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let layout = window.request_measured_layout(style, move |known, available, window, _cx| {
+            let width = known.width.unwrap_or(match available.width {
+                AvailableSpace::Definite(w) => w,
+                _ => px(10_000.),
+            });
+            let rows = window
+                .text_system()
+                .shape_text(text.clone(), font_size, &[run.clone()], Some(width), None)
+                .map(|shaped| {
+                    shaped
+                        .iter()
+                        .map(|line| (line.size(line_height).height / line_height).round() as usize)
+                        .sum::<usize>()
+                })
+                .unwrap_or(1)
+                .clamp(1, MAX_ROWS);
+            size(width, line_height * rows)
+        });
+        (layout, ())
     }
 
     fn prepaint(
