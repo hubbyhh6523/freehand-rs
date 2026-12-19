@@ -646,8 +646,9 @@ fn norm_path(p: &str) -> String {
     let trimmed = swapped.trim_end_matches('\\');
     let bytes = trimmed.as_bytes();
     if bytes.len() >= 3 && bytes[0] == b'\\' && bytes[1].is_ascii_alphabetic() && bytes[2] == b'\\' {
-        let mut out = String::with_capacity(trimmed.len());
+        let mut out = String::with_capacity(trimmed.len() + 1);
         out.push(bytes[1] as char);
+        out.push(':');
         out.push_str(&trimmed[2..]);
         return out.to_lowercase();
     }
