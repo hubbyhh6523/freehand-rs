@@ -1151,7 +1151,7 @@ pub fn parse_projects(state: &Value) -> Vec<Project> {
                 .collect()
         })
         .unwrap_or_default();
-    let loose = parse_sessions(state.get("sessions"));
+    let loose = parse_sessions(state.pointer("/no_project/sessions"));
     if !loose.is_empty() {
         out.push(Project {
             name: "No project".to_string(),
@@ -1505,7 +1505,8 @@ mod tests {
                 {"id": "s1", "title": "Hello", "busy": true, "pinned": false},
                 {"title": "no id is skipped"}
             ]}],
-            "sessions": [{"id": "s2", "title": ""}]
+            "no_project": {"sessions": [{"id": "s2", "title": ""}]},
+            "sessions": [{"id": "s1", "title": "the cwd project's own list"}]
         });
         let projects = parse_projects(&state);
         assert_eq!(projects.len(), 2);
