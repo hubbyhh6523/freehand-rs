@@ -38,6 +38,7 @@ impl Unseen {
         was.then_some(Flash::Stop)
     }
 
+    #[cfg(test)]
     pub fn count(&self) -> u32 {
         self.turns
     }

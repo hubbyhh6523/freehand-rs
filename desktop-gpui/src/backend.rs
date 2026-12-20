@@ -146,7 +146,9 @@ impl Backend {
         let found = Self::saved().filter(|b| b.base != self.base || b.token != self.token);
         match found {
             Some(b) if b.get("/api/ping").is_ok() => Some(b),
-            _ => start_server().ok().filter(|b| b.base != self.base || b.token != self.token),
+            _ => start_server()
+                .ok()
+                .filter(|b| b.base != self.base || b.token != self.token),
         }
     }
 
@@ -191,12 +193,46 @@ impl Backend {
         Ok(parse_history(&self.get(&format!("/api/sessions/{id}"))?))
     }
 
+    /// Fetches one of a session's stored pictures.
+    pub fn image(&self, id: &str, name: &str) -> Result<Vec<u8>, String> {
+        let path = format!("/api/sessions/{id}/images/{name}");
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(15)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut response = agent
+            .get(format!("{}{}", self.base, path))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .call()
+            .map_err(|e| format!("GET {path}: {e}"))?;
+        if response.status().as_u16() != 200 {
+            return Err(format!("GET {path}: HTTP {}", response.status().as_u16()));
+        }
+        response
+            .body_mut()
+            .read_to_vec()
+            .map_err(|e| format!("GET {path}: {e}"))
+    }
+
     /// `mode` is "steer" (into the running turn) or "queue" (a turn of its own, after it).
-    pub fn send_mode(&self, id: &str, text: &str, mode: &str) -> Result<String, String> {
-        let body = self.post(
-            &format!("/api/sessions/{id}/message"),
-            &serde_json::json!({ "text": text, "mode": mode }),
-        )?;
+    pub fn send_mode(
+        &self,
+        id: &str,
+        text: &str,
+        images: &[OutgoingImage],
+        mode: &str,
+    ) -> Result<String, String> {
+        let mut payload = serde_json::json!({ "text": text, "mode": mode });
+        if !images.is_empty() {
+            payload["images"] = Value::Array(
+                images
+                    .iter()
+                    .map(|image| serde_json::json!({ "name": image.name, "data": image.data }))
+                    .collect(),
+            );
+        }
+        let body = self.post(&format!("/api/sessions/{id}/message"), &payload)?;
         Ok(body
             .get("result")
             .and_then(Value::as_str)
@@ -205,8 +241,11 @@ impl Backend {
     }
 
     pub fn interrupt(&self, id: &str) -> Result<(), String> {
-        self.post(&format!("/api/sessions/{id}/interrupt"), &serde_json::json!({}))
-            .map(|_| ())
+        self.post(
+            &format!("/api/sessions/{id}/interrupt"),
+            &serde_json::json!({}),
+        )
+        .map(|_| ())
     }
 
     pub fn rename(&self, id: &str, title: &str) -> Result<(), String> {
@@ -228,8 +267,11 @@ impl Backend {
 
     /// The server moves the session to its trash folder; it does not erase it.
     pub fn delete(&self, id: &str) -> Result<(), String> {
-        self.post(&format!("/api/sessions/{id}/delete"), &serde_json::json!({}))
-            .map(|_| ())
+        self.post(
+            &format!("/api/sessions/{id}/delete"),
+            &serde_json::json!({}),
+        )
+        .map(|_| ())
     }
 
     /// A project's archived sessions, which the list leaves out.
@@ -257,11 +299,8 @@ impl Backend {
     }
 
     pub fn restore(&self, id: &str) -> Result<(), String> {
-        self.post(
-            "/api/workbench/restore",
-            &serde_json::json!({ "id": id }),
-        )
-        .map(|_| ())
+        self.post("/api/workbench/restore", &serde_json::json!({ "id": id }))
+            .map(|_| ())
     }
 
     /// Erases a session from the trash for good; the server asks for its id as the confirmation.
@@ -415,6 +454,7 @@ impl Backend {
     /// its config (sign-in, key variable, tiers) is kept. An empty `key` keeps the saved key
     /// unless `clear_key` asks for it to go. It becomes the default for new sessions only if it
     /// already was.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_connection(
         &self,
         conn: &Conn,
@@ -442,7 +482,9 @@ impl Backend {
     }
 
     pub fn session_models(&self, id: &str) -> Result<ModelList, String> {
-        Ok(parse_models(&self.get(&format!("/api/sessions/{id}/models"))?))
+        Ok(parse_models(
+            &self.get(&format!("/api/sessions/{id}/models"))?,
+        ))
     }
 
     pub fn set_model(&self, id: &str, model: &str) -> Result<(), String> {
@@ -454,7 +496,9 @@ impl Backend {
     }
 
     pub fn effort(&self, id: &str) -> Result<EffortInfo, String> {
-        Ok(parse_effort(&self.get(&format!("/api/sessions/{id}/state"))?))
+        Ok(parse_effort(
+            &self.get(&format!("/api/sessions/{id}/state"))?,
+        ))
     }
 
     pub fn set_effort(&self, id: &str, effort: &str) -> Result<(), String> {
@@ -645,7 +689,8 @@ fn norm_path(p: &str) -> String {
     let swapped = p.replace('/', "\\");
     let trimmed = swapped.trim_end_matches('\\');
     let bytes = trimmed.as_bytes();
-    if bytes.len() >= 3 && bytes[0] == b'\\' && bytes[1].is_ascii_alphabetic() && bytes[2] == b'\\' {
+    if bytes.len() >= 3 && bytes[0] == b'\\' && bytes[1].is_ascii_alphabetic() && bytes[2] == b'\\'
+    {
         let mut out = String::with_capacity(trimmed.len() + 1);
         out.push(bytes[1] as char);
         out.push(':');
@@ -715,11 +760,18 @@ pub fn parse_prefs(body: &Value) -> Prefs {
                 rows.iter()
                     .filter_map(|row| {
                         let text = |key: &str| {
-                            row.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
+                            row.get(key)
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string()
                         };
                         let name = row.get("name")?.as_str()?.to_string();
                         let removable = removable_skill(&name, &text("path"), &home());
-                        Some(Skill { name, description: text("description"), removable })
+                        Some(Skill {
+                            name,
+                            description: text("description"),
+                            removable,
+                        })
                     })
                     .collect()
             })
@@ -873,7 +925,10 @@ pub fn edit_body(
 }
 
 pub fn parse_connections(body: &Value) -> Vec<Conn> {
-    let active = body.get("active").and_then(Value::as_str).unwrap_or_default();
+    let active = body
+        .get("active")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     body.get("items")
         .and_then(Value::as_array)
         .map(|items| {
@@ -1003,13 +1058,24 @@ fn refusal_text(status: u16, body: &Value) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// The turn state at connect time: whether the session is busy now.
-    Hello { busy: bool },
+    Hello {
+        busy: bool,
+    },
     User(String),
     Text(String),
     Reasoning(String),
-    ToolStart { name: String, command: String },
-    ToolEnd { output: String, ok: bool, status: String },
-    Idle { problem: Option<String> },
+    ToolStart {
+        name: String,
+        command: String,
+    },
+    ToolEnd {
+        output: String,
+        ok: bool,
+        status: String,
+    },
+    Idle {
+        problem: Option<String>,
+    },
 }
 
 pub fn parse_event(line: &str) -> Option<Event> {
@@ -1085,11 +1151,25 @@ pub struct Entry {
     /// with the output after it).
     pub text: String,
     pub tool: Option<ToolInfo>,
+    /// Stored file names of pictures the message carried, in display order.
+    pub pictures: Vec<String>,
+}
+
+/// One picture sent with a message: its file name and base64 of its bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutgoingImage {
+    pub name: String,
+    pub data: String,
 }
 
 impl Entry {
     pub fn plain(kind: Kind, text: String) -> Entry {
-        Entry { kind, text, tool: None }
+        Entry {
+            kind,
+            text,
+            tool: None,
+            pictures: Vec::new(),
+        }
     }
 
     pub fn tool_started(name: String, command: String) -> Entry {
@@ -1103,6 +1183,7 @@ impl Entry {
                 ok: true,
                 ..Default::default()
             }),
+            pictures: Vec::new(),
         }
     }
 
@@ -1161,7 +1242,23 @@ pub fn parse_history(body: &Value) -> Vec<Entry> {
                         "interrupt" => (Kind::Note, "Interrupted".to_string()),
                         _ => return None,
                     };
-                    (!text.is_empty()).then_some(Entry::plain(kind, text))
+                    let pictures: Vec<String> = e
+                        .get("pictures")
+                        .and_then(Value::as_array)
+                        .map(|names| {
+                            names
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if text.is_empty() && pictures.is_empty() {
+                        return None;
+                    }
+                    let mut entry = Entry::plain(kind, text);
+                    entry.pictures = pictures;
+                    Some(entry)
                 })
                 .collect()
         })
@@ -1432,7 +1529,13 @@ mod tests {
     #[test]
     fn trash_and_encoding() {
         let items = parse_trash(&json!({"items": [{"id": "s1", "title": "Old"}, {"title": "x"}]}));
-        assert_eq!(items, vec![TrashItem { id: "s1".into(), title: "Old".into() }]);
+        assert_eq!(
+            items,
+            vec![TrashItem {
+                id: "s1".into(),
+                title: "Old".into()
+            }]
+        );
         assert_eq!(encode("C:\\a b"), "C%3A%5Ca%20b");
         assert_eq!(encode("a-b_c.d~e"), "a-b_c.d~e");
         assert_eq!(encode("中"), "%E4%B8%AD");
@@ -1461,7 +1564,8 @@ mod tests {
 
     #[test]
     fn effort_is_read_from_the_state() {
-        let flat = parse_effort(&json!({"reasoning_effort": "medium", "efforts": ["low", "medium", 5]}));
+        let flat =
+            parse_effort(&json!({"reasoning_effort": "medium", "efforts": ["low", "medium", 5]}));
         assert_eq!(flat.current, "medium");
         assert_eq!(flat.offered, vec!["low", "medium"]);
         let nested = parse_effort(&json!({"state": {"reasoning_effort": "high", "efforts": []}}));
@@ -1514,7 +1618,10 @@ mod tests {
         assert_eq!(body["name"], json!("A2"));
         assert_eq!(body["config"]["auth"], json!("api_key"));
         assert_eq!(body["config"]["service_tier"], json!("flex"));
-        assert_eq!(body["config"]["api_key_env"], json!("FREEHAND_CONNECTION_A_API_KEY"));
+        assert_eq!(
+            body["config"]["api_key_env"],
+            json!("FREEHAND_CONNECTION_A_API_KEY")
+        );
         assert_eq!(body["config"]["api_base"], json!("http://y/v1"));
         assert_eq!(body["config"]["model"], json!("m2"));
         assert!(body["config"].get("user_agent").is_none());
@@ -1558,14 +1665,19 @@ mod tests {
         // the front matter names it differently from its folder
         assert!(!removable_skill("code-review", own, home));
         // a project's skill
-        assert!(!removable_skill("review", "C:\\app\\.agents\\skills\\review\\SKILL.md", home));
+        assert!(!removable_skill(
+            "review",
+            "C:\\app\\.agents\\skills\\review\\SKILL.md",
+            home
+        ));
         assert!(!removable_skill("review", "", home));
     }
 
     #[test]
     fn state_file_gives_base_without_query() {
-        let b = backend_from_state(&json!({"url": "http://127.0.0.1:5000/?token=abc", "token": "t"}))
-            .unwrap();
+        let b =
+            backend_from_state(&json!({"url": "http://127.0.0.1:5000/?token=abc", "token": "t"}))
+                .unwrap();
         assert_eq!(b.base, "http://127.0.0.1:5000");
         assert_eq!(b.token, "t");
         assert!(backend_from_state(&json!({"url": "", "token": "t"})).is_none());
@@ -1603,7 +1715,8 @@ mod tests {
 
     #[test]
     fn refusals_name_the_trust_question() {
-        let body = json!({"error": "Do you trust the files in this folder?", "code": "needs_trust"});
+        let body =
+            json!({"error": "Do you trust the files in this folder?", "code": "needs_trust"});
         assert!(refusal_text(409, &body).starts_with("needs_trust:"));
         assert_eq!(refusal_text(500, &json!({"error": "boom"})), "boom");
         assert_eq!(refusal_text(502, &json!({})), "request refused (HTTP 502)");
@@ -1611,8 +1724,9 @@ mod tests {
 
     #[test]
     fn seen_events_carry_their_place_and_whether_the_gap_was_replayed() {
-        let hello = parse_seen(r#"data: {"type":"hello","state":{"busy":false},"resumed":true,"seq":7}"#)
-            .unwrap();
+        let hello =
+            parse_seen(r#"data: {"type":"hello","state":{"busy":false},"resumed":true,"seq":7}"#)
+                .unwrap();
         assert_eq!(hello.seq, Some(7));
         assert_eq!(hello.resumed, Some(true));
         let text = parse_seen(r#"data: {"type":"text","delta":"x","seq":8}"#).unwrap();
@@ -1674,8 +1788,10 @@ mod tests {
 
     #[test]
     fn copilot_steps_are_read() {
-        let asked = parse_copilot(&json!({"consent": "C:\\x\\copilot", "url": null, "code": null,
-                                          "done": false, "error": null}));
+        let asked = parse_copilot(
+            &json!({"consent": "C:\\x\\copilot", "url": null, "code": null,
+                                          "done": false, "error": null}),
+        );
         assert_eq!(asked.consent.as_deref(), Some("C:\\x\\copilot"));
         assert!(asked.url.is_none() && asked.code.is_none() && !asked.done);
         let running = parse_copilot(&json!({"url": "https://github.com/login/device",
@@ -1725,6 +1841,23 @@ mod tests {
     }
 
     #[test]
+    fn history_user_messages_carry_their_pictures() {
+        let body = json!({"history": [
+            {"type": "user", "text": "look", "pictures": ["0001.png", "0002.jpg"]},
+            {"type": "user", "text": "", "pictures": ["0003.png"]},
+            {"type": "user", "text": "plain", "pictures": []},
+            {"type": "assistant", "text": "ok"}
+        ]});
+        let h = parse_history(&body);
+        assert_eq!(h.len(), 4);
+        assert_eq!(h[0].pictures, vec!["0001.png", "0002.jpg"]);
+        assert_eq!(h[1].text, "");
+        assert_eq!(h[1].pictures, vec!["0003.png"]);
+        assert!(h[2].pictures.is_empty());
+        assert!(h[3].pictures.is_empty());
+    }
+
+    #[test]
     fn history_tools_carry_their_result() {
         let body = json!({"history": [
             {"type": "tool", "name": "bash", "args": {"command": "make"}, "done": true,
@@ -1762,9 +1895,18 @@ mod tests {
             {"name": "app", "path": "C:\\app", "count": 1, "sessions": [{"id": "old"}]}
         ]});
         let fresh = vec![
-            Fresh { id: "new".into(), folder: "C:\\app".into() },
-            Fresh { id: "old".into(), folder: "C:\\app".into() },
-            Fresh { id: "lost".into(), folder: "C:\\gone".into() },
+            Fresh {
+                id: "new".into(),
+                folder: "C:\\app".into(),
+            },
+            Fresh {
+                id: "old".into(),
+                folder: "C:\\app".into(),
+            },
+            Fresh {
+                id: "lost".into(),
+                folder: "C:\\gone".into(),
+            },
         ];
         let mut projects = parse_projects(&state);
         let caught_up = merge_fresh(&mut projects, &fresh);

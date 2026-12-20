@@ -7,19 +7,31 @@ mod lines;
 mod markdown;
 mod winstate;
 
-use backend::{Backend, Credential, Entry, Event, Kind, Project};
+use backend::{Backend, Credential, Entry, Event, Kind, OutgoingImage, Project};
 use gpui::{
     div, prelude::*, px, rgb, size, App, Bounds, Context, Entity, FontStyle, FontWeight,
-    HighlightStyle, KeyBinding, ScrollHandle, SharedString, StyledText, UnderlineStyle, Window, WindowBounds,
-    WindowOptions,
+    HighlightStyle, KeyBinding, ScrollHandle, SharedString, StyledText, UnderlineStyle, Window,
+    WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
 use input::{Submitted, TextInput};
+use std::cell::RefCell;
+use std::ops::Range;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-gpui::actions!(root, [NewSession, FocusSearch, OpenAccounts, StopTurn]);
+gpui::actions!(
+    root,
+    [
+        NewSession,
+        FocusSearch,
+        OpenAccounts,
+        StopTurn,
+        CopySelection
+    ]
+);
 
 enum Load {
     Loading,
@@ -83,6 +95,54 @@ struct Settings {
     message: Option<String>,
 }
 
+/// An image picked for the next message.
+struct Attachment {
+    /// The file's name, sent along with the message.
+    name: String,
+    /// Base64 of the file's bytes, the form the server takes.
+    data: String,
+    /// The local file, for the preview.
+    path: std::path::PathBuf,
+}
+
+/// A message sent from this window whose user event has not come back yet. Its pictures
+/// show from the local files until a history read carries the stored ones.
+struct PendingSend {
+    id: u64,
+    session: String,
+    text: String,
+    images: Vec<Attachment>,
+}
+
+/// The largest picture the server accepts: 4 MB.
+const MAX_IMAGE_BYTES: usize = 4_000_000;
+/// The most pictures one message takes.
+const MAX_IMAGES: usize = 8;
+
+/// A piece of chat text that can be selected with the mouse, in document order.
+#[derive(Clone)]
+struct TextBlock {
+    entry: usize,
+    block: usize,
+    text: String,
+    layout: gpui::TextLayout,
+}
+
+/// A place in the chat text: the entry, the block inside it, and a UTF-8 byte offset.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BlockPos {
+    entry: usize,
+    block: usize,
+    offset: usize,
+}
+
+/// A selection in the chat text, from where the drag started to where it is now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TextSelection {
+    anchor: BlockPos,
+    focus: BlockPos,
+}
+
 struct Root {
     load: Load,
     backend: Option<Backend>,
@@ -103,6 +163,9 @@ struct Root {
     settings: Option<Settings>,
     models: ModelState,
     model_menu: bool,
+    /// When a menu was closed by a press outside it: the release of that same press also lands
+    /// on the toggle chip, which must not open the menu again.
+    menu_dismissed: Option<std::time::Instant>,
     effort: backend::EffortInfo,
     effort_menu: bool,
     key_input: Entity<TextInput>,
@@ -130,11 +193,30 @@ struct Root {
     row_menu: Option<(String, gpui::Point<gpui::Pixels>)>,
     /// Tool calls (by place in the chat) whose output is shown in full.
     expanded_tools: std::collections::HashSet<usize>,
+    /// Pictures picked for the message being written.
+    attachments: Vec<Attachment>,
+    /// Sent messages whose pictures are not in the history yet.
+    pending_sent: Vec<PendingSend>,
+    /// Numbers sends, so a failed one takes its own pictures back.
+    send_gen: u64,
+    /// Stored pictures copied to local files for display: (session, picture name) -> file.
+    pictures: std::collections::HashMap<(String, String), std::path::PathBuf>,
+    /// Pictures being fetched now.
+    pictures_loading: std::collections::HashSet<(String, String)>,
     search_input: Entity<TextInput>,
     skill_name: Entity<TextInput>,
     skill_text: Entity<TextInput>,
     /// The trash entry whose permanent-delete button was pressed once.
     confirm_purge: Option<String>,
+    /// A mouse selection in the conversation, and whether the mouse is dragging it.
+    selection: Option<TextSelection>,
+    selecting: bool,
+    /// Where the selectable text blocks were laid out this frame; rebuilt every render.
+    text_blocks: Rc<RefCell<Vec<TextBlock>>>,
+    /// Focus for the conversation while text is selected, so Ctrl+C reaches Root.
+    chat_focus: gpui::FocusHandle,
+    /// A weak handle to this view, used by the window-level mouse listeners.
+    weak_self: gpui::WeakEntity<Root>,
     /// Search results for the text in the search box; None when the box is empty.
     search: Option<Vec<backend::Hit>>,
     search_gen: u64,
@@ -148,9 +230,7 @@ struct Root {
 
 impl Root {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| {
-            TextInput::message("Message freehand...", cx)
-        });
+        let input = cx.new(|cx| TextInput::message("Message freehand...", cx));
         let key_input = cx.new(|cx| TextInput::secret("Paste the API key, then press Enter", cx));
         cx.subscribe(&key_input, |this, _, event: &Submitted, cx| {
             this.save_key(event.0.clone(), cx);
@@ -165,7 +245,28 @@ impl Root {
             this.rename(event.0.clone(), cx);
         })
         .detach();
+        cx.subscribe_in(
+            &rename_input,
+            window,
+            |this, _, _: &input::Cancelled, window, cx| {
+                this.renaming = false;
+                let handle = this.input.read(cx).focus_handle_clone();
+                window.focus(&handle, cx);
+                cx.notify();
+            },
+        )
+        .detach();
         let search_input = cx.new(|cx| TextInput::new("Search sessions", cx));
+        cx.subscribe_in(
+            &search_input,
+            window,
+            |this, _, _: &input::Cancelled, window, cx| {
+                this.search_input
+                    .update(cx, |input, cx| input.set_text("", window, cx));
+                cx.notify();
+            },
+        )
+        .detach();
         let skill_name = cx.new(|cx| TextInput::field("Skill name, e.g. review", false, cx));
         let skill_text =
             cx.new(|cx| TextInput::area(
@@ -176,16 +277,46 @@ impl Root {
         let custom_base = cx.new(|cx| TextInput::field("Address, e.g. https://host/v1", false, cx));
         let custom_model = cx.new(|cx| TextInput::field("Model ID, e.g. gpt-4o", false, cx));
         let custom_key = cx.new(|cx| TextInput::field("API key (leave empty if none)", true, cx));
-        let custom_agent =
-            cx.new(|cx| TextInput::field("User-Agent (optional, default freehand/<version>)", false, cx));
+        let custom_agent = cx.new(|cx| {
+            TextInput::field(
+                "User-Agent (optional, default freehand/<version>)",
+                false,
+                cx,
+            )
+        });
         let mcp_name = cx.new(|cx| TextInput::field("Name, e.g. docs", false, cx));
         let mcp_target =
             cx.new(|cx| TextInput::field("Command (npx -y pkg) or https:// address", false, cx));
         let mcp_pairs = cx.new(|cx| {
-            TextInput::field("Env or headers, NAME=VALUE (optional; may hold a key)", true, cx)
+            TextInput::field(
+                "Env or headers, NAME=VALUE (optional; may hold a key)",
+                true,
+                cx,
+            )
         });
         for field in [&mcp_name, &mcp_target, &mcp_pairs] {
-            cx.subscribe_in(field, window, |this, _, _: &Submitted, _, cx| this.add_mcp(cx))
+            cx.subscribe_in(field, window, |this, _, _: &Submitted, _, cx| {
+                this.add_mcp(cx)
+            })
+            .detach();
+        }
+        // Fields without a cancel of their own keep Esc behaving the way Root always
+        // did: close the panel, or stop the turn.
+        for field in [
+            &input,
+            &key_input,
+            &skill_name,
+            &skill_text,
+            &custom_name,
+            &custom_base,
+            &custom_model,
+            &custom_key,
+            &custom_agent,
+            &mcp_name,
+            &mcp_target,
+            &mcp_pairs,
+        ] {
+            cx.subscribe(field, |this, _, _: &input::Cancelled, cx| this.dismiss(cx))
                 .detach();
         }
         for field in [&skill_name, &skill_text] {
@@ -273,6 +404,8 @@ impl Root {
             });
         })
         .detach();
+        let chat_focus = cx.focus_handle();
+        let weak_self = cx.weak_entity();
         Root {
             load: Load::Loading,
             backend: None,
@@ -288,6 +421,7 @@ impl Root {
             settings: None,
             models: ModelState::Loading,
             model_menu: false,
+            menu_dismissed: None,
             effort: backend::EffortInfo::default(),
             effort_menu: false,
             key_input,
@@ -309,6 +443,11 @@ impl Root {
             session_menu: false,
             row_menu: None,
             expanded_tools: std::collections::HashSet::new(),
+            attachments: Vec::new(),
+            pending_sent: Vec::new(),
+            send_gen: 0,
+            pictures: std::collections::HashMap::new(),
+            pictures_loading: std::collections::HashSet::new(),
             search_input,
             skill_name,
             skill_text,
@@ -318,6 +457,11 @@ impl Root {
             bounds_gen: 0,
             unseen: attention::Unseen::default(),
             turn_done: false,
+            selection: None,
+            selecting: false,
+            text_blocks: Rc::new(RefCell::new(Vec::new())),
+            chat_focus,
+            weak_self,
         }
     }
 
@@ -396,6 +540,8 @@ impl Root {
             self.selected = None;
             self.chat = Chat::None;
             self.busy = false;
+            self.selection = None;
+            self.selecting = false;
             self.stream_gen += 1; // stops following the stream of the removed session
         }
         self.fresh.retain(|f| f.id != id);
@@ -427,7 +573,10 @@ impl Root {
                 .spawn(async move { backend.archived(asked.as_deref()) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let SideView::Archived { path: now, rows, .. } = &mut this.side_view {
+                if let SideView::Archived {
+                    path: now, rows, ..
+                } = &mut this.side_view
+                {
                     if *now == path {
                         *rows = Some(result);
                         cx.notify();
@@ -465,7 +614,13 @@ impl Root {
         cx.notify();
     }
 
-    fn unarchive(&mut self, id: String, project: String, path: Option<String>, cx: &mut Context<Self>) {
+    fn unarchive(
+        &mut self,
+        id: String,
+        project: String,
+        path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(backend) = self.backend.clone() else {
             return;
         };
@@ -605,8 +760,12 @@ impl Root {
         self.session_menu = false;
         self.row_menu = None;
         self.expanded_tools.clear();
+        self.attachments.clear();
+        self.pending_sent.clear();
         self.notice = None;
         self.stream_gen += 1;
+        self.selection = None;
+        self.selecting = false;
         let generation = self.stream_gen;
         cx.notify();
         self.load_models(id.clone(), cx);
@@ -615,9 +774,10 @@ impl Root {
             let id = id.clone();
             cx.spawn(async move |this, cx| {
                 let wanted = id.clone();
+                let asked = wanted.clone();
                 let result = cx
                     .background_executor()
-                    .spawn(async move { backend.history(&wanted) })
+                    .spawn(async move { backend.history(&asked) })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     if this.stream_gen != generation {
@@ -627,6 +787,13 @@ impl Root {
                         Ok(entries) => Chat::Ready(entries),
                         Err(message) => Chat::Failed(message),
                     };
+                    if let Chat::Ready(entries) = &this.chat {
+                        let names: Vec<String> = entries
+                            .iter()
+                            .flat_map(|entry| entry.pictures.iter().cloned())
+                            .collect();
+                        this.fetch_pictures(&wanted, names, cx);
+                    }
                     this.scroll.scroll_to_bottom();
                     cx.notify();
                 });
@@ -745,8 +912,9 @@ impl Root {
                         }
                         if reload {
                             this.reload_history(generation, cx);
+                        } else {
+                            this.scroll.scroll_to_bottom();
                         }
-                        this.scroll.scroll_to_bottom();
                         cx.notify();
                         if finished {
                             this.turn_done = true;
@@ -767,22 +935,41 @@ impl Root {
     }
 
     /// Reads the whole history again, for when events were missed that cannot be replayed.
+    /// Someone who had scrolled up keeps looking at what they were reading; someone at the
+    /// bottom stays at the bottom.
     fn reload_history(&mut self, generation: u64, cx: &mut Context<Self>) {
         let (Some(backend), Some(id)) = (self.backend.clone(), self.selected.clone()) else {
             return;
         };
+        let follow = self.at_bottom();
+        let offset = self.scroll.offset();
         cx.spawn(async move |this, cx| {
+            let asked = id.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { backend.history(&id) })
+                .spawn(async move { backend.history(&asked) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.stream_gen != generation {
                     return;
                 }
                 if let Ok(entries) = result {
+                    this.pending_sent.retain(|send| send.session != id);
                     this.chat = Chat::Ready(entries);
-                    this.scroll.scroll_to_bottom();
+                    this.selection = None;
+                    this.selecting = false;
+                    if let Chat::Ready(entries) = &this.chat {
+                        let names: Vec<String> = entries
+                            .iter()
+                            .flat_map(|entry| entry.pictures.iter().cloned())
+                            .collect();
+                        this.fetch_pictures(&id, names, cx);
+                    }
+                    if follow {
+                        this.scroll.scroll_to_bottom();
+                    } else {
+                        this.scroll.set_offset(offset);
+                    }
                     cx.notify();
                 }
             });
@@ -790,34 +977,64 @@ impl Root {
         .detach();
     }
 
+    /// Whether the conversation is scrolled to (or within a few pixels of) its bottom.
+    fn at_bottom(&self) -> bool {
+        let offset = self.scroll.offset().y;
+        let max = self.scroll.max_offset().y;
+        -offset >= max - px(8.0)
+    }
+
     /// Returns true when the turn finished.
     fn apply(&mut self, event: Event) -> bool {
         let Chat::Ready(entries) = &mut self.chat else {
             return matches!(event, Event::Idle { .. });
         };
-        let append = |entries: &mut Vec<Entry>, kind: Kind, delta: String| {
-            match entries.last_mut() {
-                Some(last) if last.kind == kind => last.text.push_str(&delta),
-                _ => entries.push(Entry::plain(kind, delta)),
-            }
+        let append = |entries: &mut Vec<Entry>, kind: Kind, delta: String| match entries.last_mut()
+        {
+            Some(last) if last.kind == kind => last.text.push_str(&delta),
+            _ => entries.push(Entry::plain(kind, delta)),
         };
         match event {
             Event::Hello { busy } => self.busy = busy,
             Event::User(text) => {
-                if entries.last().map(|e| (e.kind, e.text.as_str())) != Some((Kind::User, &text)) {
-                    entries.push(Entry::plain(Kind::User, text));
+                // A live user event carries no picture names; the ones sent from
+                // this window show straight from their local files.
+                let found = self.selected.clone().and_then(|session| {
+                    let wanted = if text.trim().is_empty() {
+                        "(see the image)"
+                    } else {
+                        text.trim()
+                    };
+                    self.pending_sent
+                        .iter()
+                        .position(|send| send.session == session && send.text == wanted)
+                });
+                let duplicate = entries.last().map(|e| (e.kind, e.text.as_str()))
+                    == Some((Kind::User, text.as_str()));
+                if !duplicate || found.is_some() {
+                    let mut entry = Entry::plain(Kind::User, text.clone());
+                    if let (Some(pos), Some(session)) = (found, self.selected.clone()) {
+                        let pending = self.pending_sent.remove(pos);
+                        for (i, image) in pending.images.into_iter().enumerate() {
+                            let name = format!("sent-{}-{i}", pending.id);
+                            self.pictures
+                                .insert((session.clone(), name.clone()), image.path);
+                            entry.pictures.push(name);
+                        }
+                    }
+                    entries.push(entry);
                 }
                 self.busy = true;
             }
             Event::Text(delta) => append(entries, Kind::Assistant, delta),
             Event::Reasoning(delta) => append(entries, Kind::Thought, delta),
-            Event::ToolStart { name, command } => {
-                entries.push(Entry::tool_started(name, command))
-            }
+            Event::ToolStart { name, command } => entries.push(Entry::tool_started(name, command)),
             Event::ToolEnd { output, ok, status } => {
-                if let Some(last) = entries.iter_mut().rev().find(|e| {
-                    e.tool.as_ref().is_some_and(|t| !t.done)
-                }) {
+                if let Some(last) = entries
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.tool.as_ref().is_some_and(|t| !t.done))
+                {
                     last.tool_ended(&output, ok, status);
                 }
             }
@@ -839,10 +1056,11 @@ impl Root {
     /// Sends the message box's text to run after the current turn, as a turn of its own.
     fn queue_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).text();
-        if text.is_empty() {
+        if text.trim().is_empty() && self.attachments.is_empty() {
             return;
         }
-        self.input.update(cx, |input, cx| input.set_text("", window, cx));
+        self.input
+            .update(cx, |input, cx| input.set_text("", window, cx));
         self.send_as(text, "queue", cx);
     }
 
@@ -852,21 +1070,178 @@ impl Root {
             cx.notify();
             return;
         };
+        if text.trim().is_empty() && self.attachments.is_empty() {
+            return;
+        }
+        let images: Vec<OutgoingImage> = self
+            .attachments
+            .iter()
+            .map(|image| OutgoingImage {
+                name: image.name.clone(),
+                data: image.data.clone(),
+            })
+            .collect();
+        let shown = std::mem::take(&mut self.attachments);
+        self.send_gen += 1;
+        let send_id = self.send_gen;
+        if !shown.is_empty() {
+            self.pending_sent.push(PendingSend {
+                id: send_id,
+                session: id.clone(),
+                text: if text.trim().is_empty() {
+                    "(see the image)".to_string()
+                } else {
+                    text.trim().to_string()
+                },
+                images: shown,
+            });
+        }
         self.notice = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { backend.send_mode(&id, &text, mode) })
+                .spawn(async move { backend.send_mode(&id, &text, &images, mode) })
                 .await;
             if let Err(message) = result {
                 let _ = this.update(cx, |this, cx| {
                     this.notice = Some(message);
+                    // The message was not taken: its pictures go back to the box.
+                    if let Some(pos) = this.pending_sent.iter().position(|send| send.id == send_id)
+                    {
+                        let pending = this.pending_sent.remove(pos);
+                        if this.selected.as_deref() == Some(pending.session.as_str()) {
+                            let mut restored = pending.images;
+                            restored.append(&mut this.attachments);
+                            this.attachments = restored;
+                        }
+                    }
                     cx.notify();
                 });
             }
         })
         .detach();
+    }
+
+    /// Opens the file picker and puts the chosen pictures into the message being written.
+    fn attach_images(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Choose images".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut loaded = Vec::new();
+                    let mut problems = Vec::new();
+                    for path in paths {
+                        let name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "image".to_string());
+                        let extension = path
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .map(|ext| ext.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if !matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+                            problems.push(format!("{name} is not a PNG, JPEG, GIF or WebP image."));
+                            continue;
+                        }
+                        match std::fs::read(&path) {
+                            Ok(bytes) if bytes.len() > MAX_IMAGE_BYTES => {
+                                problems.push(format!("{name} is larger than 4 MB."));
+                            }
+                            Ok(bytes) => {
+                                if !picture_matches(&extension, &bytes) {
+                                    problems.push(format!(
+                                        "{name} does not look like a {} image.",
+                                        extension.to_uppercase()
+                                    ));
+                                } else {
+                                    loaded.push((name, base64_encode(&bytes), path));
+                                }
+                            }
+                            Err(error) => problems.push(format!("{name}: {error}")),
+                        }
+                    }
+                    (loaded, problems)
+                })
+                .await;
+            let (loaded, mut problems) = loaded;
+            let _ = this.update(cx, |this, cx| {
+                for (name, data, path) in loaded {
+                    if this.attachments.len() >= MAX_IMAGES {
+                        problems.push(format!("A message can carry at most {MAX_IMAGES} images."));
+                        break;
+                    }
+                    this.attachments.push(Attachment { name, data, path });
+                }
+                if !problems.is_empty() {
+                    this.notice = Some(problems.join("\n"));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Copies a session's stored pictures to local files so the renderer can show them.
+    fn fetch_pictures(&mut self, session: &str, names: Vec<String>, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        for name in names {
+            if !safe_picture_name(&name) {
+                continue;
+            }
+            let key = (session.to_string(), name.clone());
+            if self.pictures.contains_key(&key) || !self.pictures_loading.insert(key.clone()) {
+                continue;
+            }
+            let backend = backend.clone();
+            let session = session.to_string();
+            cx.spawn(async move |this, cx| {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let bytes = backend.image(&session, &name)?;
+                        let folder = std::env::temp_dir()
+                            .join("freehand-desktop-pictures")
+                            .join(&session);
+                        std::fs::create_dir_all(&folder)
+                            .map_err(|error| format!("pictures folder: {error}"))?;
+                        let path = folder.join(&name);
+                        let partial = folder.join(format!("{name}.part"));
+                        std::fs::write(&partial, &bytes)
+                            .map_err(|error| format!("picture {name}: {error}"))?;
+                        // On Windows rename does not replace an existing file; a picture
+                        // fetched in an earlier run may still be there.
+                        if path.exists() {
+                            std::fs::remove_file(&path)
+                                .map_err(|error| format!("picture {name}: {error}"))?;
+                        }
+                        std::fs::rename(&partial, &path)
+                            .map_err(|error| format!("picture {name}: {error}"))?;
+                        Ok::<_, String>(path)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.pictures_loading.remove(&key);
+                    if let Ok(path) = loaded {
+                        this.pictures.insert(key, path);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     /// The folder for a new session: the open session's project, else the first one with a path.
@@ -881,6 +1256,28 @@ impl Root {
                 .and_then(|p| p.path.clone())
         });
         of_selected.or_else(|| projects.iter().find_map(|p| p.path.clone()))
+    }
+
+    fn dismiss(&mut self, cx: &mut Context<Self>) {
+        if self.settings.is_some() {
+            self.settings = None;
+            cx.notify();
+        } else if self.row_menu.is_some()
+            || self.session_menu
+            || self.model_menu
+            || self.effort_menu
+            || self.renaming
+        {
+            self.row_menu = None;
+            self.session_menu = false;
+            self.model_menu = false;
+            self.effort_menu = false;
+            self.renaming = false;
+            self.confirm_delete = false;
+            cx.notify();
+        } else {
+            self.interrupt(cx);
+        }
     }
 
     fn interrupt(&mut self, cx: &mut Context<Self>) {
@@ -1166,7 +1563,8 @@ impl Root {
         let pairs = self.mcp_pairs.read(cx).text();
         if name.is_empty() || target.is_empty() {
             if let Some(settings) = self.settings.as_mut() {
-                settings.message = Some("Give the server a name and its command or address.".into());
+                settings.message =
+                    Some("Give the server a name and its command or address.".into());
             }
             cx.notify();
             return;
@@ -1277,8 +1675,10 @@ impl Root {
             .and_then(|id| settings.connections.iter().find(|c| &c.id == id))
             .cloned()
             .map(|mut conn| {
-                conn.config
-                    .insert("provider".into(), serde_json::Value::String(provider.into()));
+                conn.config.insert(
+                    "provider".into(),
+                    serde_json::Value::String(provider.into()),
+                );
                 conn
             });
         if settings.editing_conn.is_some() && editing.is_none() {
@@ -1307,8 +1707,14 @@ impl Root {
                             &user_agent,
                             clear_key,
                         ),
-                        None => backend
-                            .save_connection(&name, provider, &base, &model, &key, &user_agent),
+                        None => backend.save_connection(
+                            &name,
+                            provider,
+                            &base,
+                            &model,
+                            &key,
+                            &user_agent,
+                        ),
                     }
                 })
                 .await;
@@ -1389,10 +1795,14 @@ impl Root {
             settings.confirm_conn = None;
             settings.clear_key = false;
         }
-        self.custom_name.update(cx, |f, cx| f.set_text(&conn.name, window, cx));
-        self.custom_base.update(cx, |f, cx| f.set_text(&conn.base, window, cx));
-        self.custom_model.update(cx, |f, cx| f.set_text(&conn.model, window, cx));
-        self.custom_agent.update(cx, |f, cx| f.set_text(&conn.user_agent, window, cx));
+        self.custom_name
+            .update(cx, |f, cx| f.set_text(&conn.name, window, cx));
+        self.custom_base
+            .update(cx, |f, cx| f.set_text(&conn.base, window, cx));
+        self.custom_model
+            .update(cx, |f, cx| f.set_text(&conn.model, window, cx));
+        self.custom_agent
+            .update(cx, |f, cx| f.set_text(&conn.user_agent, window, cx));
         self.custom_key.update(cx, |f, cx| {
             f.set_text("", window, cx);
             f.set_placeholder("API key (leave empty to keep the saved one)", cx);
@@ -1433,8 +1843,10 @@ impl Root {
                 }
                 if saved {
                     this.reload_credentials(cx);
-                    this.skill_name.update(cx, |f, cx| f.set_text("", window, cx));
-                    this.skill_text.update(cx, |f, cx| f.set_text("", window, cx));
+                    this.skill_name
+                        .update(cx, |f, cx| f.set_text("", window, cx));
+                    this.skill_text
+                        .update(cx, |f, cx| f.set_text("", window, cx));
                 }
                 cx.notify();
             });
@@ -1657,9 +2069,7 @@ impl Root {
                     let _ = this.update(cx, |this, cx| this.reload_credentials(cx));
                     return;
                 }
-                cx.background_executor()
-                    .timer(Duration::from_secs(3))
-                    .await;
+                cx.background_executor().timer(Duration::from_secs(3)).await;
                 let poll = poll.clone();
                 if let Ok(next) = cx
                     .background_executor()
@@ -1707,13 +2117,23 @@ impl Root {
         .detach();
     }
 
-    fn prefs_view(&self, page: gpui::Stateful<gpui::Div>, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn prefs_view(
+        &self,
+        page: gpui::Stateful<gpui::Div>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let Some(settings) = &self.settings else {
             return page;
         };
         let mut page = page;
         let prefs = &settings.prefs;
-        let current = |key: &str| prefs.values.get(key).cloned().unwrap_or(serde_json::Value::Null);
+        let current = |key: &str| {
+            prefs
+                .values
+                .get(key)
+                .cloned()
+                .unwrap_or(serde_json::Value::Null)
+        };
         // One row per knob: a label and a button per choice, the current one lit.
         let choice_row = |label: &'static str,
                           key: &'static str,
@@ -1727,9 +2147,9 @@ impl Root {
                 buttons = buttons.child(
                     button_text((key, index), name.to_string())
                         .bg(if lit { rgb(0x0e639c) } else { rgb(0x37373d) })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_pref(key, set.clone(), cx)
-                        })),
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.set_pref(key, set.clone(), cx)),
+                        ),
                 );
             }
             div()
@@ -1746,7 +2166,14 @@ impl Root {
         use serde_json::json;
         let on_off = |default_on: bool| {
             vec![
-                (if default_on { "Default (on)" } else { "Default (off)" }, serde_json::Value::Null),
+                (
+                    if default_on {
+                        "Default (on)"
+                    } else {
+                        "Default (off)"
+                    },
+                    serde_json::Value::Null,
+                ),
                 ("On", json!(true)),
                 ("Off", json!(false)),
             ]
@@ -1774,9 +2201,24 @@ impl Root {
                 ],
                 cx,
             ))
-            .child(choice_row("Progress updates", "progress_updates", on_off(true), cx))
-            .child(choice_row("Suggest a next question", "next_question", on_off(false), cx))
-            .child(choice_row("Subagents", "subagents_enabled", on_off(true), cx))
+            .child(choice_row(
+                "Progress updates",
+                "progress_updates",
+                on_off(true),
+                cx,
+            ))
+            .child(choice_row(
+                "Suggest a next question",
+                "next_question",
+                on_off(false),
+                cx,
+            ))
+            .child(choice_row(
+                "Subagents",
+                "subagents_enabled",
+                on_off(true),
+                cx,
+            ))
             .child(choice_row(
                 "Subagent max total",
                 "subagent_max_total",
@@ -1816,7 +2258,11 @@ impl Root {
         let default_lit = !sub_now.as_str().is_some_and(|m| !m.is_empty());
         sub_buttons = sub_buttons.child(
             button_text(("subagent_model", 0usize), "Default".to_string())
-                .bg(if default_lit { rgb(0x0e639c) } else { rgb(0x37373d) })
+                .bg(if default_lit {
+                    rgb(0x0e639c)
+                } else {
+                    rgb(0x37373d)
+                })
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.set_pref("subagent_model", serde_json::Value::Null, cx)
                 })),
@@ -1850,22 +2296,39 @@ impl Root {
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(div().text_sm().text_color(rgb(0x9d9d9d)).child("MCP servers"))
                 .child(
-                    button("mcp-open", if settings.mcp_form { "Close form" } else { "Add MCP server" })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if let Some(s) = this.settings.as_mut() {
-                                s.mcp_form = !s.mcp_form;
-                            }
-                            let handle = this.mcp_name.read(cx).focus_handle_clone();
-                            window.focus(&handle, cx);
-                            cx.notify();
-                        })),
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0x9d9d9d))
+                        .child("MCP servers"),
+                )
+                .child(
+                    button(
+                        "mcp-open",
+                        if settings.mcp_form {
+                            "Close form"
+                        } else {
+                            "Add MCP server"
+                        },
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(s) = this.settings.as_mut() {
+                            s.mcp_form = !s.mcp_form;
+                        }
+                        let handle = this.mcp_name.read(cx).focus_handle_clone();
+                        window.focus(&handle, cx);
+                        cx.notify();
+                    })),
                 ),
         );
         if settings.mcp_form {
             let field = |input: &Entity<TextInput>| {
-                div().px_3().py_2().rounded_md().bg(rgb(0x1e1e1e)).child(input.clone())
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(0x1e1e1e))
+                    .child(input.clone())
             };
             page = page.child(
                 div()
@@ -1878,13 +2341,19 @@ impl Root {
                     .child(field(&self.mcp_name))
                     .child(field(&self.mcp_target))
                     .child(field(&self.mcp_pairs))
-                    .child(button("mcp-save", "Save").on_click(cx.listener(
-                        |this, _, _, cx| this.add_mcp(cx),
-                    ))),
+                    .child(
+                        button("mcp-save", "Save")
+                            .on_click(cx.listener(|this, _, _, cx| this.add_mcp(cx))),
+                    ),
             );
         }
         if prefs.mcp.is_empty() && !settings.mcp_form {
-            page = page.child(div().text_xs().text_color(rgb(0x6e6e6e)).child("None configured."));
+            page = page.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x6e6e6e))
+                    .child("None configured."),
+            );
         }
         for (index, (name, target)) in prefs.mcp.iter().enumerate() {
             let gone = name.clone();
@@ -1903,11 +2372,16 @@ impl Root {
                             .flex_col()
                             .min_w_0()
                             .child(div().child(name.clone()))
-                            .child(div().text_xs().text_color(rgb(0x7a7a7a)).child(target.clone())),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x7a7a7a))
+                                    .child(target.clone()),
+                            ),
                     )
-                    .child(button(("mcp-del", index), "Remove").on_click(cx.listener(
-                        move |this, _, _, cx| this.remove_mcp(gone.clone(), cx),
-                    ))),
+                    .child(button(("mcp-del", index), "Remove").on_click(
+                        cx.listener(move |this, _, _, cx| this.remove_mcp(gone.clone(), cx)),
+                    )),
             );
         }
         page = page.child(
@@ -1923,7 +2397,11 @@ impl Root {
                 .child(
                     button(
                         "skill-open",
-                        if settings.skill_form { "Close form" } else { "Add skill" },
+                        if settings.skill_form {
+                            "Close form"
+                        } else {
+                            "Add skill"
+                        },
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
                         if let Some(s) = this.settings.as_mut() {
@@ -1937,22 +2415,28 @@ impl Root {
         );
         if settings.skill_form {
             let field = |input: &Entity<TextInput>| {
-                div().px_3().py_2().rounded_md().bg(rgb(0x1e1e1e)).child(input.clone())
-            };
-            page = page.child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
+                    .px_3()
+                    .py_2()
                     .rounded_md()
-                    .bg(rgb(0x252526))
-                    .child(field(&self.skill_name))
-                    .child(field(&self.skill_text))
-                    .child(button("skill-save", "Save").on_click(
-                        cx.listener(|this, _, window, cx| this.add_skill(window, cx)),
-                    )),
-            );
+                    .bg(rgb(0x1e1e1e))
+                    .child(input.clone())
+            };
+            page =
+                page.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .rounded_md()
+                        .bg(rgb(0x252526))
+                        .child(field(&self.skill_name))
+                        .child(field(&self.skill_text))
+                        .child(button("skill-save", "Save").on_click(
+                            cx.listener(|this, _, window, cx| this.add_skill(window, cx)),
+                        )),
+                );
         }
         for (index, skill) in prefs.skills.iter().enumerate() {
             let (name, description) = (&skill.name, &skill.description);
@@ -1961,7 +2445,11 @@ impl Root {
             let remove = skill.removable.then(|| {
                 button(
                     ("skill-del", index),
-                    if sure { "Click again to remove" } else { "Remove" },
+                    if sure {
+                        "Click again to remove"
+                    } else {
+                        "Remove"
+                    },
                 )
                 .bg(if sure { rgb(0x8a2f2f) } else { rgb(0x37373d) })
                 .on_click(cx.listener(move |this, _, _, cx| this.remove_skill(gone.clone(), cx)))
@@ -1996,7 +2484,10 @@ impl Root {
                 .mt_2()
                 .text_xs()
                 .text_color(rgb(0x6e6e6e))
-                .child(format!("freehand {} - {}", prefs.version, prefs.config_path)),
+                .child(format!(
+                    "freehand {} - {}",
+                    prefs.version, prefs.config_path
+                )),
         )
     }
 
@@ -2038,12 +2529,14 @@ impl Root {
                                         "Go to Preferences"
                                     },
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(s) = this.settings.as_mut() {
-                                        s.prefs_tab = !s.prefs_tab;
-                                    }
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        if let Some(s) = this.settings.as_mut() {
+                                            s.prefs_tab = !s.prefs_tab;
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .child(button("settings-close", "Close").on_click(cx.listener(
                                 |this, _, _, cx| {
@@ -2060,7 +2553,12 @@ impl Root {
                     .child("Sign in once; the terminal and this window share it."),
             );
         if let Some(message) = &settings.message {
-            page = page.child(div().text_sm().text_color(rgb(0xe5c07b)).child(message.clone()));
+            page = page.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0xe5c07b))
+                    .child(message.clone()),
+            );
         }
         if settings.prefs_tab {
             return self.prefs_view(page, cx);
@@ -2130,17 +2628,19 @@ impl Root {
                                         "Protocol: OpenAI compatible"
                                     },
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(s) = this.settings.as_mut() {
-                                        s.anthropic = !s.anthropic;
-                                    }
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        if let Some(s) = this.settings.as_mut() {
+                                            s.anthropic = !s.anthropic;
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .children(clear_key_button)
-                            .child(button("custom-save", "Save").on_click(cx.listener(
-                                |this, _, window, cx| this.save_custom(window, cx),
-                            )))
+                            .child(button("custom-save", "Save").on_click(
+                                cx.listener(|this, _, window, cx| this.save_custom(window, cx)),
+                            ))
                             .child(button("custom-cancel", "Cancel").on_click(cx.listener(
                                 |this, _, _, cx| {
                                     if let Some(s) = this.settings.as_mut() {
@@ -2170,8 +2670,9 @@ impl Root {
                     ] {
                         field.update(cx, |f, cx| f.set_text("", window, cx));
                     }
-                    this.custom_key
-                        .update(cx, |f, cx| f.set_placeholder("API key (leave empty if none)", cx));
+                    this.custom_key.update(cx, |f, cx| {
+                        f.set_placeholder("API key (leave empty if none)", cx)
+                    });
                     let handle = this.custom_name.read(cx).focus_handle_clone();
                     window.focus(&handle, cx);
                     cx.notify();
@@ -2272,7 +2773,7 @@ impl Root {
                 .copied()
                 .collect::<Vec<_>>()
                 .join(" - ");
-            let mut row = div()
+            let row = div()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -2358,19 +2859,20 @@ impl Root {
             let mut actions = div().flex().gap_2();
             if credential.present {
                 let out = id.clone();
-                actions = actions.child(
-                    button(("out", index), "Sign out").on_click(cx.listener(
-                        move |this, _, _, cx| this.sign_out(out.clone(), cx),
-                    )),
-                );
+                actions =
+                    actions.child(button(("out", index), "Sign out").on_click(
+                        cx.listener(move |this, _, _, cx| this.sign_out(out.clone(), cx)),
+                    ));
             } else if id == "chatgpt" {
-                actions = actions.child(button(("in", index), "Sign in").on_click(cx.listener(
-                    |this, _, _, cx| this.sign_in_chatgpt(cx),
-                )));
+                actions = actions.child(
+                    button(("in", index), "Sign in")
+                        .on_click(cx.listener(|this, _, _, cx| this.sign_in_chatgpt(cx))),
+                );
             } else if id == "copilot" {
-                actions = actions.child(button(("in", index), "Sign in").on_click(cx.listener(
-                    |this, _, _, cx| this.copilot_ask(cx),
-                )));
+                actions = actions.child(
+                    button(("in", index), "Sign in")
+                        .on_click(cx.listener(|this, _, _, cx| this.copilot_ask(cx))),
+                );
             } else {
                 let key_for = id.clone();
                 actions = actions.child(button(("key", index), "Add key").on_click(cx.listener(
@@ -2535,7 +3037,11 @@ impl Root {
             return self.sidebar_frame(list, cx);
         }
         match &self.side_view {
-            SideView::Archived { project, path, rows } => {
+            SideView::Archived {
+                project,
+                path,
+                rows,
+            } => {
                 let (name, folder) = (project.clone(), path.clone());
                 list = list.child(
                     div()
@@ -2547,9 +3053,10 @@ impl Root {
                                 .text_color(rgb(0xcccccc))
                                 .child(format!("Archived - {project}")),
                         )
-                        .child(button("archived-back", "Back").on_click(cx.listener(
-                            |this, _, _, cx| this.back_to_projects(cx),
-                        ))),
+                        .child(
+                            button("archived-back", "Back")
+                                .on_click(cx.listener(|this, _, _, cx| this.back_to_projects(cx))),
+                        ),
                 );
                 match rows {
                     None => {
@@ -2559,11 +3066,13 @@ impl Root {
                         list = list.child(div().text_color(rgb(0xf14c4c)).child(message.clone()));
                     }
                     Some(Ok(rows)) if rows.is_empty() => {
-                        list = list.child(div().text_color(rgb(0x9d9d9d)).child("Nothing archived."));
+                        list =
+                            list.child(div().text_color(rgb(0x9d9d9d)).child("Nothing archived."));
                     }
                     Some(Ok(rows)) => {
                         for (index, session) in rows.iter().enumerate() {
-                            let (id, name, folder) = (session.id.clone(), name.clone(), folder.clone());
+                            let (id, name, folder) =
+                                (session.id.clone(), name.clone(), folder.clone());
                             list = list.child(
                                 div()
                                     .flex()
@@ -2573,7 +3082,12 @@ impl Root {
                                     .child(self.session_row(session, None, cx).flex_1().min_w_0())
                                     .child(button(("unarchive", index), "Restore").on_click(
                                         cx.listener(move |this, _, _, cx| {
-                                            this.unarchive(id.clone(), name.clone(), folder.clone(), cx)
+                                            this.unarchive(
+                                                id.clone(),
+                                                name.clone(),
+                                                folder.clone(),
+                                                cx,
+                                            )
                                         }),
                                     )),
                             );
@@ -2589,9 +3103,10 @@ impl Root {
                         .items_center()
                         .justify_between()
                         .child(div().text_color(rgb(0xcccccc)).child("Deleted sessions"))
-                        .child(button("trash-back", "Back").on_click(cx.listener(
-                            |this, _, _, cx| this.back_to_projects(cx),
-                        ))),
+                        .child(
+                            button("trash-back", "Back")
+                                .on_click(cx.listener(|this, _, _, cx| this.back_to_projects(cx))),
+                        ),
                 );
                 match rows {
                     None => {
@@ -2601,7 +3116,8 @@ impl Root {
                         list = list.child(div().text_color(rgb(0xf14c4c)).child(message.clone()));
                     }
                     Some(Ok(rows)) if rows.is_empty() => {
-                        list = list.child(div().text_color(rgb(0x9d9d9d)).child("The trash is empty."));
+                        list = list
+                            .child(div().text_color(rgb(0x9d9d9d)).child("The trash is empty."));
                     }
                     Some(Ok(rows)) => {
                         for (index, item) in rows.iter().enumerate() {
@@ -2645,9 +3161,17 @@ impl Root {
                                             .child(
                                                 button(
                                                     ("purge", index),
-                                                    if sure { "Click again" } else { "Delete forever" },
+                                                    if sure {
+                                                        "Click again"
+                                                    } else {
+                                                        "Delete forever"
+                                                    },
                                                 )
-                                                .bg(if sure { rgb(0x8a2f2f) } else { rgb(0x37373d) })
+                                                .bg(if sure {
+                                                    rgb(0x8a2f2f)
+                                                } else {
+                                                    rgb(0x37373d)
+                                                })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.purge_session(purge_id.clone(), cx)
                                                 })),
@@ -2713,7 +3237,11 @@ impl Root {
                                     if folded { ">" } else { "v" },
                                     project.name,
                                     project.count,
-                                    if project.missing { " - folder missing" } else { "" },
+                                    if project.missing {
+                                        " - folder missing"
+                                    } else {
+                                        ""
+                                    },
                                 )),
                         );
                     if project.archived > 0 {
@@ -2756,7 +3284,9 @@ impl Root {
                                     .rounded_sm()
                                     .cursor_pointer()
                                     .text_color(rgb(0x7a7a7a))
-                                    .hover(|style| style.bg(rgb(0x5a2f2f)).text_color(rgb(0xffffff)))
+                                    .hover(|style| {
+                                        style.bg(rgb(0x5a2f2f)).text_color(rgb(0xffffff))
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.remove_project(path.clone(), cx)
                                     }))
@@ -2805,12 +3335,14 @@ impl Root {
                     .p_3()
                     .border_t_1()
                     .border_color(rgb(0x333333))
-                    .child(button("add-project", "Add project").on_click(cx.listener(
-                        |this, _, _, cx| this.add_project(cx),
-                    )))
-                    .child(button("open-settings", "Accounts").on_click(cx.listener(
-                        |this, _, _, cx| this.open_settings(cx),
-                    )))
+                    .child(
+                        button("add-project", "Add project")
+                            .on_click(cx.listener(|this, _, _, cx| this.add_project(cx))),
+                    )
+                    .child(
+                        button("open-settings", "Accounts")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                    )
                     .child(button("open-prefs", "Preferences").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.open_settings(cx);
@@ -2819,9 +3351,10 @@ impl Root {
                             }
                         },
                     )))
-                    .child(button("open-trash", "Deleted").on_click(cx.listener(
-                        |this, _, _, cx| this.show_trash(cx),
-                    ))),
+                    .child(
+                        button("open-trash", "Deleted")
+                            .on_click(cx.listener(|this, _, _, cx| this.show_trash(cx))),
+                    ),
             )
     }
 
@@ -2851,9 +3384,15 @@ impl Root {
             .border_color(rgb(0x333333));
         if self.renaming {
             return Some(
-                bar.child(div().flex_1().px_3().py_1().rounded_md().bg(rgb(0x1e1e1e)).child(
-                    self.rename_input.clone(),
-                ))
+                bar.child(
+                    div()
+                        .flex_1()
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(0x1e1e1e))
+                        .child(self.rename_input.clone()),
+                )
                 .child(button("rename-cancel", "Cancel").on_click(cx.listener(
                     |this, _, _, cx| {
                         this.renaming = false;
@@ -2878,13 +3417,13 @@ impl Root {
         );
         let rename_from = title;
         bar = bar.child(
-            button("more", if self.session_menu { "Close" } else { "..." }).on_click(
-                cx.listener(|this, _, _, cx| {
+            button("more", if self.session_menu { "Close" } else { "..." }).on_click(cx.listener(
+                |this, _, _, cx| {
                     this.session_menu = !this.session_menu;
                     this.confirm_delete = false;
                     cx.notify();
-                }),
-            ),
+                },
+            )),
         );
         if !self.session_menu {
             return Some(bar);
@@ -2937,14 +3476,21 @@ impl Root {
         )));
         let sure = self.confirm_delete;
         menu = menu.child(
-            button("delete", if sure { "Click again to delete" } else { "Delete" })
-                .bg(if sure { rgb(0x8a2f2f) } else { rgb(0x37373d) })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.confirm_delete {
-                        this.session_menu = false;
-                    }
-                    this.delete_selected(cx)
-                })),
+            button(
+                "delete",
+                if sure {
+                    "Click again to delete"
+                } else {
+                    "Delete"
+                },
+            )
+            .bg(if sure { rgb(0x8a2f2f) } else { rgb(0x37373d) })
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.confirm_delete {
+                    this.session_menu = false;
+                }
+                this.delete_selected(cx)
+            })),
         );
         Some(
             div()
@@ -2961,17 +3507,29 @@ impl Root {
     /// the pinned list and the search results.
     fn find_session(&self, id: &str) -> Option<backend::Session> {
         let listed = match &self.load {
-            Load::Ready(projects) => projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id),
+            Load::Ready(projects) => projects
+                .iter()
+                .flat_map(|p| p.sessions.iter())
+                .find(|s| s.id == id),
             _ => None,
         };
         let archived = match &self.side_view {
-            SideView::Archived { rows: Some(Ok(rows)), .. } => rows.iter().find(|s| s.id == id),
+            SideView::Archived {
+                rows: Some(Ok(rows)),
+                ..
+            } => rows.iter().find(|s| s.id == id),
             _ => None,
         };
         listed
             .or(archived)
             .or_else(|| self.pinned.iter().find(|s| s.id == id))
-            .or_else(|| self.search.iter().flatten().map(|h| &h.session).find(|s| s.id == id))
+            .or_else(|| {
+                self.search
+                    .iter()
+                    .flatten()
+                    .map(|h| &h.session)
+                    .find(|s| s.id == id)
+            })
             .cloned()
     }
 
@@ -3015,10 +3573,12 @@ impl Root {
                 this.confirm_delete = false;
                 cx.notify();
             }))
-            .child(item("row-open", "Open").on_click(cx.listener(move |this, _, _, cx| {
-                this.row_menu = None;
-                this.open(open_id.clone(), cx);
-            })))
+            .child(
+                item("row-open", "Open").on_click(cx.listener(move |this, _, _, cx| {
+                    this.row_menu = None;
+                    this.open(open_id.clone(), cx);
+                })),
+            )
             .child(item("row-rename", "Rename").on_click(cx.listener(
                 move |this, _, window, cx| {
                     this.row_menu = None;
@@ -3042,8 +3602,8 @@ impl Root {
                     },
                 )),
             )
-            .child(item("row-archive", "Archive").on_click(cx.listener(
-                move |this, _, _, cx| {
+            .child(
+                item("row-archive", "Archive").on_click(cx.listener(move |this, _, _, cx| {
                     this.row_menu = None;
                     this.flag(archive_id.clone(), "archived", true, cx);
                     if this.selected.as_deref() == Some(archive_id.as_str()) {
@@ -3053,19 +3613,29 @@ impl Root {
                         this.stream_gen += 1;
                     }
                     cx.notify();
-                },
-            )))
+                })),
+            )
             .child(
-                item("row-delete", if sure { "Click again to delete" } else { "Delete" })
-                    .text_color(if sure { rgb(0xf48771) } else { rgb(0xcccccc) })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.confirm_delete {
-                            this.row_menu = None;
-                        }
-                        this.delete_session(delete_id.clone(), cx);
-                    })),
+                item(
+                    "row-delete",
+                    if sure {
+                        "Click again to delete"
+                    } else {
+                        "Delete"
+                    },
+                )
+                .text_color(if sure { rgb(0xf48771) } else { rgb(0xcccccc) })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.confirm_delete {
+                        this.row_menu = None;
+                    }
+                    this.delete_session(delete_id.clone(), cx);
+                })),
             );
-        Some(gpui::deferred(gpui::anchored().position(at).snap_to_window().child(menu)).with_priority(1))
+        Some(
+            gpui::deferred(gpui::anchored().position(at).snap_to_window().child(menu))
+                .with_priority(1),
+        )
     }
 
     fn effort_menu_view(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
@@ -3074,6 +3644,7 @@ impl Root {
         }
         let mut menu = div()
             .id("effort-menu")
+            .occlude()
             .flex()
             .flex_row()
             .flex_wrap()
@@ -3082,7 +3653,13 @@ impl Root {
             .p_2()
             .border_t_1()
             .border_color(rgb(0x333333))
-            .bg(rgb(0x252526));
+            .bg(rgb(0x252526))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.model_menu = false;
+                this.effort_menu = false;
+                this.menu_dismissed = Some(std::time::Instant::now());
+                cx.notify();
+            }));
         for (index, effort) in self.effort.offered.iter().enumerate() {
             let chosen = *effort == self.effort.current;
             let pick = effort.clone();
@@ -3097,9 +3674,7 @@ impl Root {
                     .text_color(if chosen { rgb(0xffffff) } else { rgb(0xcccccc) })
                     .bg(if chosen { rgb(0x37373d) } else { rgb(0x252526) })
                     .hover(|style| style.bg(rgb(0x2a2d2e)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.pick_effort(pick.clone(), cx)
-                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick_effort(pick.clone(), cx)))
                     .child(effort.clone()),
             );
         }
@@ -3112,6 +3687,7 @@ impl Root {
         }
         let mut menu = div()
             .id("model-menu")
+            .occlude()
             .flex()
             .flex_col()
             .flex_none()
@@ -3121,7 +3697,13 @@ impl Root {
             .p_2()
             .border_b_1()
             .border_color(rgb(0x333333))
-            .bg(rgb(0x252526));
+            .bg(rgb(0x252526))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.model_menu = false;
+                this.effort_menu = false;
+                this.menu_dismissed = Some(std::time::Instant::now());
+                cx.notify();
+            }));
         match &self.models {
             ModelState::Loading => {
                 menu = menu.child(div().text_color(rgb(0x9d9d9d)).child("Loading models..."));
@@ -3138,37 +3720,159 @@ impl Root {
                 for (index, model) in list.models.iter().enumerate() {
                     let chosen = *model == list.current;
                     let pick = model.clone();
-                    menu = menu.child(
-                        div()
-                            .id(("model-row", index))
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .text_sm()
-                            .text_color(if chosen { rgb(0xffffff) } else { rgb(0xcccccc) })
-                            .bg(if chosen { rgb(0x37373d) } else { rgb(0x252526) })
-                            .hover(|style| style.bg(rgb(0x2a2d2e)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.pick_model(pick.clone(), cx)
-                            }))
-                            .child(model.clone()),
-                    );
+                    menu =
+                        menu.child(
+                            div()
+                                .id(("model-row", index))
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_sm()
+                                .text_color(if chosen { rgb(0xffffff) } else { rgb(0xcccccc) })
+                                .bg(if chosen { rgb(0x37373d) } else { rgb(0x252526) })
+                                .hover(|style| style.bg(rgb(0x2a2d2e)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pick_model(pick.clone(), cx)
+                                }))
+                                .child(model.clone()),
+                        );
                 }
             }
         }
         Some(menu)
     }
 
-    fn messages(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pane = || {
-            div()
-                .id("messages")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
+    fn text_block_at(
+        &self,
+        position: gpui::Point<gpui::Pixels>,
+        nearest: bool,
+    ) -> Option<BlockPos> {
+        let blocks = self.text_blocks.borrow();
+        let mut best: Option<(f32, usize)> = None;
+        for (index, block) in blocks.iter().enumerate() {
+            let bounds = block.layout.bounds();
+            if bounds.contains(&position) {
+                let offset = block
+                    .layout
+                    .index_for_position(position)
+                    .unwrap_or_else(|ix| ix);
+                return Some(BlockPos {
+                    entry: block.entry,
+                    block: block.block,
+                    offset: clamp_offset(&block.text, offset),
+                });
+            }
+            if nearest {
+                let top = bounds.top().as_f32();
+                let bottom = bounds.bottom().as_f32();
+                let y = position.y.as_f32();
+                let distance = if y < top {
+                    top - y
+                } else if y > bottom {
+                    y - bottom
+                } else {
+                    0.0
+                };
+                if best.is_none_or(|(d, _)| distance < d) {
+                    best = Some((distance, index));
+                }
+            }
+        }
+        if let Some((_, index)) = best {
+            let block = &blocks[index];
+            let offset = block
+                .layout
+                .index_for_position(position)
+                .unwrap_or_else(|ix| ix);
+            return Some(BlockPos {
+                entry: block.entry,
+                block: block.block,
+                offset: clamp_offset(&block.text, offset),
+            });
+        }
+        None
+    }
+
+    fn text_mouse_down(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pos) = self.text_block_at(position, false) {
+            self.selection = Some(TextSelection {
+                anchor: pos,
+                focus: pos,
+            });
+            self.selecting = true;
+            window.focus(&self.chat_focus, cx);
+            cx.notify();
+        } else if self.selection.is_some() || self.selecting {
+            self.selection = None;
+            self.selecting = false;
+            cx.notify();
+        }
+    }
+
+    fn text_mouse_move(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        pressed: Option<gpui::MouseButton>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.selecting {
+            return;
+        }
+        if pressed != Some(gpui::MouseButton::Left) {
+            self.selecting = false;
+            cx.notify();
+            return;
+        }
+        if let Some(focus) = self.text_block_at(position, true) {
+            if let Some(selection) = self.selection.as_mut() {
+                if selection.focus != focus {
+                    selection.focus = focus;
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn text_mouse_up(&mut self, cx: &mut Context<Self>) {
+        if !self.selecting {
+            return;
+        }
+        self.selecting = false;
+        if self
+            .selection
+            .is_some_and(|selection| selection.anchor == selection.focus)
+        {
+            self.selection = None;
+        }
+        cx.notify();
+    }
+
+    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(selection) = self.selection else {
+            return;
         };
+        let blocks = self.text_blocks.borrow();
+        let parts: Vec<&str> = blocks
+            .iter()
+            .filter_map(|block| {
+                selection_range_for(Some(&selection), block.entry, block.block, &block.text)
+                    .map(|range| &block.text[range])
+            })
+            .collect();
+        let text = parts.join("\n");
+        if !text.is_empty() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        }
+    }
+
+    fn messages(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pane = || div().id("messages").flex().flex_col().flex_1().min_h_0();
         let hint = |text: String, color: u32| {
             pane()
                 .items_center()
@@ -3192,6 +3896,10 @@ impl Root {
                         index,
                         entry,
                         self.expanded_tools.contains(&index),
+                        self.selected.as_deref(),
+                        &self.pictures,
+                        self.selection.as_ref(),
+                        &self.text_blocks,
                         cx,
                     ));
                 }
@@ -3200,13 +3908,19 @@ impl Root {
         }
     }
 
+    /// Whether a press outside a menu just closed it (that press's click on a toggle chip
+    /// should not reopen it).
+    fn dismissed_just_now(&mut self) -> bool {
+        match self.menu_dismissed.take() {
+            Some(at) => at.elapsed() < Duration::from_millis(500),
+            None => false,
+        }
+    }
+
     fn input_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let status = match (&self.notice, self.reconnecting, self.busy) {
             (Some(notice), _, _) => Some((notice.clone(), 0xf14c4c)),
-            (None, true, _) => Some((
-                "Connection lost - reconnecting...".to_string(),
-                0xe5c07b,
-            )),
+            (None, true, _) => Some(("Connection lost - reconnecting...".to_string(), 0xe5c07b)),
             (None, false, true) => Some(("freehand is working...".to_string(), 0x9d9d9d)),
             _ => None,
         };
@@ -3232,19 +3946,17 @@ impl Root {
                     .text_sm()
                     .text_color(rgb(0xe5c07b))
                     .child(format!("Do you trust the files in {folder}?"))
+                    .child(button("trust-yes", "Trust and start").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.new_session(trust_folder.clone(), true, cx);
+                        },
+                    )))
                     .child(
-                        button("trust-yes", "Trust and start").on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.new_session(trust_folder.clone(), true, cx);
-                            },
-                        )),
-                    )
-                    .child(button("trust-no", "Cancel").on_click(cx.listener(
-                        |this, _, _, cx| {
+                        button("trust-no", "Cancel").on_click(cx.listener(|this, _, _, cx| {
                             this.trust_ask = None;
                             cx.notify();
-                        },
-                    ))),
+                        })),
+                    ),
             );
         }
         let mut line = div().flex().items_center().gap_2();
@@ -3333,22 +4045,40 @@ impl Root {
                 .text_color(rgb(0x1e1e1e))
                 .hover(|style| style.bg(rgb(0xffffff)))
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.input.update(cx, |input, cx| input.submit_now(window, cx));
+                    this.input
+                        .update(cx, |input, cx| input.submit_now(window, cx));
                 }))
                 .child("↑")
         };
-        let mut tools = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(chip("chip-model", model_label).on_click(cx.listener(|this, _, _, cx| {
-                this.model_menu = !this.model_menu;
-                this.effort_menu = false;
-                cx.notify();
-            })));
+        let mut tools =
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    chip("chip-model", model_label).on_click(cx.listener(|this, _, _, cx| {
+                        if this.dismissed_just_now() {
+                            cx.notify();
+                            return;
+                        }
+                        this.model_menu = !this.model_menu;
+                        this.effort_menu = false;
+                        cx.notify();
+                    })),
+                );
+        if has_session {
+            tools = tools.child(
+                chip("chip-attach", "Attach".to_string())
+                    .on_click(cx.listener(|this, _, _, cx| this.attach_images(cx))),
+            );
+        }
         if has_session && !self.effort.offered.is_empty() {
             tools = tools.child(chip("chip-effort", effort_label).on_click(cx.listener(
                 |this, _, _, cx| {
+                    if this.dismissed_just_now() {
+                        cx.notify();
+                        return;
+                    }
                     this.effort_menu = !this.effort_menu;
                     this.model_menu = false;
                     cx.notify();
@@ -3356,33 +4086,124 @@ impl Root {
             )));
         }
         if self.busy {
-            tools = tools.child(chip("chip-queue", "Queue after".to_string()).on_click(
-                cx.listener(|this, _, window, cx| this.queue_message(window, cx)),
-            ));
+            tools = tools.child(
+                chip("chip-queue", "Queue after".to_string())
+                    .on_click(cx.listener(|this, _, window, cx| this.queue_message(window, cx))),
+            );
         }
-        bar.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .px_3()
-                .pt_3()
-                .pb_2()
-                .rounded_xl()
-                .border_1()
-                .border_color(rgb(0x3c3c3c))
-                .bg(rgb(0x1e1e1e))
-                .child(div().min_h(px(28.0)).child(self.input.clone()))
-                .child(
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .pt_3()
+            .pb_2()
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(0x3c3c3c))
+            .bg(rgb(0x1e1e1e))
+            .child(div().min_h(px(28.0)).child(self.input.clone()));
+        if !self.attachments.is_empty() {
+            let mut row = div().flex().flex_wrap().items_center().gap_2();
+            for (index, image) in self.attachments.iter().enumerate() {
+                row = row.child(
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .child(tools)
-                        .child(send_button),
-                ),
+                        .gap_1()
+                        .p_1()
+                        .rounded_md()
+                        .bg(rgb(0x2a2a2a))
+                        .child(
+                            gpui::img(image.path.clone())
+                                .w(px(44.0))
+                                .h(px(44.0))
+                                .rounded_sm()
+                                .object_fit(gpui::ObjectFit::Cover),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xb4b4b4))
+                                .max_w(px(120.0))
+                                .overflow_hidden()
+                                .child(image.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(("remove-attachment", index))
+                                .px_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_color(rgb(0x9d9d9d))
+                                .hover(|style| style.bg(rgb(0x37373d)).text_color(rgb(0xffffff)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.attachments.remove(index);
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        ),
+                );
+            }
+            card = card.child(row);
+        }
+        bar.child(
+            card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(tools)
+                    .child(send_button),
+            ),
         )
     }
+}
+
+/// Whether the stored picture name is safe to use as a file name here.
+fn safe_picture_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// Whether the bytes start like the image kind the extension promises.
+fn picture_matches(extension: &str, bytes: &[u8]) -> bool {
+    match extension {
+        "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "jpg" | "jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+        "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        _ => false,
+    }
+}
+
+/// Base64, standard alphabet with padding: what the server's image field takes.
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b2 & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// A model name that fits a button: the part after the last `/` when it is long.
@@ -3394,7 +4215,14 @@ fn short_model(name: &str) -> String {
     if tail.chars().count() <= 24 {
         return tail.to_string();
     }
-    let keep: String = tail.chars().rev().take(23).collect::<Vec<_>>().into_iter().rev().collect();
+    let keep: String = tail
+        .chars()
+        .rev()
+        .take(23)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     format!("…{keep}")
 }
 
@@ -3418,42 +4246,178 @@ fn button_text(id: impl Into<gpui::ElementId>, label: String) -> gpui::Stateful<
         .child(label)
 }
 
-fn inline_text(id: impl Into<gpui::ElementId>, inline: &markdown::Inline) -> gpui::InteractiveText {
-    let highlights = inline.spans.iter().map(|span| {
-        let style = match &span.mark {
-            markdown::Mark::Bold => HighlightStyle {
-                font_weight: Some(FontWeight::BOLD),
-                ..Default::default()
-            },
-            markdown::Mark::Italic => HighlightStyle {
-                font_style: Some(FontStyle::Italic),
-                ..Default::default()
-            },
-            markdown::Mark::Code => HighlightStyle {
-                color: Some(rgb(0xce9178).into()),
-                background_color: Some(rgb(0x333333).into()),
-                ..Default::default()
-            },
-            markdown::Mark::Link(_) => HighlightStyle {
+fn selection_color() -> gpui::Hsla {
+    gpui::rgba(0x3f7fd9c0).into()
+}
+
+fn clamp_offset(text: &str, offset: usize) -> usize {
+    let mut ix = offset.min(text.len());
+    while ix > 0 && !text.is_char_boundary(ix) {
+        ix -= 1;
+    }
+    ix
+}
+
+/// The part of `text` selected by `selection`, if any.
+fn selection_range_for(
+    selection: Option<&TextSelection>,
+    entry: usize,
+    block: usize,
+    text: &str,
+) -> Option<Range<usize>> {
+    let selection = selection?;
+    let anchor = selection.anchor;
+    let focus = selection.focus;
+    let (start, end) = if (anchor.entry, anchor.block, anchor.offset)
+        <= (focus.entry, focus.block, focus.offset)
+    {
+        (anchor, focus)
+    } else {
+        (focus, anchor)
+    };
+    let key = (entry, block);
+    let start_key = (start.entry, start.block);
+    let end_key = (end.entry, end.block);
+    if key < start_key || key > end_key {
+        return None;
+    }
+    let from = if key == start_key {
+        clamp_offset(text, start.offset)
+    } else {
+        0
+    };
+    let to = if key == end_key {
+        clamp_offset(text, end.offset)
+    } else {
+        text.len()
+    };
+    (from < to).then_some(from..to)
+}
+
+fn mark_style(mark: &markdown::Mark) -> HighlightStyle {
+    match mark {
+        markdown::Mark::Bold => HighlightStyle {
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        },
+        markdown::Mark::Italic => HighlightStyle {
+            font_style: Some(FontStyle::Italic),
+            ..Default::default()
+        },
+        markdown::Mark::Code => HighlightStyle {
+            color: Some(rgb(0xce9178).into()),
+            background_color: Some(rgb(0x333333).into()),
+            ..Default::default()
+        },
+        markdown::Mark::Link(_) => HighlightStyle {
+            color: Some(rgb(0x4fa6ff).into()),
+            underline: Some(UnderlineStyle {
+                thickness: px(1.0),
                 color: Some(rgb(0x4fa6ff).into()),
-                underline: Some(UnderlineStyle {
-                    thickness: px(1.0),
-                    color: Some(rgb(0x4fa6ff).into()),
-                    wavy: false,
-                }),
+                wavy: false,
+            }),
+            ..Default::default()
+        },
+        markdown::Mark::Strike => HighlightStyle {
+            strikethrough: Some(gpui::StrikethroughStyle {
+                thickness: px(1.0),
+                color: None,
+            }),
+            ..Default::default()
+        },
+    }
+}
+
+/// Sorted, non-overlapping highlight ranges: the markdown marks plus the selection.
+fn styled_highlights(
+    inline: &markdown::Inline,
+    selection: Option<Range<usize>>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let spans: Vec<(Range<usize>, HighlightStyle)> = inline
+        .spans
+        .iter()
+        .map(|span| (span.range.clone(), mark_style(&span.mark)))
+        .collect();
+    let mut boundaries = vec![0, inline.text.len()];
+    for (range, _) in &spans {
+        boundaries.push(range.start.min(inline.text.len()));
+        boundaries.push(range.end.min(inline.text.len()));
+    }
+    if let Some(range) = &selection {
+        boundaries.push(range.start);
+        boundaries.push(range.end);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    let mut out = Vec::new();
+    for pair in boundaries.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if start >= end {
+            continue;
+        }
+        let mut style = HighlightStyle::default();
+        let mut any = false;
+        for (range, mark) in &spans {
+            if range.start <= start && end <= range.end {
+                style = style.highlight(*mark);
+                any = true;
+            }
+        }
+        if let Some(range) = &selection {
+            if range.start <= start && end <= range.end {
+                style.background_color = Some(selection_color());
+                any = true;
+            }
+        }
+        if any {
+            out.push((start..end, style));
+        }
+    }
+    out
+}
+
+fn plain_highlights(selection: Option<Range<usize>>) -> Vec<(Range<usize>, HighlightStyle)> {
+    match selection {
+        Some(range) if range.start < range.end => vec![(
+            range,
+            HighlightStyle {
+                background_color: Some(selection_color()),
                 ..Default::default()
             },
-            markdown::Mark::Strike => HighlightStyle {
-                strikethrough: Some(gpui::StrikethroughStyle {
-                    thickness: px(1.0),
-                    color: None,
-                }),
-                ..Default::default()
-            },
-        };
-        (span.range.clone(), style)
+        )],
+        _ => Vec::new(),
+    }
+}
+
+fn plain_block(
+    entry: usize,
+    block: usize,
+    text: &str,
+    selection: Option<&TextSelection>,
+    blocks: &Rc<RefCell<Vec<TextBlock>>>,
+) -> StyledText {
+    let range = selection_range_for(selection, entry, block, text);
+    let styled = StyledText::new(SharedString::from(text.to_string()))
+        .with_highlights(plain_highlights(range));
+    blocks.borrow_mut().push(TextBlock {
+        entry,
+        block,
+        text: text.to_string(),
+        layout: styled.layout().clone(),
     });
-    let links: Vec<(std::ops::Range<usize>, String)> = inline
+    styled
+}
+
+fn inline_text(
+    id: impl Into<gpui::ElementId>,
+    inline: &markdown::Inline,
+    selection: Option<Range<usize>>,
+    entry: usize,
+    block: usize,
+    blocks: &Rc<RefCell<Vec<TextBlock>>>,
+) -> gpui::InteractiveText {
+    let highlights = styled_highlights(inline, selection);
+    let links: Vec<(Range<usize>, String)> = inline
         .spans
         .iter()
         .filter_map(|span| match &span.mark {
@@ -3464,6 +4428,12 @@ fn inline_text(id: impl Into<gpui::ElementId>, inline: &markdown::Inline) -> gpu
     let ranges = links.iter().map(|(range, _)| range.clone()).collect();
     let styled =
         StyledText::new(SharedString::from(inline.text.clone())).with_highlights(highlights);
+    blocks.borrow_mut().push(TextBlock {
+        entry,
+        block,
+        text: inline.text.clone(),
+        layout: styled.layout().clone(),
+    });
     gpui::InteractiveText::new(id, styled).on_click(ranges, move |index, _, cx| {
         if let Some(url) = links
             .get(index)
@@ -3474,22 +4444,43 @@ fn inline_text(id: impl Into<gpui::ElementId>, inline: &markdown::Inline) -> gpu
     })
 }
 
-fn markdown_view(key: usize, source: &str) -> gpui::Div {
+fn markdown_view(
+    key: usize,
+    source: &str,
+    entry: usize,
+    selection: Option<&TextSelection>,
+    blocks: &Rc<RefCell<Vec<TextBlock>>>,
+) -> gpui::Div {
     let mut column = div().flex().flex_col().gap_2();
     for (n, block) in markdown::parse(source).into_iter().enumerate() {
         let id = (SharedString::from(format!("md-{key}")), n);
         column = column.child(match block {
-            markdown::Block::Paragraph(p) => div().child(inline_text(id, &p)),
-            markdown::Block::Heading(level, h) => div()
-                .font_weight(FontWeight::BOLD)
-                .text_size(match level {
-                    1 => px(22.0),
-                    2 => px(19.0),
-                    _ => px(16.5),
-                })
-                .child(inline_text(id, &h)),
+            markdown::Block::Paragraph(p) => {
+                let range = selection_range_for(selection, entry, n, &p.text);
+                div().child(inline_text(id, &p, range, entry, n, blocks))
+            }
+            markdown::Block::Heading(level, h) => {
+                let range = selection_range_for(selection, entry, n, &h.text);
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .text_size(match level {
+                        1 => px(22.0),
+                        2 => px(19.0),
+                        _ => px(16.5),
+                    })
+                    .child(inline_text(id, &h, range, entry, n, blocks))
+            }
             markdown::Block::Code { lang, text } => {
                 let copied = text.clone();
+                let range = selection_range_for(selection, entry, n, &text);
+                let styled = StyledText::new(SharedString::from(text.clone()))
+                    .with_highlights(plain_highlights(range));
+                blocks.borrow_mut().push(TextBlock {
+                    entry,
+                    block: n,
+                    text: text.clone(),
+                    layout: styled.layout().clone(),
+                });
                 let mut block = div()
                     .flex()
                     .flex_col()
@@ -3522,24 +4513,35 @@ fn markdown_view(key: usize, source: &str) -> gpui::Div {
                                 .child("Copy code"),
                         ),
                 );
-                block.child(text)
+                block.child(styled)
             }
             markdown::Block::Item {
                 marker,
                 depth,
                 body,
-            } => div()
-                .flex()
-                .gap_2()
-                .pl(px(14.0 * depth as f32))
-                .child(div().flex_none().text_color(rgb(0x9d9d9d)).child(marker))
-                .child(div().flex_1().min_w_0().child(inline_text(id, &body))),
-            markdown::Block::Quote(q) => div()
-                .pl_3()
-                .border_l_2()
-                .border_color(rgb(0x555555))
-                .text_color(rgb(0xa0a0a0))
-                .child(inline_text(id, &q)),
+            } => {
+                let range = selection_range_for(selection, entry, n, &body.text);
+                div()
+                    .flex()
+                    .gap_2()
+                    .pl(px(14.0 * depth as f32))
+                    .child(div().flex_none().text_color(rgb(0x9d9d9d)).child(marker))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(inline_text(id, &body, range, entry, n, blocks)),
+                    )
+            }
+            markdown::Block::Quote(q) => {
+                let range = selection_range_for(selection, entry, n, &q.text);
+                div()
+                    .pl_3()
+                    .border_l_2()
+                    .border_color(rgb(0x555555))
+                    .text_color(rgb(0xa0a0a0))
+                    .child(inline_text(id, &q, range, entry, n, blocks))
+            }
             markdown::Block::Rule => div().h(px(1.0)).bg(rgb(0x444444)),
         });
     }
@@ -3561,10 +4563,16 @@ fn preview(text: &str, max: usize) -> (String, usize) {
     )
 }
 
+/// A message bubble.
+#[allow(clippy::too_many_arguments)]
 fn bubble(
     index: usize,
     entry: &Entry,
     expanded: bool,
+    session: Option<&str>,
+    pictures: &std::collections::HashMap<(String, String), std::path::PathBuf>,
+    selection: Option<&TextSelection>,
+    blocks: &Rc<RefCell<Vec<TextBlock>>>,
     cx: &mut Context<Root>,
 ) -> gpui::Div {
     let (label, color, background) = match entry.kind {
@@ -3591,11 +4599,11 @@ fn bubble(
         return tool_bubble(index, tool, expanded, copy, cx);
     }
     let body = if entry.kind == Kind::Assistant {
-        markdown_view(index, &entry.text)
+        markdown_view(index, &entry.text, index, selection, blocks)
     } else {
-        div().child(entry.text.clone())
+        div().child(plain_block(index, 0, &entry.text, selection, blocks))
     };
-    div()
+    let mut card = div()
         .flex()
         .flex_col()
         .gap_1()
@@ -3611,7 +4619,33 @@ fn bubble(
                 .child(div().text_xs().text_color(rgb(0x7a7a7a)).child(label))
                 .child(copy),
         )
-        .child(body)
+        .child(body);
+    if !entry.pictures.is_empty() {
+        let mut row = div().flex().flex_wrap().gap_2();
+        let mut shown = false;
+        for name in &entry.pictures {
+            let Some(path) =
+                session.and_then(|session| pictures.get(&(session.to_string(), name.clone())))
+            else {
+                continue;
+            };
+            shown = true;
+            row = row.child(
+                gpui::img(path.clone())
+                    .w(px(180.0))
+                    .h(px(140.0))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(0x3c3c3c))
+                    .bg(rgb(0x161616))
+                    .object_fit(gpui::ObjectFit::Contain),
+            );
+        }
+        if shown {
+            card = card.child(row);
+        }
+    }
+    card
 }
 
 /// A tool call: a dot for how it is going (amber while it runs, green done, red failed),
@@ -3656,7 +4690,14 @@ fn tool_bubble(
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().flex_none().w(px(8.0)).h(px(8.0)).rounded_full().bg(rgb(dot)))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .rounded_full()
+                                .bg(rgb(dot)),
+                        )
                         .child(div().text_xs().text_color(rgb(0x7a7a7a)).child("tool"))
                         .child(div().text_xs().text_color(rgb(dot)).child(state)),
                 )
@@ -3685,7 +4726,11 @@ fn tool_bubble(
             .bg(rgb(0x1a1a1a))
             .font_family("Consolas")
             .text_size(px(12.5))
-            .text_color(if tool.ok { rgb(0xc8c8c8) } else { rgb(0xe8a0a0) })
+            .text_color(if tool.ok {
+                rgb(0xc8c8c8)
+            } else {
+                rgb(0xe8a0a0)
+            })
             .child(shown.0),
     );
     if hidden > 0 || expanded {
@@ -3772,6 +4817,7 @@ impl Render for Root {
                 attention::flash(window, what);
             }
         }
+        self.text_blocks.borrow_mut().clear();
         let body = div()
             .flex()
             .flex_1()
@@ -3801,8 +4847,51 @@ impl Render for Root {
                 pane.child(self.input_bar(cx))
             });
         let row_menu = self.row_menu_view(cx);
+        let selection_mouse = {
+            let down = self.weak_self.clone();
+            let moving = self.weak_self.clone();
+            let up = self.weak_self.clone();
+            gpui::canvas(
+                |_, _, _| {},
+                move |_, _, window, _cx| {
+                    let down = down.clone();
+                    window.on_mouse_event(
+                        move |event: &gpui::MouseDownEvent, phase, window, cx| {
+                            if phase == gpui::DispatchPhase::Bubble
+                                && event.button == gpui::MouseButton::Left
+                            {
+                                let _ = down.update(cx, |this, cx| {
+                                    this.text_mouse_down(event.position, window, cx)
+                                });
+                            }
+                        },
+                    );
+                    let moving = moving.clone();
+                    window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                        if phase == gpui::DispatchPhase::Bubble {
+                            let _ = moving.update(cx, |this, cx| {
+                                this.text_mouse_move(event.position, event.pressed_button, cx)
+                            });
+                        }
+                    });
+                    let up = up.clone();
+                    window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _, cx| {
+                        if phase == gpui::DispatchPhase::Bubble
+                            && event.button == gpui::MouseButton::Left
+                        {
+                            let _ = up.update(cx, |this, cx| this.text_mouse_up(cx));
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        };
         div()
             .key_context("Root")
+            .track_focus(&self.chat_focus)
             .on_action(cx.listener(|this, _: &NewSession, _, cx| {
                 this.settings = None;
                 if let Some(folder) = this.current_folder() {
@@ -3818,31 +4907,17 @@ impl Render for Root {
                 this.open_settings(cx);
             }))
             .on_action(cx.listener(|this, _: &StopTurn, _, cx| {
-                if this.settings.is_some() {
-                    this.settings = None;
-                    cx.notify();
-                } else if this.row_menu.is_some()
-                    || this.session_menu
-                    || this.model_menu
-                    || this.effort_menu
-                    || this.renaming
-                {
-                    this.row_menu = None;
-                    this.session_menu = false;
-                    this.model_menu = false;
-                    this.effort_menu = false;
-                    this.renaming = false;
-                    this.confirm_delete = false;
-                    cx.notify();
-                } else {
-                    this.interrupt(cx);
-                }
+                this.dismiss(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopySelection, _, cx| {
+                this.copy_selection(cx);
             }))
             .flex()
             .flex_col()
             .size_full()
             .bg(rgb(0x1e1e1e))
             .text_color(rgb(0xffffff))
+            .child(selection_mouse)
             .child(title_bar(window.is_maximized()))
             .child(body)
             .children(row_menu)
@@ -3890,6 +4965,7 @@ fn main() {
             KeyBinding::new("ctrl-n", NewSession, Some("Root")),
             KeyBinding::new("ctrl-k", FocusSearch, Some("Root")),
             KeyBinding::new("ctrl-,", OpenAccounts, Some("Root")),
+            KeyBinding::new("ctrl-c", CopySelection, Some("Root")),
             KeyBinding::new("escape", StopTurn, Some("Root")),
         ]);
         let bounds = start_bounds(cx);
@@ -3909,4 +4985,97 @@ fn main() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        base64_encode, clamp_offset, picture_matches, safe_picture_name, selection_range_for,
+        BlockPos, TextSelection,
+    };
+
+    #[test]
+    fn picture_names_must_be_plain_file_names() {
+        assert!(safe_picture_name("0001.png"));
+        assert!(safe_picture_name("sent-1-0"));
+        assert!(!safe_picture_name(""));
+        assert!(!safe_picture_name(".hidden"));
+        assert!(!safe_picture_name("../0001.png"));
+        assert!(!safe_picture_name("a/b.png"));
+        assert!(!safe_picture_name("a\\b.png"));
+    }
+
+    #[test]
+    fn picture_bytes_must_match_the_extension() {
+        assert!(picture_matches("png", b"\x89PNG\r\n\x1a\nrest"));
+        assert!(picture_matches("jpg", &[0xff, 0xd8, 0xff, 0xe0]));
+        assert!(picture_matches("jpeg", &[0xff, 0xd8, 0xff]));
+        assert!(picture_matches("gif", b"GIF89a..."));
+        assert!(picture_matches("webp", b"RIFF\0\0\0\0WEBPrest"));
+        assert!(!picture_matches("png", b"not an image"));
+        assert!(!picture_matches("jpg", b"\x89PNG\r\n\x1a\n"));
+        assert!(!picture_matches("webp", b"RIFF\0\0\0\0AVI "));
+        assert!(!picture_matches("bmp", b"BM"));
+    }
+
+    #[test]
+    fn base64_matches_the_standard_alphabet() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(&[0, 255, 128]), "AP+A");
+    }
+
+    #[test]
+    fn offsets_snap_to_char_boundaries() {
+        let text = "aé中";
+        assert_eq!(clamp_offset(text, 0), 0);
+        assert_eq!(clamp_offset(text, 1), 1);
+        assert_eq!(clamp_offset(text, 2), 1);
+        assert_eq!(clamp_offset(text, 3), 3);
+        assert_eq!(clamp_offset(text, 4), 3);
+        assert_eq!(clamp_offset(text, 5), 3);
+        assert_eq!(clamp_offset(text, 6), 6);
+        assert_eq!(clamp_offset(text, 99), text.len());
+    }
+
+    fn pos(entry: usize, block: usize, offset: usize) -> BlockPos {
+        BlockPos {
+            entry,
+            block,
+            offset,
+        }
+    }
+
+    #[test]
+    fn selection_spans_blocks_and_orders_backwards_drags() {
+        let selection = TextSelection {
+            anchor: pos(2, 0, 2),
+            focus: pos(0, 1, 1),
+        };
+        assert_eq!(selection_range_for(Some(&selection), 0, 0, "hello"), None);
+        assert_eq!(
+            selection_range_for(Some(&selection), 0, 1, "world"),
+            Some(1..5)
+        );
+        assert_eq!(
+            selection_range_for(Some(&selection), 1, 0, "middle"),
+            Some(0..6)
+        );
+        assert_eq!(
+            selection_range_for(Some(&selection), 2, 0, "tail"),
+            Some(0..2)
+        );
+        assert_eq!(selection_range_for(Some(&selection), 3, 0, "after"), None);
+    }
+
+    #[test]
+    fn an_empty_selection_covers_nothing() {
+        let selection = TextSelection {
+            anchor: pos(0, 0, 3),
+            focus: pos(0, 0, 3),
+        };
+        assert_eq!(selection_range_for(Some(&selection), 0, 0, "hello"), None);
+    }
 }

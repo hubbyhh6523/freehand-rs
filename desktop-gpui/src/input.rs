@@ -1,12 +1,11 @@
 use std::ops::Range;
 
 use gpui::{
-    actions, div, fill, AvailableSpace, point, prelude::*, px, relative, rgb, size, App, Bounds, ClipboardItem,
-    Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
-    FocusHandle,
-    Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, SharedString, Style, TextRun,
-    UTF16Selection, UnderlineStyle, Window,
+    actions, div, fill, point, prelude::*, px, relative, rgb, size, App, AvailableSpace, Bounds,
+    ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -15,8 +14,24 @@ use crate::lines;
 actions!(
     text_input,
     [
-        Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, Paste, Cut,
-        Copy, Submit, Newline, CtrlSubmit, Up, Down,
+        Backspace,
+        Delete,
+        Left,
+        Right,
+        SelectLeft,
+        SelectRight,
+        SelectAll,
+        Home,
+        End,
+        Paste,
+        Cut,
+        Copy,
+        Submit,
+        Newline,
+        CtrlSubmit,
+        Up,
+        Down,
+        Escape,
     ]
 );
 
@@ -41,6 +56,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Submit, Some("TextInput")),
         KeyBinding::new("shift-enter", Newline, Some("TextInput")),
         KeyBinding::new("ctrl-enter", CtrlSubmit, Some("TextInput")),
+        KeyBinding::new("escape", Escape, Some("TextInput")),
     ]);
 }
 
@@ -49,8 +65,12 @@ pub struct Submitted(pub String);
 /// The text changed (every key); carries the whole text now.
 pub struct Changed(pub String);
 
+/// Escape was pressed while the input had the focus: the form should cancel.
+pub struct Cancelled;
+
 impl EventEmitter<Submitted> for TextInput {}
 impl EventEmitter<Changed> for TextInput {}
+impl EventEmitter<Cancelled> for TextInput {}
 
 pub struct TextInput {
     focus_handle: FocusHandle,
@@ -60,6 +80,8 @@ pub struct TextInput {
     masked: bool,
     /// A form field: Enter reports the text but leaves it in place.
     keeps: bool,
+    /// Reports an empty submission too, for a message box whose attachments carry the turn.
+    allow_empty: bool,
     /// Shift+Enter or Ctrl+Enter adds a line; long lines wrap. Off: one line, a paste's
     /// line breaks become spaces.
     multiline: bool,
@@ -83,6 +105,7 @@ impl TextInput {
             placeholder: placeholder.to_string().into(),
             masked: false,
             keeps: false,
+            allow_empty: false,
             multiline: false,
             enter_newline: false,
             selected_range: 0..0,
@@ -99,6 +122,7 @@ impl TextInput {
     pub fn message(placeholder: &str, cx: &mut Context<Self>) -> Self {
         let mut input = Self::new(placeholder, cx);
         input.multiline = true;
+        input.allow_empty = true;
         input
     }
 
@@ -158,6 +182,11 @@ impl TextInput {
         }
     }
 
+    /// Escape: lets the owner of the field cancel what it is for (a rename, a search).
+    fn escape(&mut self, _: &Escape, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(Cancelled);
+    }
+
     /// Shift+Enter: a new line in the message box and in a text area. A single-line field
     /// ignores it.
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
@@ -186,7 +215,7 @@ impl TextInput {
             return;
         }
         let text = self.content.trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() && !self.allow_empty {
             return;
         }
         if self.keeps {
@@ -283,7 +312,12 @@ impl TextInput {
         self.replace_text_in_range(None, "", window, cx)
     }
 
-    fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         window.focus(&self.focus_handle, cx);
         self.is_selecting = true;
         if event.modifiers.shift {
@@ -297,7 +331,12 @@ impl TextInput {
         self.is_selecting = false;
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_selecting {
             self.select_to(self.index_for_mouse_position(event.position), window, cx);
         }
@@ -501,11 +540,19 @@ impl EntityInputHandler for TextInput {
         cx.notify();
     }
 
-    fn text_length_utf16(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
+    fn text_length_utf16(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
         Some(self.content.encode_utf16().count())
     }
 
-    fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
         self.marked_range
             .as_ref()
             .map(|range| self.range_to_utf16(range))
@@ -530,7 +577,8 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
         self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..]).into();
+            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
+                .into();
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.selection_reversed = false;
         self.marked_range.take();
@@ -555,7 +603,8 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
         self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..]).into();
+            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
+                .into();
         if !new_text.is_empty() {
             self.marked_range = Some(range.start..range.start + new_text.len());
         } else {
@@ -686,7 +735,13 @@ impl gpui::Element for TextElement {
             });
             let rows = window
                 .text_system()
-                .shape_text(text.clone(), font_size, &[run.clone()], Some(width), None)
+                .shape_text(
+                    text.clone(),
+                    font_size,
+                    std::slice::from_ref(&run),
+                    Some(width),
+                    None,
+                )
                 .map(|shaped| {
                     shaped
                         .iter()
@@ -782,7 +837,11 @@ impl gpui::Element for TextElement {
 
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
-        let wrap = if multiline { Some(bounds.size.width) } else { None };
+        let wrap = if multiline {
+            Some(bounds.size.width)
+        } else {
+            None
+        };
         let lines: Vec<gpui::WrappedLine> = window
             .text_system()
             .shape_text(display_text, font_size, &runs, wrap, None)
@@ -825,11 +884,18 @@ impl gpui::Element for TextElement {
             let mut row_y = from.y;
             while row_y <= to.y {
                 let left = if row_y == from.y { from.x } else { px(0.) };
-                let right = if row_y == to.y { to.x } else { bounds.size.width };
+                let right = if row_y == to.y {
+                    to.x
+                } else {
+                    bounds.size.width
+                };
                 selections.push(fill(
                     Bounds::from_corners(
                         point(bounds.left() + left, bounds.top() + row_y),
-                        point(bounds.left() + right.max(left + px(4.)), bounds.top() + row_y + line_height),
+                        point(
+                            bounds.left() + right.max(left + px(4.)),
+                            bounds.top() + row_y + line_height,
+                        ),
                     ),
                     gpui::rgba(0x3f7fd980),
                 ));
@@ -887,7 +953,11 @@ impl gpui::Element for TextElement {
         let lines = std::mem::take(&mut prepaint.lines);
         self.input.update(cx, |input, _cx| {
             // A placeholder is not the text: keep no layout, so the mouse finds offset 0.
-            input.last_lines = if input.content.is_empty() { Vec::new() } else { lines };
+            input.last_lines = if input.content.is_empty() {
+                Vec::new()
+            } else {
+                lines
+            };
             input.last_bounds = Some(bounds);
             input.last_line_height = line_height;
         });
@@ -918,6 +988,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::escape))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
