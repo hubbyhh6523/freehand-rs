@@ -5211,16 +5211,10 @@ pub fn saved_api_keys(auth_path: &std::path::Path) -> Map<String, Value> {
 
 /// `$FREEHAND_HOME/auth.json` (default `~/.freehand/auth.json`), as `auth.Store` resolves it.
 pub fn auth_json_path() -> Option<std::path::PathBuf> {
-    if let Some(home) = std::env::var_os("FREEHAND_HOME").filter(|h| !h.is_empty()) {
-        return Some(std::path::PathBuf::from(home).join("auth.json"));
-    }
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(|home| {
-            std::path::PathBuf::from(home)
-                .join(".freehand")
-                .join("auth.json")
-        })
+    // Resolve the same way auth::Store does: $FREEHAND_HOME, else ~ on every
+    // platform (%USERPROFILE% on Windows). Checking only $HOME left an app
+    // launched from Explorer without a saved key, failing model discovery.
+    Some(crate::auth::home().join("auth.json"))
 }
 
 /// `api_key` with the environment value and auth file spelled out, so tests need neither.
