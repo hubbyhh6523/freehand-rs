@@ -20,6 +20,11 @@ pub const MIN_AGE_TURNS: i64 = 2;
 pub const MIN_RESULT_CHARS: usize = 6000;
 /// Percentage of the model context window at which new candidates become eligible.
 pub const USAGE_THRESHOLD_PERCENT: i64 = 75;
+/// Percentage of the compaction threshold at which new candidates become eligible, when a
+/// compaction threshold is configured. Compaction usually fires well below 75% of a large
+/// window, so without this the forget gate would never trigger before compaction shrinks
+/// the context; the effective trigger is whichever of the two is lower.
+pub const COMPACTION_THRESHOLD_PERCENT: i64 = 70;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
@@ -41,6 +46,9 @@ pub struct Candidate {
 pub struct Analysis {
     pub usage_percent: Option<i64>,
     pub threshold_met: bool,
+    /// Effective trigger in tokens: the lower of 75% of the window and 70% of the
+    /// compaction threshold, for whichever of those is configured.
+    pub threshold_tokens: Option<i64>,
     /// `"old-tool-results"` when candidates exist; otherwise the reason nothing was selected.
     pub reason: &'static str,
     pub candidates: Vec<Candidate>,
@@ -275,13 +283,22 @@ pub fn analyze(
     items: &[Value],
     last_context_tokens: i64,
     context_window: Option<i64>,
+    compaction_threshold: Option<i64>,
     remembered: &HashSet<String>,
 ) -> Analysis {
     let window = context_window.filter(|w| *w > 0);
     let tokens = last_context_tokens.max(0);
     let usage_percent = window.map(|w| ((tokens as i128 * 100) / w as i128) as i64);
-    let threshold_met =
-        window.is_some_and(|w| tokens as i128 * 100 >= w as i128 * USAGE_THRESHOLD_PERCENT as i128);
+    let threshold_tokens = [
+        window.map(|w| w * USAGE_THRESHOLD_PERCENT / 100),
+        compaction_threshold
+            .filter(|t| *t > 0)
+            .map(|t| t * COMPACTION_THRESHOLD_PERCENT / 100),
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    let threshold_met = threshold_tokens.is_some_and(|t| tokens >= t);
     let names = collect_tool_names(items);
     let user_positions: Vec<usize> = items
         .iter()
@@ -332,7 +349,7 @@ pub fn analyze(
     let saved_chars = candidates.iter().map(|c| c.saved_chars).sum();
     let reason = if !candidates.is_empty() {
         "old-tool-results"
-    } else if window.is_none() {
+    } else if threshold_tokens.is_none() {
         "no-context-window"
     } else if !threshold_met {
         "below-usage-threshold"
@@ -342,6 +359,7 @@ pub fn analyze(
     Analysis {
         usage_percent,
         threshold_met,
+        threshold_tokens,
         reason,
         candidates,
         original_chars,
@@ -584,14 +602,44 @@ mod tests {
     }
 
     #[test]
+    fn compaction_threshold_lowers_the_trigger_below_the_window_share() {
+        // Window 1M (75% = 750k) with compaction at 256k: forget must trigger at
+        // 70% of the compaction threshold (179200), before compaction shrinks the
+        // context, not wait for 750k that compaction would never let it reach.
+        let items = responses_items(&big(6100), 2);
+        let met = analyze(
+            &items,
+            200_000,
+            Some(1_000_000),
+            Some(256_000),
+            &empty_set(),
+        );
+        assert_eq!(met.threshold_tokens, Some(179_200));
+        assert!(met.threshold_met);
+        assert_eq!(met.candidates.len(), 1);
+        let below = analyze(
+            &items,
+            100_000,
+            Some(1_000_000),
+            Some(256_000),
+            &empty_set(),
+        );
+        assert_eq!(below.reason, "below-usage-threshold");
+        assert!(below.candidates.is_empty());
+        // No window but a compaction threshold still gives a trigger.
+        let no_window = analyze(&items, 200_000, None, Some(256_000), &empty_set());
+        assert_eq!(no_window.candidates.len(), 1);
+    }
+
+    #[test]
     fn below_threshold_and_missing_window_select_nothing() {
         let items = responses_items(&big(6100), 2);
-        let below = analyze(&items, 7499, Some(10000), &empty_set());
+        let below = analyze(&items, 7499, Some(10000), None, &empty_set());
         assert_eq!(below.reason, "below-usage-threshold");
         assert_eq!(below.usage_percent, Some(74));
         assert!(!below.threshold_met);
         assert!(below.candidates.is_empty());
-        let none = analyze(&items, 9000, None, &empty_set());
+        let none = analyze(&items, 9000, None, None, &empty_set());
         assert_eq!(none.reason, "no-context-window");
         assert_eq!(none.usage_percent, None);
         assert!(none.candidates.is_empty());
@@ -601,7 +649,7 @@ mod tests {
     fn old_large_bash_result_is_tombstoned_in_projection_only() {
         let output = big(6100);
         let items = responses_items(&output, 2);
-        let analysis = analyze(&items, 7500, Some(10000), &empty_set());
+        let analysis = analyze(&items, 7500, Some(10000), None, &empty_set());
         assert_eq!(analysis.reason, "old-tool-results");
         assert_eq!(analysis.usage_percent, Some(75));
         assert_eq!(analysis.candidates.len(), 1);
@@ -623,14 +671,14 @@ mod tests {
     #[test]
     fn age_minimum_and_harness_messages_are_respected() {
         let young = responses_items(&big(6100), 1);
-        let analysis = analyze(&young, 9000, Some(10000), &empty_set());
+        let analysis = analyze(&young, 9000, Some(10000), None, &empty_set());
         assert_eq!(analysis.reason, "no-candidates");
         assert!(analysis.candidates.is_empty());
 
         let mut harness = young;
         harness.push(json!({"type": "message", "role": "user",
             "content": [{"type": "input_text", "text": "[harness] turn 2"}]}));
-        let analysis = analyze(&harness, 9000, Some(10000), &empty_set());
+        let analysis = analyze(&harness, 9000, Some(10000), None, &empty_set());
         assert!(
             analysis.candidates.is_empty(),
             "harness notes are not user turns"
@@ -640,19 +688,19 @@ mod tests {
     #[test]
     fn short_non_bash_and_unarchived_error_results_are_skipped() {
         let short = responses_items(&big(5999), 2);
-        assert!(analyze(&short, 9000, Some(10000), &empty_set())
+        assert!(analyze(&short, 9000, Some(10000), None, &empty_set())
             .candidates
             .is_empty());
 
         let mut other = responses_items(&big(7000), 2);
         other[1]["name"] = json!("spawn_subagent");
-        assert!(analyze(&other, 9000, Some(10000), &empty_set())
+        assert!(analyze(&other, 9000, Some(10000), None, &empty_set())
             .candidates
             .is_empty());
 
         let error = format!("bash: blocked by hook: {}", big(7000));
         let blocked = responses_items(&error, 2);
-        assert!(analyze(&blocked, 9000, Some(10000), &empty_set())
+        assert!(analyze(&blocked, 9000, Some(10000), None, &empty_set())
             .candidates
             .is_empty());
     }
@@ -662,7 +710,7 @@ mod tests {
         let items = responses_items(&big(6100), 0);
         let mut remembered = HashSet::new();
         remembered.insert("call_1".to_string());
-        let analysis = analyze(&items, 10, Some(10000), &remembered);
+        let analysis = analyze(&items, 10, Some(10000), None, &remembered);
         assert_eq!(analysis.reason, "old-tool-results");
         assert_eq!(analysis.candidates.len(), 1);
         assert!(analysis.candidates[0].remembered);
@@ -688,7 +736,7 @@ mod tests {
             json!({"role": "assistant", "content": "ok"}),
             json!({"role": "user", "content": [{"type": "text", "text": "two"}]}),
         ];
-        let analysis = analyze(&items, 7500, Some(10000), &empty_set());
+        let analysis = analyze(&items, 7500, Some(10000), None, &empty_set());
         assert_eq!(analysis.candidates.len(), 1);
         assert_eq!(analysis.candidates[0].age_turns, 2);
         let projected = project(&items, &analysis.candidates);
@@ -716,7 +764,7 @@ mod tests {
             json!({"role": "assistant", "content": [{"type": "text", "text": "ok"}]}),
             json!({"role": "user", "content": [{"type": "text", "text": "two"}]}),
         ];
-        let analysis = analyze(&items, 9000, Some(10000), &empty_set());
+        let analysis = analyze(&items, 9000, Some(10000), None, &empty_set());
         assert_eq!(analysis.candidates.len(), 1);
         let projected = project(&items, &analysis.candidates);
         assert_eq!(

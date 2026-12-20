@@ -612,12 +612,19 @@ pub fn context_forget(
     items: &[Value],
     last_context_tokens: i64,
     context_window: Option<i64>,
+    compaction_threshold: Option<i64>,
     remembered: &HashSet<String>,
 ) -> Option<ForgetGate> {
     if mode == Mode::Off {
         return None;
     }
-    let analysis = forget::analyze(items, last_context_tokens, context_window, remembered);
+    let analysis = forget::analyze(
+        items,
+        last_context_tokens,
+        context_window,
+        compaction_threshold,
+        remembered,
+    );
     let (outcome, applied) = if analysis.candidates.is_empty() {
         (analysis.reason, false)
     } else if mode == Mode::Active {
@@ -911,14 +918,16 @@ mod tests {
                    "content": [{"type": "input_text", "text": "two"}]}),
         ];
         let remembered = HashSet::new();
-        assert!(context_forget(Mode::Off, &items, 7500, Some(10000), &remembered).is_none());
+        assert!(context_forget(Mode::Off, &items, 7500, Some(10000), None, &remembered).is_none());
 
-        let below = context_forget(Mode::Shadow, &items, 7000, Some(10000), &remembered).unwrap();
+        let below =
+            context_forget(Mode::Shadow, &items, 7000, Some(10000), None, &remembered).unwrap();
         assert_eq!(below.outcome, "below-usage-threshold");
         assert!(!below.applied);
         assert!(below.candidates.is_empty());
 
-        let shadow = context_forget(Mode::Shadow, &items, 7500, Some(10000), &remembered).unwrap();
+        let shadow =
+            context_forget(Mode::Shadow, &items, 7500, Some(10000), None, &remembered).unwrap();
         assert_eq!(shadow.outcome, "would-forget");
         assert!(!shadow.applied);
         assert_eq!(shadow.reason, "old-tool-results");
@@ -927,7 +936,8 @@ mod tests {
         assert_eq!(shadow.original_chars, 6100);
         assert!(shadow.saved_chars > 0);
 
-        let active = context_forget(Mode::Active, &items, 7500, Some(10000), &remembered).unwrap();
+        let active =
+            context_forget(Mode::Active, &items, 7500, Some(10000), None, &remembered).unwrap();
         assert_eq!(active.outcome, "applied");
         assert!(active.applied);
     }

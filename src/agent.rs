@@ -3749,6 +3749,7 @@ impl Agent {
                 &self.items,
                 self.meta_i64("last_context_tokens"),
                 self.forget_context_window(),
+                self.forget_compaction_threshold(),
                 &remembered,
             );
             return if analysis.candidates.is_empty() {
@@ -3771,6 +3772,30 @@ impl Agent {
             .filter(|w| *w > 0)
     }
 
+    /// The configured compaction threshold, when compaction is enabled: forget triggers
+    /// at 70% of it so it can act before compaction shrinks the context.
+    fn forget_compaction_threshold(&self) -> Option<i64> {
+        let compaction = self.cfg.get("compaction")?;
+        if compaction.get("enabled") != Some(&Value::Bool(true)) {
+            return None;
+        }
+        compaction
+            .get("threshold_tokens")
+            .and_then(Value::as_i64)
+            .filter(|t| *t > 0)
+    }
+
+    fn forget_threshold_tokens(&self) -> Option<i64> {
+        forget::analyze(
+            &[],
+            0,
+            self.forget_context_window(),
+            self.forget_compaction_threshold(),
+            &std::collections::HashSet::new(),
+        )
+        .threshold_tokens
+    }
+
     /// Evaluate `context.forget` once per model call, write one ledger record, and (only in
     /// active mode) remember the calls whose results were tombstoned so they stay forgotten.
     async fn prepare_forget_gate(&mut self) {
@@ -3784,8 +3809,14 @@ impl Agent {
         let remembered = forget::remembered_ids(&self.meta);
         let backend = judge::backend_for(self.cfg.get("judge"));
         if backend.kind == judge::BackendKind::Rules {
-            let Some(gate) = judge::context_forget(mode, &self.items, tokens, window, &remembered)
-            else {
+            let Some(gate) = judge::context_forget(
+                mode,
+                &self.items,
+                tokens,
+                window,
+                self.forget_compaction_threshold(),
+                &remembered,
+            ) else {
                 return;
             };
             let mut rec = Map::new();
@@ -3801,6 +3832,12 @@ impl Agent {
             rec.insert(
                 "threshold_percent".into(),
                 json!(forget::USAGE_THRESHOLD_PERCENT),
+            );
+            rec.insert(
+                "threshold_tokens".into(),
+                self.forget_threshold_tokens()
+                    .map(|t| json!(t))
+                    .unwrap_or(Value::Null),
             );
             rec.insert("min_age_turns".into(), json!(forget::MIN_AGE_TURNS));
             rec.insert("min_result_chars".into(), json!(forget::MIN_RESULT_CHARS));
@@ -3839,7 +3876,13 @@ impl Agent {
         // confident "no" (<= thresholds.no) shrinks it. Remembered results stay shrunk without
         // asking again. A failed call or an unsure answer keeps the result.
         let thresholds = judge::thresholds_for(self.cfg.get("judge"));
-        let analysis = forget::analyze(&self.items, tokens, window, &remembered);
+        let analysis = forget::analyze(
+            &self.items,
+            tokens,
+            window,
+            self.forget_compaction_threshold(),
+            &remembered,
+        );
         let label = judge::backend_label(&backend, &self.session_model());
         let mut rec = Map::new();
         rec.insert("mode".into(), json!(mode.as_str()));
@@ -3858,6 +3901,13 @@ impl Agent {
         rec.insert(
             "threshold_percent".into(),
             json!(forget::USAGE_THRESHOLD_PERCENT),
+        );
+        rec.insert(
+            "threshold_tokens".into(),
+            analysis
+                .threshold_tokens
+                .map(|t| json!(t))
+                .unwrap_or(Value::Null),
         );
         rec.insert("min_age_turns".into(), json!(forget::MIN_AGE_TURNS));
         rec.insert("min_result_chars".into(), json!(forget::MIN_RESULT_CHARS));
