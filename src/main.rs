@@ -32,6 +32,8 @@ mod daemon;
 #[allow(dead_code)]
 mod export;
 #[allow(dead_code)]
+mod forget;
+#[allow(dead_code)]
 mod gitflow;
 #[allow(dead_code)]
 mod harbor;
@@ -41,6 +43,10 @@ mod hooks;
 mod html_preview;
 #[allow(dead_code)]
 mod inputs;
+#[allow(dead_code)]
+mod judge;
+#[allow(dead_code)]
+mod judgebackend;
 #[allow(dead_code)]
 mod limits;
 #[allow(dead_code)]
@@ -76,7 +82,11 @@ mod terminal_theme;
 #[allow(dead_code)]
 mod terminals;
 #[allow(dead_code)]
+mod testlog;
+#[allow(dead_code)]
 mod tui;
+#[allow(dead_code)]
+mod turngate;
 #[allow(dead_code)]
 mod ui;
 #[allow(dead_code)]

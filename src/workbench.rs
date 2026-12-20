@@ -27,7 +27,7 @@ fn py_str(v: Option<&Value>) -> String {
 use crate::server::{ApiError, Hub};
 use crate::terminals::Terminal;
 use crate::workbench_state;
-use crate::{auth, compaction, connections, gitflow, limits, providers, session, ui};
+use crate::{auth, compaction, connections, gitflow, judge, limits, providers, session, ui};
 
 fn now_s() -> f64 {
     SystemTime::now()
@@ -313,6 +313,9 @@ pub fn validate_advanced(values: &Map<String, Value>) -> Result<()> {
         match key.as_str() {
             "compaction" => {
                 compaction::validate(Some(value)).map_err(WorkbenchError::new)?;
+            }
+            "judge" => {
+                judge::validate(Some(value)).map_err(WorkbenchError::new)?;
             }
             "api_base" => {
                 endpoint(value)?;
@@ -885,7 +888,7 @@ pub fn save_scripts(project: &str, items: &Value) -> Result<Vec<Map<String, Valu
     Ok(clean)
 }
 
-pub const ADVANCED: [&str; 21] = [
+pub const ADVANCED: [&str; 22] = [
     "provider",
     "model",
     "api_base",
@@ -902,6 +905,7 @@ pub const ADVANCED: [&str; 21] = [
     "unbounded_connection_retries",
     "stream_idle_timeout_ms",
     "compaction",
+    "judge",
     "context_window",
     "max_output_tokens",
     "image_max_bytes",

@@ -33,7 +33,7 @@ pub const DISPLAY_NOTE: &str = "\n## Displaying images\n\n\
 pub const INTERACTIVE_NOTE: &str = "\nThis is an interactive session with a person. A reply \
     without a tool call ends your turn and is shown to them; their next message continues the \
     session.\n";
-pub const USER_SETTINGS: [&str; 26] = [
+pub const USER_SETTINGS: [&str; 27] = [
     "model",
     "reasoning_effort",
     "api_base",
@@ -48,6 +48,7 @@ pub const USER_SETTINGS: [&str; 26] = [
     "unbounded_connection_retries",
     "stream_idle_timeout_ms",
     "compaction",
+    "judge",
     "progress_updates",
     "next_question",
     "send_reasoning",
@@ -895,6 +896,9 @@ pub fn read_settings() -> Result<Map<String, Value>, SettingsError> {
         )));
     };
     if let Err(exc) = crate::compaction::validate(data.get("compaction")) {
+        return Err(SettingsError(format!("{}: {exc}", path.display())));
+    }
+    if let Err(exc) = crate::judge::validate(data.get("judge")) {
         return Err(SettingsError(format!("{}: {exc}", path.display())));
     }
     Ok(data)

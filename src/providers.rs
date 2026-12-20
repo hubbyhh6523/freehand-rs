@@ -907,7 +907,8 @@ impl Responses {
 
     pub fn body(agent: &Agent, plan: bool) -> Value {
         let cfg = &agent.cfg;
-        let items: Vec<Value> = Self::sendable(&agent.items)
+        let projected = agent.request_items();
+        let items: Vec<Value> = Self::sendable(&projected)
             .into_iter()
             .map(|it| {
                 if get_str(&it, "type").is_some_and(|t| Self::UNSENT_ID.contains(&t))
@@ -1752,13 +1753,14 @@ impl Chat {
         let setting = cfg_get(cfg, "send_reasoning")
             .cloned()
             .unwrap_or_else(|| json!("auto"));
+        let projected = agent.request_items();
         let (send_reasoning, fill_empty) =
-            chat_sends_reasoning(Some(&setting), &host, &slug, &agent.items);
+            chat_sends_reasoning(Some(&setting), &host, &slug, &projected);
         let mistral =
             host.ends_with("mistral.ai") || MISTRAL_MODELS.iter().any(|p| slug.starts_with(p));
         let mut id_map: HashMap<String, String> = HashMap::new();
         let mut messages: Vec<Value> = vec![json!({"role": "system", "content": agent.prompt})];
-        for it in Self::normalize_parts(&agent.items) {
+        for it in Self::normalize_parts(&projected) {
             let role = get_str(&it, "role").map(str::to_string);
             if role.as_deref() == Some("assistant") {
                 let mut m = if send_reasoning {
@@ -2696,10 +2698,9 @@ impl Anthropic {
             Some(v) => py_str(Some(v)),
             None => "/app".to_string(),
         };
-        let messages = Self::materialize_images(
-            &Self::joined_results(&Self::sendable(&agent.items)),
-            &workdir,
-        );
+        let projected = agent.request_items();
+        let messages =
+            Self::materialize_images(&Self::joined_results(&Self::sendable(&projected)), &workdir);
         let system = takes_system(&py_str(model));
         // A system message must precede an assistant message or end the list. One that does not (the person's
         // next message, or an item the model appended to its transcript, follows it), and every one on a model
@@ -3001,10 +3002,11 @@ impl Copilot {
 
     /// The `call` body `Copilot.send` hands the bridge (and `agent.sending` records).
     pub fn request_body(agent: &Agent) -> Value {
+        let projected = agent.request_items();
         json!({
             "model": cfg_get(&agent.cfg, "model").cloned().unwrap_or(Value::Null),
             "prompt": agent.prompt,
-            "items": agent.items,
+            "items": projected.as_ref(),
             "tools": agent.tools,
             "effort": cfg_get(&agent.cfg, "reasoning_effort").cloned().unwrap_or(Value::Null),
         })
