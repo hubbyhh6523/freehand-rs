@@ -2,6 +2,7 @@
 
 mod attention;
 mod backend;
+mod filedialog;
 mod input;
 mod lines;
 mod markdown;
@@ -1185,16 +1186,34 @@ impl Root {
     }
 
     /// Opens the file picker and puts the chosen pictures into the message being written.
-    fn attach_images(&mut self, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Choose images".into()),
-        });
+    fn attach_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = filedialog::owner_handle(window);
+        let (sender, receiver) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("freehand-image-picker".into())
+            .spawn(move || {
+                let _ = sender.send(filedialog::pick_images(owner));
+            });
+        if let Err(error) = spawned {
+            self.notice = Some(format!("Could not open the image picker: {error}"));
+            cx.notify();
+            return;
+        }
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = picked.await else {
-                return;
+            let picked = cx
+                .background_executor()
+                .spawn(async move { receiver.recv().ok() })
+                .await;
+            let paths = match picked {
+                Some(Ok(Some(paths))) => paths,
+                Some(Ok(None)) | None => return,
+                Some(Err(error)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.notice = Some(error);
+                        cx.notify();
+                    });
+                    return;
+                }
             };
             let loaded = cx
                 .background_executor()
@@ -4332,7 +4351,7 @@ impl Root {
         if has_session {
             tools = tools.child(
                 chip("chip-attach", "Attach".to_string())
-                    .on_click(cx.listener(|this, _, _, cx| this.attach_images(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.attach_images(window, cx))),
             );
         }
         if has_session && !self.effort.offered.is_empty() {
