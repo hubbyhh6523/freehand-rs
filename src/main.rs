@@ -52,6 +52,8 @@ mod limits;
 #[allow(dead_code)]
 mod mcp;
 #[allow(dead_code)]
+mod memory;
+#[allow(dead_code)]
 mod meter;
 #[allow(dead_code)]
 mod modelicons;

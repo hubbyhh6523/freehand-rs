@@ -42,6 +42,12 @@ pub const COMPLETION: &str = "turn.completion";
 pub const CONTINUE: &str = "turn.continue";
 /// The decision that replaces old bash results with tombstones in the outgoing request.
 pub const FORGET: &str = "context.forget";
+/// The decision that keeps a user correction/standing preference as a reusable lesson.
+pub const MEMORY_CAPTURE: &str = "memory.capture";
+/// The decision that selects stored lessons to bring into the current turn.
+pub const MEMORY_RECALL: &str = "memory.recall";
+/// The decision that checks whether the assistant followed the lessons brought into a turn.
+pub const MEMORY_APPLIED: &str = "memory.applied";
 
 pub const DEFAULT_NO: f64 = 0.2;
 pub const DEFAULT_YES: f64 = 0.8;
@@ -80,6 +86,9 @@ pub fn defaults() -> Map<String, Value> {
     modes.insert(COMPLETION.into(), Value::String("off".into()));
     modes.insert(CONTINUE.into(), Value::String("off".into()));
     modes.insert(FORGET.into(), Value::String("off".into()));
+    modes.insert(MEMORY_CAPTURE.into(), Value::String("off".into()));
+    modes.insert(MEMORY_RECALL.into(), Value::String("off".into()));
+    modes.insert(MEMORY_APPLIED.into(), Value::String("off".into()));
     let mut thresholds = Map::new();
     thresholds.insert("no".into(), serde_json::json!(DEFAULT_NO));
     thresholds.insert("yes".into(), serde_json::json!(DEFAULT_YES));

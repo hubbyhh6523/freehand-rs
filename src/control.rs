@@ -36,7 +36,9 @@ fn py_str(v: Option<&Value>) -> String {
 }
 use crate::snapshots::{SnapshotEvent, Snapshots};
 use crate::suggestions::Suggestions;
-use crate::{attachments, compaction, export, hooks, inputs, judge, providers, session, ui};
+use crate::{
+    attachments, compaction, export, hooks, inputs, judge, memory, providers, session, ui,
+};
 
 pub const OUTPUT_MAX: usize = 20000; // characters of a command's output sent to an interface; the whole is in the session
 pub const TAIL_EVERY_S: f64 = 0.2; // how often a running command's output file is read for the interface
@@ -1669,6 +1671,7 @@ impl Inner {
                 .or_else(|| cfg.get("model").and_then(Value::as_str))),
             "compaction": cfg.get("compaction").cloned().unwrap_or(Value::Null),
             "judge": cfg.get("judge").cloned().unwrap_or(Value::Null),
+            "memory": cfg.get("memory").cloned().unwrap_or(Value::Null),
             "progress_updates": cfg.get("progress_updates") == Some(&Value::Bool(true)),
             "next_question": cfg.get("next_question") == Some(&Value::Bool(true)),
             "suggestion_turn": suggestion_turn,
@@ -1839,6 +1842,8 @@ impl Inner {
             value = Value::Object(compaction::validate(Some(&value)).map_err(ControlError::new)?);
         } else if key == "judge" {
             value = Value::Object(judge::validate(Some(&value)).map_err(ControlError::new)?);
+        } else if key == "memory" {
+            value = Value::Object(memory::validate(Some(&value)).map_err(ControlError::new)?);
         } else if !matches!(key, "model" | "reasoning_effort")
             || !value.as_str().is_some_and(|s| !s.is_empty())
         {

@@ -30,6 +30,7 @@ use crate::compaction;
 use crate::forget;
 use crate::judge;
 use crate::judgebackend;
+use crate::memory;
 use crate::progress;
 use crate::providers::{
     self, Anthropic, Chat, Copilot, Provider, ProviderError, Responses, SendCtx, SteerFn,
@@ -1699,6 +1700,10 @@ pub struct Agent {
     /// `context.forget`: call ids whose results the latest evaluation chose to tombstone in the
     /// outgoing request. Filled by `prepare_forget_gate`, read by `request_items`.
     pub forget_selected: HashSet<String>,
+    /// `memory.*`: the last user turn prepared (item index + text), and the lessons brought into
+    /// the current turn (read by `memory.applied` when the turn ends).
+    pub memory_processed_user: Option<(usize, String)>,
+    pub memory_recalled: Vec<memory::Lesson>,
     pub state_loaded: bool,
     /// Web open (P6): transcript counted and hashed but not parsed; `items`
     /// stays empty and `saved_len` holds the count until `ensure_items`.
@@ -1766,6 +1771,8 @@ impl Agent {
             notes: Vec::new(),
             gate: turngate::GateState::default(),
             forget_selected: HashSet::new(),
+            memory_processed_user: None,
+            memory_recalled: Vec::new(),
             state_loaded: false,
             deferred: false,
             deferred_sha: String::new(),
@@ -2135,6 +2142,7 @@ impl Agent {
             };
             compaction::validate(data.get("compaction"))?;
             judge::validate(data.get("judge"))?;
+            memory::validate(data.get("memory"))?;
             if let Some(v) = data.get("progress_updates") {
                 if !v.is_boolean() {
                     return Err("progress_updates must be true or false".to_string());
@@ -3116,6 +3124,7 @@ impl Agent {
         let mut connection_retries = 0i64;
         let limit = self.retry_limit("stream_max_retries");
         self.retry_waited = 0.0;
+        self.prepare_memory_gate().await;
         self.prepare_forget_gate().await;
         // The last failure, for _gave_up: a ModelError or a network error.
         enum Last {
@@ -4123,6 +4132,402 @@ impl Agent {
             testlog::plan_with_extra(cmd, full_text, full_path, &goal, intent, &omitted)
         };
         Some((judge::test_log_plan(mode, plan)?, extra))
+    }
+
+    /// Evaluate `memory.capture` and `memory.recall` once per new user message, before the
+    /// first model call of the turn. Capture stores a correction/preference as a lesson (active
+    /// only); recall asks the judge which stored lessons apply and (active only) brings them
+    /// into the context as a harness note. Both default off; without a model backend they skip.
+    async fn prepare_memory_gate(&mut self) {
+        let capture_mode = judge::mode_for(self.cfg.get("judge"), judge::MEMORY_CAPTURE);
+        let recall_mode = judge::mode_for(self.cfg.get("judge"), judge::MEMORY_RECALL);
+        if (capture_mode == judge::Mode::Off && recall_mode == judge::Mode::Off) || self.compacting
+        {
+            return;
+        }
+        let Some((user_index, user_text)) = memory::last_user_turn(&self.items) else {
+            return;
+        };
+        let key = (user_index, user_text.clone());
+        if self.memory_processed_user.as_ref() == Some(&key) {
+            return;
+        }
+        self.memory_processed_user = Some(key);
+        // A resumed session already brought its lessons in for this user turn; don't inject
+        // the same note again (capture is deduplicated by the store anyway).
+        if self.items[user_index + 1..]
+            .iter()
+            .any(memory::is_lesson_note)
+        {
+            return;
+        }
+        self.memory_recalled.clear();
+
+        let settings = memory::settings(self.cfg.get("memory"));
+        let store = memory::Store::new(settings.path.clone().unwrap_or_else(memory::default_path));
+        let lessons = store.read();
+        let cwd = self
+            .cfg
+            .get("workdir")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let backend = judge::backend_for(self.cfg.get("judge"));
+        let thresholds = judge::thresholds_for(self.cfg.get("judge"));
+        let label = judge::backend_label(
+            &backend,
+            self.cfg.get("model").and_then(Value::as_str).unwrap_or(""),
+        );
+        let model_arm = backend.kind != judge::BackendKind::Rules;
+
+        if capture_mode != judge::Mode::Off {
+            let previous = memory::previous_assistant_text(&self.items, user_index);
+            let mut rec = Map::new();
+            rec.insert("mode".into(), json!(capture_mode.as_str()));
+            rec.insert("backend".into(), json!(label));
+            let mut outcome = "skip";
+            let mut applied = false;
+            let mut reason = "rules-backend";
+            let mut fallback_error: Option<String> = None;
+            if model_arm {
+                let state = json!({
+                    "user_message": turngate::clip(&user_text, 400),
+                    "previous_assistant_message": turngate::clip(&previous, 400),
+                });
+                let questions = [
+                    judgebackend::BoolQuestion {
+                        id: "correction",
+                        instructions: "Does `user_message` correct a mistake the assistant made?",
+                    },
+                    judgebackend::BoolQuestion {
+                        id: "preference",
+                        instructions: "Does `user_message` state a rule to follow from now on?",
+                    },
+                ];
+                match self.judge_backend_ask(&backend, &state, &questions).await {
+                    Ok(answers) => {
+                        let p_corr = answers.get("correction").copied().unwrap_or(0.5);
+                        let p_pref = answers.get("preference").copied().unwrap_or(0.5);
+                        let v_corr = thresholds.verdict(p_corr);
+                        let v_pref = thresholds.verdict(p_pref);
+                        rec.insert("correction".into(), json!(v_corr == judge::Verdict::Yes));
+                        rec.insert("preference".into(), json!(v_pref == judge::Verdict::Yes));
+                        rec.insert(
+                            "probability".into(),
+                            json!({"correction": p_corr, "preference": p_pref}),
+                        );
+                        rec.insert(
+                            "verdict".into(),
+                            json!({"correction": v_corr.as_str(), "preference": v_pref.as_str()}),
+                        );
+                        let kind = if v_corr == judge::Verdict::Yes {
+                            Some("correction")
+                        } else if v_pref == judge::Verdict::Yes {
+                            Some("preference")
+                        } else {
+                            None
+                        };
+                        if let Some(kind) = kind {
+                            rec.insert("kind".into(), json!(kind));
+                            if memory::duplicate_of(&lessons, &user_text).is_some() {
+                                outcome = "duplicate";
+                                reason = "already-stored";
+                            } else if capture_mode == judge::Mode::Active {
+                                let lesson = memory::new_lesson(&user_text, &cwd);
+                                match store.append(&lesson) {
+                                    Ok(()) => {
+                                        outcome = "applied";
+                                        applied = true;
+                                        reason = "model-judge";
+                                        rec.insert("lesson_id".into(), json!(lesson.id));
+                                        rec.insert("lesson".into(), json!(lesson.lesson));
+                                    }
+                                    Err(e) => {
+                                        outcome = "skip";
+                                        reason = "store-error";
+                                        rec.insert("store_error".into(), json!(e));
+                                    }
+                                }
+                            } else {
+                                outcome = "would-capture";
+                                reason = "model-judge";
+                            }
+                        } else {
+                            reason = if v_corr == judge::Verdict::Unsure
+                                || v_pref == judge::Verdict::Unsure
+                            {
+                                "model-unsure"
+                            } else {
+                                "not-worth-keeping"
+                            };
+                        }
+                    }
+                    Err(e) => {
+                        fallback_error = Some(format!("{}: {e}", e.kind()));
+                        reason = "rules-backend";
+                    }
+                }
+            }
+            rec.insert("outcome".into(), json!(outcome));
+            rec.insert("applied".into(), json!(applied));
+            rec.insert("reason".into(), json!(reason));
+            if model_arm && fallback_error.is_some() {
+                rec.insert("fallback".into(), json!("rules"));
+                rec.insert(
+                    "judge_error".into(),
+                    json!(fallback_error.unwrap_or_default()),
+                );
+            }
+            self.judge_record(judge::MEMORY_CAPTURE, rec);
+        }
+
+        if recall_mode != judge::Mode::Off {
+            let active = memory::active_for_cwd(&lessons, &cwd);
+            let candidates = memory::rank_candidates(&active, &user_text, settings.max_candidates);
+            let mut rec = Map::new();
+            rec.insert("mode".into(), json!(recall_mode.as_str()));
+            rec.insert("backend".into(), json!(label));
+            if candidates.is_empty() {
+                rec.insert("outcome".into(), json!("no-candidates"));
+                rec.insert("applied".into(), json!(false));
+                rec.insert("reason".into(), json!("no-candidates"));
+            } else if !model_arm {
+                rec.insert("outcome".into(), json!("skipped"));
+                rec.insert("applied".into(), json!(false));
+                rec.insert("reason".into(), json!("rules-backend"));
+                rec.insert("candidates".into(), json!(candidates.len()));
+            } else {
+                let mut lessons_state = Map::new();
+                for (i, lesson) in candidates.iter().enumerate() {
+                    lessons_state.insert(
+                        memory::lesson_field(i),
+                        json!(memory::describe_lesson(lesson)),
+                    );
+                }
+                let state = json!({
+                    "user_message": turngate::clip(&user_text, 400),
+                    "lessons": Value::Object(lessons_state),
+                });
+                let question_ids: Vec<String> =
+                    (0..candidates.len()).map(memory::lesson_field).collect();
+                let instructions: Vec<String> = candidates
+                    .iter()
+                    .map(|l| {
+                        format!(
+                            "Does this situation match `user_message`? {}",
+                            memory::flatten(&l.trigger, memory::TRIGGER_CHARS)
+                        )
+                    })
+                    .collect();
+                let questions: Vec<judgebackend::BoolQuestion<'_>> = question_ids
+                    .iter()
+                    .zip(instructions.iter())
+                    .map(|(id, instructions)| judgebackend::BoolQuestion {
+                        id: id.as_str(),
+                        instructions: instructions.as_str(),
+                    })
+                    .collect();
+                match self.judge_backend_ask(&backend, &state, &questions).await {
+                    Ok(answers) => {
+                        let mut selected: Vec<memory::Lesson> = Vec::new();
+                        let mut probs = Map::new();
+                        let mut verdicts = Map::new();
+                        for (i, lesson) in candidates.iter().enumerate() {
+                            let id = memory::lesson_field(i);
+                            let p = answers.get(&id).copied().unwrap_or(0.5);
+                            let v = thresholds.verdict(p);
+                            probs.insert(id.clone(), json!(p));
+                            verdicts.insert(id.clone(), json!(v.as_str()));
+                            if v == judge::Verdict::Yes && selected.len() < settings.max_injected {
+                                selected.push(lesson.clone());
+                            }
+                        }
+                        let selected_ids: Vec<String> =
+                            selected.iter().map(|l| l.id.clone()).collect();
+                        let selected_lessons: Vec<Value> = selected
+                            .iter()
+                            .map(|l| json!(memory::flatten(&l.lesson, memory::LESSON_CHARS)))
+                            .collect();
+                        rec.insert("candidates".into(), json!(candidates.len()));
+                        rec.insert("selected".into(), json!(selected_ids));
+                        rec.insert("probability".into(), Value::Object(probs));
+                        rec.insert("verdict".into(), Value::Object(verdicts));
+                        rec.insert("lessons".into(), Value::Array(selected_lessons));
+                        if selected.is_empty() {
+                            rec.insert("outcome".into(), json!("skip"));
+                            rec.insert("applied".into(), json!(false));
+                            rec.insert("reason".into(), json!("no-lessons-selected"));
+                        } else if recall_mode == judge::Mode::Active {
+                            rec.insert("outcome".into(), json!("applied"));
+                            rec.insert("applied".into(), json!(true));
+                            rec.insert("reason".into(), json!("model-judge"));
+                            for lesson in &selected {
+                                let mut updated = lesson.clone();
+                                updated.recalled += 1;
+                                updated.updated = memory::now();
+                                let _ = store.append(&updated);
+                            }
+                            let lines: Vec<String> = selected
+                                .iter()
+                                .map(|l| {
+                                    format!(
+                                        "- {}",
+                                        memory::flatten(&l.lesson, memory::LESSON_CHARS)
+                                    )
+                                })
+                                .collect();
+                            let note = format!(
+                                "[harness] Lessons from earlier sessions that apply here:\n{}",
+                                lines.join("\n")
+                            );
+                            self.append_note(&note);
+                            self.memory_recalled = selected;
+                        } else {
+                            rec.insert("outcome".into(), json!("would-recall"));
+                            rec.insert("applied".into(), json!(false));
+                            rec.insert("reason".into(), json!("model-judge"));
+                        }
+                    }
+                    Err(e) => {
+                        rec.insert("candidates".into(), json!(candidates.len()));
+                        rec.insert("outcome".into(), json!("skipped"));
+                        rec.insert("applied".into(), json!(false));
+                        rec.insert("reason".into(), json!("rules-backend"));
+                        rec.insert("fallback".into(), json!("rules"));
+                        rec.insert("judge_error".into(), json!(format!("{}: {e}", e.kind())));
+                    }
+                }
+            }
+            self.judge_record(judge::MEMORY_RECALL, rec);
+        }
+    }
+
+    /// Evaluate `memory.applied` at the end of a turn that brought lessons into context. Active
+    /// mode updates use counts and retires a lesson that reached `retire_after` recalls with no
+    /// follow-through; shadow only records the verdicts.
+    async fn memory_applied_gate(&mut self, reply: &str) {
+        let mode = judge::mode_for(self.cfg.get("judge"), judge::MEMORY_APPLIED);
+        if mode == judge::Mode::Off || self.memory_recalled.is_empty() {
+            return;
+        }
+        let settings = memory::settings(self.cfg.get("memory"));
+        let store = memory::Store::new(settings.path.clone().unwrap_or_else(memory::default_path));
+        let lessons = store.read();
+        let recalled = std::mem::take(&mut self.memory_recalled);
+        let backend = judge::backend_for(self.cfg.get("judge"));
+        let thresholds = judge::thresholds_for(self.cfg.get("judge"));
+        let label = judge::backend_label(
+            &backend,
+            self.cfg.get("model").and_then(Value::as_str).unwrap_or(""),
+        );
+        let user = turngate::last_user_message(&self.items);
+        let digest = memory::turn_digest(&user, reply);
+        let ids: Vec<Value> = recalled.iter().map(|l| json!(l.id)).collect();
+        let mut rec = Map::new();
+        rec.insert("mode".into(), json!(mode.as_str()));
+        rec.insert("backend".into(), json!(label));
+        rec.insert("lesson_ids".into(), json!(ids));
+        let model_arm = backend.kind != judge::BackendKind::Rules;
+        if !model_arm {
+            rec.insert("outcome".into(), json!("skipped"));
+            rec.insert("applied".into(), json!(false));
+            rec.insert("reason".into(), json!("rules-backend"));
+            self.judge_record(judge::MEMORY_APPLIED, rec);
+            return;
+        }
+        let mut state_lessons = Map::new();
+        for (i, lesson) in recalled.iter().enumerate() {
+            state_lessons.insert(
+                memory::lesson_field(i),
+                json!(memory::describe_lesson(lesson)),
+            );
+        }
+        let state = json!({"lessons": Value::Object(state_lessons), "turn_digest": digest});
+        let question_ids: Vec<String> = (0..recalled.len()).map(memory::applied_field).collect();
+        let instructions: Vec<String> = (0..recalled.len())
+            .map(|i| {
+                format!(
+                    "Judging by `turn_digest`, did the assistant do what `{}` says?",
+                    memory::lesson_field(i)
+                )
+            })
+            .collect();
+        let questions: Vec<judgebackend::BoolQuestion<'_>> = question_ids
+            .iter()
+            .zip(instructions.iter())
+            .map(|(id, instructions)| judgebackend::BoolQuestion {
+                id: id.as_str(),
+                instructions: instructions.as_str(),
+            })
+            .collect();
+        match self.judge_backend_ask(&backend, &state, &questions).await {
+            Ok(answers) => {
+                let mut applied_ids: Vec<String> = Vec::new();
+                let mut not_applied_ids: Vec<String> = Vec::new();
+                let mut probs = Map::new();
+                let mut verdicts = Map::new();
+                for (i, lesson) in recalled.iter().enumerate() {
+                    let id = memory::applied_field(i);
+                    let p = answers.get(&id).copied().unwrap_or(0.5);
+                    let v = thresholds.verdict(p);
+                    probs.insert(id.clone(), json!(p));
+                    verdicts.insert(id.clone(), json!(v.as_str()));
+                    if v == judge::Verdict::Yes {
+                        applied_ids.push(lesson.id.clone());
+                    } else if v == judge::Verdict::No {
+                        not_applied_ids.push(lesson.id.clone());
+                    }
+                }
+                rec.insert("applied_ids".into(), json!(applied_ids));
+                rec.insert("not_applied_ids".into(), json!(not_applied_ids));
+                rec.insert("probability".into(), Value::Object(probs));
+                rec.insert("verdict".into(), Value::Object(verdicts));
+                if mode == judge::Mode::Active {
+                    let mut retired: Vec<String> = Vec::new();
+                    for snapshot in lessons {
+                        let Some(original) = recalled.iter().find(|l| l.id == snapshot.id) else {
+                            continue;
+                        };
+                        let mut updated = snapshot.clone();
+                        if applied_ids.contains(&original.id) {
+                            updated.applied += 1;
+                        }
+                        if settings.retire_after > 0
+                            && updated.status == "active"
+                            && updated.recalled >= settings.retire_after
+                            && updated.applied == 0
+                            && not_applied_ids.contains(&original.id)
+                        {
+                            updated.status = "retired".to_string();
+                            retired.push(original.id.clone());
+                        }
+                        if updated != snapshot {
+                            updated.updated = memory::now();
+                            let _ = store.append(&updated);
+                        }
+                    }
+                    rec.insert("retired".into(), json!(retired));
+                    rec.insert("outcome".into(), json!("applied"));
+                    rec.insert(
+                        "applied".into(),
+                        json!(!applied_ids.is_empty() || !not_applied_ids.is_empty()),
+                    );
+                    rec.insert("reason".into(), json!("model-judge"));
+                } else {
+                    rec.insert("outcome".into(), json!("would-record"));
+                    rec.insert("applied".into(), json!(false));
+                    rec.insert("reason".into(), json!("model-judge"));
+                }
+            }
+            Err(e) => {
+                rec.insert("fallback".into(), json!("rules"));
+                rec.insert("judge_error".into(), json!(format!("{}: {e}", e.kind())));
+                rec.insert("outcome".into(), json!("skipped"));
+                rec.insert("applied".into(), json!(false));
+                rec.insert("reason".into(), json!("rules-backend"));
+            }
+        }
+        self.judge_record(judge::MEMORY_APPLIED, rec);
     }
 
     /// Ask the configured model judge backend one or more boolean questions.
@@ -5766,6 +6171,7 @@ impl Agent {
                 return true;
             }
         }
+        self.memory_applied_gate(reply).await;
         false
     }
 
@@ -8367,5 +8773,239 @@ mod tests {
             error.contains("unreachable") || error.contains("timeout"),
             "{error}"
         );
+    }
+
+    fn seed_memory_lesson(path: &std::path::Path, cwd: &str) -> memory::Lesson {
+        let mut lesson = memory::new_lesson("placeholder", cwd);
+        lesson.id = "l1".into();
+        lesson.trigger = "When creating hello.txt".into();
+        lesson.lesson = "Write hello into hello.txt".into();
+        memory::Store::new(path.to_path_buf())
+            .append(&lesson)
+            .unwrap();
+        lesson
+    }
+
+    fn configure_memory(h: &std::path::Path, store: &std::path::Path, extra: Value) {
+        let path = h.join("config.json");
+        let mut cfg: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut memory_cfg = obj(extra);
+        memory_cfg.insert("path".into(), json!(store.to_string_lossy()));
+        cfg["memory"] = Value::Object(memory_cfg);
+        std::fs::write(&path, serde_json::to_string(&cfg).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn memory_capture_model_arm_stores_a_preference_and_shadows_in_shadow() {
+        let (h, _work) = session(
+            "memory-capture",
+            json!({
+                "judge": {
+                    "modes": {judge::MEMORY_CAPTURE: "active"},
+                    "backend": {"type": "llm"}
+                }
+            }),
+        );
+        let store_path = h.join("memory").join("lessons.jsonl");
+        configure_memory(&h, &store_path, json!({}));
+        let mut agent = agent_at(&h);
+        let capture = json!({"answers": {
+            "correction": {"p": 0.05}, "preference": {"p": 0.95}
+        }})
+        .to_string();
+        let (_script, seen) = scripted(
+            &mut agent,
+            vec![Ok(say(&capture)), Ok(say("done")), Ok(say("unexpected"))],
+        );
+        assert_eq!(agent.run().await.unwrap(), 0);
+        assert_eq!(seen.lock().unwrap().len(), 2, "capture judge + main reply");
+        let records = judge_records(&h);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["decision"], judge::MEMORY_CAPTURE);
+        assert_eq!(records[0]["outcome"], "applied");
+        assert_eq!(records[0]["applied"], true);
+        assert_eq!(records[0]["kind"], "preference");
+        assert_eq!(records[0]["probability"]["preference"], 0.95);
+        assert_eq!(records[0]["verdict"]["correction"], "no");
+        let stored = memory::Store::new(store_path.clone()).read();
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].lesson.contains("hello.txt"), "{stored:?}");
+        assert_eq!(stored[0].status, "active");
+
+        // shadow: recorded as would-capture, nothing written.
+        let (h, _work) = session(
+            "memory-capture-shadow",
+            json!({
+                "judge": {
+                    "modes": {judge::MEMORY_CAPTURE: "shadow"},
+                    "backend": {"type": "llm"}
+                }
+            }),
+        );
+        let store_path = h.join("memory").join("lessons.jsonl");
+        configure_memory(&h, &store_path, json!({}));
+        let mut agent = agent_at(&h);
+        let capture = json!({"answers": {
+            "correction": {"p": 0.95}, "preference": {"p": 0.05}
+        }})
+        .to_string();
+        let (_script, _seen) = scripted(&mut agent, vec![Ok(say(&capture)), Ok(say("done"))]);
+        assert_eq!(agent.run().await.unwrap(), 0);
+        assert!(!store_path.exists(), "shadow must not write the store");
+        let records = judge_records(&h);
+        assert_eq!(records[0]["decision"], judge::MEMORY_CAPTURE);
+        assert_eq!(records[0]["outcome"], "would-capture");
+        assert_eq!(records[0]["applied"], false);
+        assert_eq!(records[0]["kind"], "correction");
+    }
+
+    #[tokio::test]
+    async fn memory_recall_injects_lessons_and_applied_updates_the_store() {
+        let (h, work) = session(
+            "memory-recall",
+            json!({
+                "judge": {
+                    "modes": {
+                        judge::MEMORY_RECALL: "active",
+                        judge::MEMORY_APPLIED: "active"
+                    },
+                    "backend": {"type": "llm"}
+                }
+            }),
+        );
+        let store_path = h.join("memory").join("lessons.jsonl");
+        let cwd = work.to_string_lossy().to_string();
+        seed_memory_lesson(&store_path, &cwd);
+        configure_memory(&h, &store_path, json!({"retire_after": 2}));
+        let mut agent = agent_at(&h);
+        let recall = json!({"answers": {"lesson_1": {"p": 0.96}}}).to_string();
+        let applied = json!({"answers": {"applied_1": {"p": 0.95}}}).to_string();
+        let (_script, seen) = scripted(
+            &mut agent,
+            vec![
+                Ok(say(&recall)),
+                Ok(say("Created hello.txt.")),
+                Ok(say(&applied)),
+            ],
+        );
+        assert_eq!(agent.run().await.unwrap(), 0);
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 3, "recall judge + main reply + applied judge");
+        let main_items = sent[1]["items"].to_string();
+        assert!(
+            main_items.contains("Lessons from earlier sessions"),
+            "{main_items}"
+        );
+        assert!(
+            main_items.contains("Write hello into hello.txt"),
+            "{main_items}"
+        );
+        drop(sent);
+        let records = judge_records(&h);
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert_eq!(records[0]["decision"], judge::MEMORY_RECALL);
+        assert_eq!(records[0]["outcome"], "applied");
+        assert_eq!(records[0]["applied"], true);
+        assert_eq!(records[0]["selected"], json!(["l1"]));
+        assert_eq!(records[0]["probability"]["lesson_1"], 0.96);
+        assert_eq!(records[1]["decision"], judge::MEMORY_APPLIED);
+        assert_eq!(records[1]["outcome"], "applied");
+        assert_eq!(records[1]["applied_ids"], json!(["l1"]));
+        assert_eq!(records[1]["retired"], json!([]));
+        let stored = memory::Store::new(store_path).read();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].recalled, 1);
+        assert_eq!(stored[0].applied, 1);
+        assert_eq!(stored[0].status, "active");
+    }
+
+    #[tokio::test]
+    async fn memory_shadow_records_recall_and_capture_without_side_effects() {
+        let (h, work) = session(
+            "memory-shadow",
+            json!({
+                "judge": {
+                    "modes": {
+                        judge::MEMORY_CAPTURE: "shadow",
+                        judge::MEMORY_RECALL: "shadow"
+                    },
+                    "backend": {"type": "llm"}
+                }
+            }),
+        );
+        let store_path = h.join("memory").join("lessons.jsonl");
+        let cwd = work.to_string_lossy().to_string();
+        seed_memory_lesson(&store_path, &cwd);
+        configure_memory(&h, &store_path, json!({}));
+        let mut agent = agent_at(&h);
+        let capture = json!({"answers": {
+            "correction": {"p": 0.95}, "preference": {"p": 0.05}
+        }})
+        .to_string();
+        let recall = json!({"answers": {"lesson_1": {"p": 0.95}}}).to_string();
+        let (_script, seen) = scripted(
+            &mut agent,
+            vec![Ok(say(&capture)), Ok(say(&recall)), Ok(say("done"))],
+        );
+        assert_eq!(agent.run().await.unwrap(), 0);
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 3, "capture judge + recall judge + main reply");
+        let main_items = sent[2]["items"].to_string();
+        assert!(
+            !main_items.contains("Lessons from earlier sessions"),
+            "{main_items}"
+        );
+        drop(sent);
+        let records = judge_records(&h);
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert_eq!(records[0]["decision"], judge::MEMORY_CAPTURE);
+        assert_eq!(records[0]["outcome"], "would-capture");
+        assert_eq!(records[0]["applied"], false);
+        assert_eq!(records[1]["decision"], judge::MEMORY_RECALL);
+        assert_eq!(records[1]["outcome"], "would-recall");
+        assert_eq!(records[1]["applied"], false);
+        assert_eq!(records[1]["selected"], json!(["l1"]));
+        let stored = memory::Store::new(store_path).read();
+        assert_eq!(stored.len(), 1, "shadow must not append a lesson");
+        assert_eq!(stored[0].recalled, 0);
+        assert_eq!(stored[0].applied, 0);
+    }
+
+    #[tokio::test]
+    async fn memory_applied_retires_a_lesson_after_the_recall_limit() {
+        let (h, work) = session(
+            "memory-retire",
+            json!({
+                "judge": {
+                    "modes": {
+                        judge::MEMORY_RECALL: "active",
+                        judge::MEMORY_APPLIED: "active"
+                    },
+                    "backend": {"type": "llm"}
+                }
+            }),
+        );
+        let store_path = h.join("memory").join("lessons.jsonl");
+        let cwd = work.to_string_lossy().to_string();
+        seed_memory_lesson(&store_path, &cwd);
+        configure_memory(&h, &store_path, json!({"retire_after": 1}));
+        let mut agent = agent_at(&h);
+        let recall = json!({"answers": {"lesson_1": {"p": 0.96}}}).to_string();
+        let not_applied = json!({"answers": {"applied_1": {"p": 0.05}}}).to_string();
+        let (_script, _seen) = scripted(
+            &mut agent,
+            vec![Ok(say(&recall)), Ok(say("done")), Ok(say(&not_applied))],
+        );
+        assert_eq!(agent.run().await.unwrap(), 0);
+        let records = judge_records(&h);
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert_eq!(records[1]["decision"], judge::MEMORY_APPLIED);
+        assert_eq!(records[1]["not_applied_ids"], json!(["l1"]));
+        assert_eq!(records[1]["retired"], json!(["l1"]));
+        let stored = memory::Store::new(store_path).read();
+        assert_eq!(stored[0].recalled, 1);
+        assert_eq!(stored[0].applied, 0);
+        assert_eq!(stored[0].status, "retired");
     }
 }
