@@ -570,6 +570,37 @@ fn obj(v: Value) -> Map<String, Value> {
     }
 }
 
+/// The model list an ACP client's picker shows for a session (Orca reads `models` from the
+/// `session/new` and `session/load` responses): the session's current model first, then the
+/// connection's list (its saved models, or the service's `/models` list), as ACP's
+/// `availableModels` of `{modelId, name}`. Discovery errors leave the current model alone.
+fn session_models(cfg: &Map<String, Value>) -> Value {
+    let mut current = cfg
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let mut names: Vec<String> = Vec::new();
+    if !current.is_empty() {
+        names.push(current.clone());
+    }
+    if let Ok(list) = crate::ui::offered_models(cfg) {
+        for name in list {
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    if current.is_empty() {
+        current = names.first().cloned().unwrap_or_default();
+    }
+    let available: Vec<Value> = names
+        .iter()
+        .map(|name| json!({"modelId": name, "name": name}))
+        .collect();
+    json!({"availableModels": available, "currentModelId": current})
+}
+
 /// Strip the `\\?\` verbatim prefix Windows canonicalize adds, so paths stored in
 /// config.json and handed to cmd.exe/PowerShell stay ordinary drive/UNC paths.
 fn normalize_windows_path(path: PathBuf) -> PathBuf {
@@ -988,15 +1019,16 @@ impl Server {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let models = session_models(&conv.ctl.agent_cfg());
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .sessions
             .insert(sid.clone(), conv);
         Ok(if load {
-            Map::new()
+            obj(json!({"models": models}))
         } else {
-            obj(json!({"sessionId": sid}))
+            obj(json!({"sessionId": sid, "models": models}))
         })
     }
 
@@ -1385,6 +1417,16 @@ mod tests {
                         let script = Arc::clone(&script);
                         std::thread::spawn(move || {
                             let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut first = String::new();
+                            let _ = reader.read_line(&mut first);
+                            if !first.starts_with("POST ") {
+                                // A model listing (`GET /models`) is not part of the scripted
+                                // conversation: answer it without consuming a scripted output.
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                                );
+                                return;
+                            }
                             let mut length = 0usize;
                             loop {
                                 let mut line = String::new();
@@ -1629,6 +1671,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config["project_instructions"], json!(false));
+        let created = peer.request(
+            "session/new",
+            json!({"cwd": root.to_string_lossy(), "mcpServers": []}),
+        );
+        assert!(created["models"]["availableModels"].is_array());
+        assert!(created["models"]["currentModelId"].is_string());
 
         // The ACP methods Orca calls to switch a session's model, modes and config
         // options, and to close it, are answered rather than rejected as unknown.
@@ -1997,7 +2045,10 @@ mod tests {
             "session/load",
             json!({"sessionId": sid, "cwd": root.to_string_lossy(), "mcpServers": []}),
         );
-        assert_eq!(result, json!({}));
+        assert_eq!(
+            result["models"]["availableModels"][0]["modelId"],
+            result["models"]["currentModelId"]
+        );
         let asked: Vec<String> = resumed
             .updates("user_message_chunk")
             .iter()
