@@ -143,6 +143,22 @@ struct TextSelection {
     focus: BlockPos,
 }
 
+/// What a right-click context menu is for.
+#[derive(Clone)]
+enum ContextMenuKind {
+    /// The conversation text; `block` is the paragraph or code block clicked.
+    ChatText { block: (usize, usize) },
+    /// A text field.
+    Input { target: Entity<TextInput> },
+}
+
+/// A right-click menu and where the mouse was.
+#[derive(Clone)]
+struct ContextMenu {
+    at: gpui::Point<gpui::Pixels>,
+    kind: ContextMenuKind,
+}
+
 struct Root {
     load: Load,
     backend: Option<Backend>,
@@ -191,6 +207,8 @@ struct Root {
     session_menu: bool,
     /// A right-clicked session row's menu: the session and where the mouse was.
     row_menu: Option<(String, gpui::Point<gpui::Pixels>)>,
+    /// A right-click menu for conversation text or a text field, and where it opened.
+    context_menu: Option<ContextMenu>,
     /// Tool calls (by place in the chat) whose output is shown in full.
     expanded_tools: std::collections::HashSet<usize>,
     /// Pictures picked for the message being written.
@@ -249,6 +267,10 @@ impl Root {
             &rename_input,
             window,
             |this, _, _: &input::Cancelled, window, cx| {
+                if this.context_menu.is_some() {
+                    this.dismiss(cx);
+                    return;
+                }
                 this.renaming = false;
                 let handle = this.input.read(cx).focus_handle_clone();
                 window.focus(&handle, cx);
@@ -261,6 +283,10 @@ impl Root {
             &search_input,
             window,
             |this, _, _: &input::Cancelled, window, cx| {
+                if this.context_menu.is_some() {
+                    this.dismiss(cx);
+                    return;
+                }
                 this.search_input
                     .update(cx, |input, cx| input.set_text("", window, cx));
                 cx.notify();
@@ -341,6 +367,37 @@ impl Root {
             this.run_search(event.0.clone(), cx);
         })
         .detach();
+        for field in [
+            &input,
+            &key_input,
+            &rename_input,
+            &search_input,
+            &skill_name,
+            &skill_text,
+            &custom_name,
+            &custom_base,
+            &custom_model,
+            &custom_key,
+            &custom_agent,
+            &mcp_name,
+            &mcp_target,
+            &mcp_pairs,
+        ] {
+            cx.subscribe(field, |this, field, event: &input::MenuRequested, cx| {
+                this.context_menu = Some(ContextMenu {
+                    at: event.0,
+                    kind: ContextMenuKind::Input {
+                        target: field.clone(),
+                    },
+                });
+                this.row_menu = None;
+                this.session_menu = false;
+                this.model_menu = false;
+                this.effort_menu = false;
+                cx.notify();
+            })
+            .detach();
+        }
         window.focus(&input.read(cx).focus_handle_clone(), cx);
         // Coming back to the window ends the blinking of its taskbar button.
         cx.observe_window_activation(window, |this, window, _cx| {
@@ -442,6 +499,7 @@ impl Root {
             confirm_delete: false,
             session_menu: false,
             row_menu: None,
+            context_menu: None,
             expanded_tools: std::collections::HashSet::new(),
             attachments: Vec::new(),
             pending_sent: Vec::new(),
@@ -542,6 +600,7 @@ impl Root {
             self.busy = false;
             self.selection = None;
             self.selecting = false;
+            self.context_menu = None;
             self.stream_gen += 1; // stops following the stream of the removed session
         }
         self.fresh.retain(|f| f.id != id);
@@ -766,6 +825,7 @@ impl Root {
         self.stream_gen += 1;
         self.selection = None;
         self.selecting = false;
+        self.context_menu = None;
         let generation = self.stream_gen;
         cx.notify();
         self.load_models(id.clone(), cx);
@@ -958,6 +1018,7 @@ impl Root {
                     this.chat = Chat::Ready(entries);
                     this.selection = None;
                     this.selecting = false;
+                    this.context_menu = None;
                     if let Chat::Ready(entries) = &this.chat {
                         let names: Vec<String> = entries
                             .iter()
@@ -1259,7 +1320,10 @@ impl Root {
     }
 
     fn dismiss(&mut self, cx: &mut Context<Self>) {
-        if self.settings.is_some() {
+        if self.context_menu.is_some() {
+            self.context_menu = None;
+            cx.notify();
+        } else if self.settings.is_some() {
             self.settings = None;
             cx.notify();
         } else if self.row_menu.is_some()
@@ -2960,6 +3024,7 @@ impl Root {
                     if this.find_session(&menu_id).is_none() {
                         return;
                     }
+                    this.context_menu = None;
                     this.row_menu = Some((menu_id.clone(), event.position));
                     this.confirm_delete = false;
                     cx.notify();
@@ -3800,6 +3865,11 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A click on a menu is handled by the menu; letting it select text underneath or
+        // clear the selection would break the menu's Copy item.
+        if self.context_menu.is_some() {
+            return;
+        }
         if let Some(pos) = self.text_block_at(position, false) {
             self.selection = Some(TextSelection {
                 anchor: pos,
@@ -3854,9 +3924,16 @@ impl Root {
     }
 
     fn copy_selection(&mut self, cx: &mut Context<Self>) {
-        let Some(selection) = self.selection else {
-            return;
-        };
+        self.context_menu = None;
+        if let Some(text) = self.selected_chat_text() {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        }
+        cx.notify();
+    }
+
+    /// The selected chat text, if the selection holds any characters.
+    fn selected_chat_text(&self) -> Option<String> {
+        let selection = self.selection?;
         let blocks = self.text_blocks.borrow();
         let parts: Vec<&str> = blocks
             .iter()
@@ -3866,9 +3943,189 @@ impl Root {
             })
             .collect();
         let text = parts.join("\n");
-        if !text.is_empty() {
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Opens the context menu for the chat paragraph or code block under `position`.
+    fn open_chat_menu(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let menu = self.text_block_at(position, false).map(|pos| ContextMenu {
+            at: position,
+            kind: ContextMenuKind::ChatText {
+                block: (pos.entry, pos.block),
+            },
+        });
+        let changed = menu.is_some() || self.context_menu.is_some();
+        self.context_menu = menu;
+        if self.context_menu.is_some() {
+            self.row_menu = None;
+            self.session_menu = false;
+            self.model_menu = false;
+            self.effort_menu = false;
+            window.focus(&self.chat_focus, cx);
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Copies one paragraph or code block of the conversation.
+    fn copy_chat_block(&mut self, block: (usize, usize), cx: &mut Context<Self>) {
+        let text = self
+            .text_blocks
+            .borrow()
+            .iter()
+            .find(|item| (item.entry, item.block) == block)
+            .map(|item| item.text.trim_end().to_string());
+        self.context_menu = None;
+        if let Some(text) = text.filter(|text| !text.is_empty()) {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         }
+        cx.notify();
+    }
+
+    /// Selects every selectable block of the conversation.
+    fn select_all_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let range = {
+            let blocks = self.text_blocks.borrow();
+            let Some(first) = blocks.first() else {
+                return;
+            };
+            let Some(last) = blocks.last() else {
+                return;
+            };
+            (
+                BlockPos {
+                    entry: first.entry,
+                    block: first.block,
+                    offset: 0,
+                },
+                BlockPos {
+                    entry: last.entry,
+                    block: last.block,
+                    offset: last.text.len(),
+                },
+            )
+        };
+        self.context_menu = None;
+        self.selecting = false;
+        self.selection = Some(TextSelection {
+            anchor: range.0,
+            focus: range.1,
+        });
+        window.focus(&self.chat_focus, cx);
+        cx.notify();
+    }
+
+    /// The right-click menu for chat text or a text field.
+    fn context_menu_view(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let menu = self.context_menu.clone()?;
+        let item = |key: &'static str, label: &'static str| {
+            div()
+                .id(key)
+                .px_3()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(0x094771)))
+                .child(label)
+        };
+        let mut column = div()
+            .id("context-menu")
+            .occlude()
+            .flex()
+            .flex_col()
+            .min_w(px(160.0))
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0x454545))
+            .bg(rgb(0x252526))
+            .text_sm()
+            .text_color(rgb(0xcccccc))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.context_menu = None;
+                cx.notify();
+            }));
+        match menu.kind {
+            ContextMenuKind::ChatText { block } => {
+                if self.selected_chat_text().is_some() {
+                    column = column.child(item("ctx-chat-copy", "Copy").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.copy_selection(cx);
+                        },
+                    )));
+                }
+                column =
+                    column.child(item("ctx-chat-copy-block", "Copy paragraph").on_click(
+                        cx.listener(move |this, _, _, cx| this.copy_chat_block(block, cx)),
+                    ));
+                if !self.text_blocks.borrow().is_empty() {
+                    column = column.child(item("ctx-chat-select-all", "Select all").on_click(
+                        cx.listener(|this, _, window, cx| this.select_all_chat(window, cx)),
+                    ));
+                }
+            }
+            ContextMenuKind::Input { target } => {
+                let (masked, has_selection) = {
+                    let input = target.read(cx);
+                    (input.is_masked(), input.has_selection())
+                };
+                if !masked && has_selection {
+                    let cut_target = target.clone();
+                    column = column.child(item("ctx-input-cut", "Cut").on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.context_menu = None;
+                            let target = cut_target.clone();
+                            target.update(cx, |input, cx| input.cut_selection_text(window, cx));
+                            cx.notify();
+                        },
+                    )));
+                    let copy_target = target.clone();
+                    column = column.child(item("ctx-input-copy", "Copy").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.context_menu = None;
+                            let target = copy_target.clone();
+                            target.update(cx, |input, cx| {
+                                input.copy_selection_text(cx);
+                            });
+                            cx.notify();
+                        },
+                    )));
+                }
+                let paste_target = target.clone();
+                column = column.child(item("ctx-input-paste", "Paste").on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.context_menu = None;
+                        let target = paste_target.clone();
+                        target.update(cx, |input, cx| input.paste_text(window, cx));
+                        cx.notify();
+                    },
+                )));
+                let all_target = target.clone();
+                column = column.child(item("ctx-input-select-all", "Select all").on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        let target = all_target.clone();
+                        target.update(cx, |input, cx| input.select_all_text(window, cx));
+                        cx.notify();
+                    }),
+                ));
+            }
+        }
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .position(menu.at)
+                    .snap_to_window()
+                    .child(column),
+            )
+            .with_priority(1),
+        )
     }
 
     fn messages(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3890,7 +4147,13 @@ impl Root {
                     .track_scroll(&self.scroll)
                     .overflow_y_scroll()
                     .p_4()
-                    .gap_3();
+                    .gap_3()
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                            this.open_chat_menu(event.position, window, cx);
+                        }),
+                    );
                 for (index, entry) in entries.iter().enumerate() {
                     column = column.child(bubble(
                         index,
@@ -4847,6 +5110,7 @@ impl Render for Root {
                 pane.child(self.input_bar(cx))
             });
         let row_menu = self.row_menu_view(cx);
+        let context_menu = self.context_menu_view(cx);
         let selection_mouse = {
             let down = self.weak_self.clone();
             let moving = self.weak_self.clone();
@@ -4921,6 +5185,7 @@ impl Render for Root {
             .child(title_bar(window.is_maximized()))
             .child(body)
             .children(row_menu)
+            .children(context_menu)
     }
 }
 

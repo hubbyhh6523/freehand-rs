@@ -68,9 +68,13 @@ pub struct Changed(pub String);
 /// Escape was pressed while the input had the focus: the form should cancel.
 pub struct Cancelled;
 
+/// The field was right-clicked at this window position: the owner should show a menu.
+pub struct MenuRequested(pub Point<Pixels>);
+
 impl EventEmitter<Submitted> for TextInput {}
 impl EventEmitter<Changed> for TextInput {}
 impl EventEmitter<Cancelled> for TextInput {}
+impl EventEmitter<MenuRequested> for TextInput {}
 
 pub struct TextInput {
     focus_handle: FocusHandle,
@@ -268,8 +272,23 @@ impl TextInput {
     }
 
     fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_all_text(window, cx);
+    }
+
+    /// Whether the field has text selected.
+    pub fn has_selection(&self) -> bool {
+        !self.selected_range.is_empty()
+    }
+
+    /// Whether the field shows bullets instead of the text it holds.
+    pub fn is_masked(&self) -> bool {
+        self.masked
+    }
+
+    /// Selects everything in the field, for the context menu.
+    pub fn select_all_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.move_to(0, window, cx);
-        self.select_to(self.content.len(), window, cx)
+        self.select_to(self.content.len(), window, cx);
     }
 
     fn home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
@@ -331,6 +350,17 @@ impl TextInput {
         self.is_selecting = false;
     }
 
+    fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        cx.stop_propagation();
+        cx.emit(MenuRequested(event.position));
+    }
+
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -343,6 +373,19 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_text(window, cx);
+    }
+
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        self.copy_selection_text(cx);
+    }
+
+    fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        self.cut_selection_text(window, cx);
+    }
+
+    /// Pastes the clipboard into the field, keeping one line for a single-line field.
+    pub fn paste_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let text = text.replace("\r\n", "\n").replace('\r', "\n");
             let text = if self.multiline {
@@ -354,15 +397,19 @@ impl TextInput {
         }
     }
 
-    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.masked && !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
+    /// Copies the selected text; a masked field never copies its secret.
+    pub fn copy_selection_text(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.masked || self.selected_range.is_empty() {
+            return false;
         }
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            self.content[self.selected_range.clone()].to_string(),
+        ));
+        true
     }
 
-    fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+    /// Copies and removes the selected text, for the context menu.
+    pub fn cut_selection_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.masked {
             return;
         }
@@ -990,6 +1037,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::escape))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
