@@ -212,13 +212,13 @@ pub fn is_test_command(command: &str) -> bool {
             return true;
         }
         let base = basename(token);
-        if base == "node" {
-            if tokens.iter().skip(i + 1).any(|t| {
+        if base == "node"
+            && tokens.iter().skip(i + 1).any(|t| {
                 t.strip_prefix("--test")
                     .is_some_and(|r| r.chars().next().is_none_or(|c| !is_word_char(c)))
-            }) {
-                return true;
-            }
+            })
+        {
+            return true;
         }
         if matches!(
             base.as_str(),
@@ -1054,8 +1054,8 @@ fn segment(output: &str) -> Vec<Item> {
     let found = duplicate_runs(&raw, &protected);
     let dup_base = items.len();
     for (di, run) in found.iter().enumerate() {
-        for line in run.start..run.end {
-            owner[line] = dup_base + di;
+        for slot in &mut owner[run.start..run.end] {
+            *slot = dup_base + di;
         }
     }
     items.extend(found);
@@ -1064,8 +1064,7 @@ fn segment(output: &str) -> Vec<Item> {
     // Duplicates never merge: copies of one block are separate back-references.
     let mut runs: Vec<Item> = Vec::new();
     let mut prev_owner: Option<usize> = None;
-    for line in 0..plain.len() {
-        let ii = owner[line];
+    for (line, &ii) in owner.iter().enumerate() {
         let same_item = prev_owner == Some(ii);
         let item = &items[ii];
         let can_merge = same_item
@@ -1499,14 +1498,13 @@ fn summary_run(units: &[Item], raw: &[&str]) -> String {
         for line in &raw[unit.start..unit.end] {
             let plain = strip_ansi(line);
             let trimmed = plain.trim();
-            if is_summary_line(trimmed)
+            if (is_summary_line(trimmed)
                 || is_pytest_summary(trimmed)
                 || is_go_summary(trimmed)
-                || is_failed_test_line(trimmed)
+                || is_failed_test_line(trimmed))
+                && !lines.iter().any(|l| l == trimmed)
             {
-                if !lines.iter().any(|l| l == trimmed) {
-                    lines.push(trimmed.to_string());
-                }
+                lines.push(trimmed.to_string());
             }
         }
     }
@@ -1610,7 +1608,7 @@ pub fn candidates(command: &str, output: &str, goal: &str, intent: &str) -> Sele
             run,
         };
     }
-    all.sort_by(|a, b| b.1.chars.cmp(&a.1.chars));
+    all.sort_by_key(|(_, candidate)| std::cmp::Reverse(candidate.chars));
     let mut chosen: Vec<(usize, Candidate)> = Vec::new();
     for (index, candidate) in all {
         if chosen.len() >= MAX_TESTLOG_QUESTIONS {
@@ -1703,7 +1701,7 @@ mod tests {
         assert!(folded.contains("[test-log: omitted"), "{folded}");
         assert!(folded.contains("Tests:       3 passed, 3 total"));
         assert!(folded.contains("Time:        1.2 s"));
-        assert!(folded.contains("partial") == false);
+        assert!(!folded.contains("partial"));
         assert!(folded.ends_with('\n'));
         assert!(folded.contains("full output: /tmp/out/t001_c1.txt"));
     }

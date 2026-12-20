@@ -7248,13 +7248,15 @@ mod tests {
         );
         assert_eq!(agent.run().await.unwrap(), 0);
         assert_eq!(seen.lock().unwrap().len(), 3);
-        let sent = seen.lock().unwrap();
-        assert!(!sent[0]["items"]
-            .to_string()
-            .contains("described a next step to take"));
-        assert!(sent[1]["items"]
-            .to_string()
-            .contains("described a next step to take"));
+        {
+            let sent = seen.lock().unwrap();
+            assert!(!sent[0]["items"]
+                .to_string()
+                .contains("described a next step to take"));
+            assert!(sent[1]["items"]
+                .to_string()
+                .contains("described a next step to take"));
+        }
         let items = transcript(&h);
         assert_eq!(
             items

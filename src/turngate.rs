@@ -265,9 +265,7 @@ fn last_sentence(text: &str) -> &str {
 }
 
 fn ends_question(s: &str) -> bool {
-    let trimmed = s
-        .trim()
-        .trim_end_matches(|c: char| matches!(c, '"' | '\'' | ')' | ']' | '”' | '’'));
+    let trimmed = s.trim().trim_end_matches(['"', '\'', ')', ']', '”', '’']);
     trimmed.ends_with('?') || trimmed.ends_with('？')
 }
 
@@ -697,10 +695,10 @@ fn detects_promise(sentence: &str) -> bool {
     if PROMISE_PREFIX_EN.iter().any(|p| core.starts_with(p)) {
         return true;
     }
-    if core.starts_with("i should ") || core.starts_with("we should ") {
-        if core.ends_with(" now") || core.ends_with(" next") || core.contains("doing that") {
-            return true;
-        }
+    if (core.starts_with("i should ") || core.starts_with("we should "))
+        && (core.ends_with(" now") || core.ends_with(" next") || core.contains("doing that"))
+    {
+        return true;
     }
     let raw = sentence.trim();
     if PROMISE_EXCLUDED_ZH.iter().any(|p| raw.contains(p)) {

@@ -430,16 +430,15 @@ fn text_of_item(item: &Value) -> String {
         Some(Value::Array(parts)) => {
             let mut out = String::new();
             for part in parts {
-                match part.get("type").and_then(Value::as_str) {
-                    Some("text" | "input_text" | "output_text") => {
-                        if let Some(text) = part.get("text").and_then(Value::as_str) {
-                            if !out.is_empty() {
-                                out.push('\n');
-                            }
-                            out.push_str(text);
+                if let Some("text" | "input_text" | "output_text") =
+                    part.get("type").and_then(Value::as_str)
+                {
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        if !out.is_empty() {
+                            out.push('\n');
                         }
+                        out.push_str(text);
                     }
-                    _ => {}
                 }
             }
             out
@@ -481,22 +480,22 @@ pub fn goal_and_since(items: &[Value]) -> (String, Vec<String>) {
 /// bash, and just the tool name otherwise. Matches every provider's call shape.
 fn call_arguments(items: &[Value], call_id: &str) -> Option<(String, Value)> {
     for item in items {
-        if item.get("type").and_then(Value::as_str) == Some("function_call") {
-            if item.get("call_id").and_then(Value::as_str) == Some(call_id) {
-                let name = item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool")
-                    .to_string();
-                let arguments = item
-                    .get("arguments")
-                    .and_then(|a| match a {
-                        Value::String(s) => serde_json::from_str::<Value>(s).ok(),
-                        other => Some(other.clone()),
-                    })
-                    .unwrap_or(Value::Null);
-                return Some((name, arguments));
-            }
+        if item.get("type").and_then(Value::as_str) == Some("function_call")
+            && item.get("call_id").and_then(Value::as_str) == Some(call_id)
+        {
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let arguments = item
+                .get("arguments")
+                .and_then(|a| match a {
+                    Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+                    other => Some(other.clone()),
+                })
+                .unwrap_or(Value::Null);
+            return Some((name, arguments));
         }
         if item.get("role").and_then(Value::as_str) == Some("assistant") {
             if let Some(calls) = item.get("tool_calls").and_then(Value::as_array) {
