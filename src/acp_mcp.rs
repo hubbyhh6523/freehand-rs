@@ -832,9 +832,14 @@ fn persist_binding(
     let mut info = match metadata(directory) {
         Ok(info) => info,
         Err(MetadataError::Value) => {
+            eprintln!(
+                "persist_binding: session.json not parseable in {}: {:?}",
+                directory.display(),
+                std::fs::read_to_string(directory.join("session.json")).map(|s| s.chars().take(400).collect::<String>())
+            );
             return Err(BrokerError::Value(
                 "Invalid session or MCP configuration.".into(),
-            ))
+            ));
         }
         Err(MetadataError::Io(e)) => return Err(BrokerError::Other(e.to_string())),
     };
@@ -880,6 +885,7 @@ impl Broker {
         let mut lease_file = std::fs::OpenOptions::new()
             .append(true)
             .create(true)
+            .read(true)
             .open(state.join("acp.lock"))
             .map_err(|e| BrokerError::Other(e.to_string()))?;
         if !Lease::try_lock(&mut lease_file) {
@@ -948,6 +954,7 @@ impl Broker {
         let mut lease_file = std::fs::OpenOptions::new()
             .append(true)
             .create(true)
+            .read(true)
             .open(state.join("acp.lock"))
             .map_err(|e| BrokerError::Other(e.to_string()))?;
         if !Lease::try_lock(&mut lease_file) {
