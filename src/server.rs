@@ -1151,7 +1151,7 @@ impl Hub {
         cwd: Option<&Path>,
         limit: usize,
         every: &[Option<String>],
-        found: Option<Vec<Map<String, Value>>>,
+        found: Option<&[Map<String, Value>]>,
     ) -> Vec<Map<String, Value>> {
         let saved = session::load_settings()
             .get("web_projects")
@@ -1160,9 +1160,16 @@ impl Hub {
             .unwrap_or_default();
         let mut order: Vec<String> = Vec::new();
         let mut rows: HashMap<String, Vec<Map<String, Value>>> = HashMap::new();
-        let found = found.unwrap_or_else(|| self.listed_sessions());
+        let owned;
+        let found: &[Map<String, Value>] = match found {
+            Some(found) => found,
+            None => {
+                owned = self.listed_sessions();
+                &owned
+            }
+        };
         let mut archived: HashMap<String, i64> = HashMap::new();
-        for session_info in &found {
+        for session_info in found {
             let folder =
                 session::project_path(session_info).and_then(|v| v.as_str().map(str::to_string));
             // A worktree's conversations are listed under its project.
@@ -1473,7 +1480,7 @@ impl Hub {
         every: &[Option<String>],
     ) -> RouteResult<Map<String, Value>> {
         let found = self.listed_sessions();
-        let mut projects = self.projects(cwd, 1_000_000, every, Some(found.clone()));
+        let mut projects = self.projects(cwd, 1_000_000, every, Some(&found));
         // A project taken off the sidebar takes its pins with it.
         let listed: HashSet<String> = projects.iter().map(|p| py_str(p.get("path"))).collect();
         let loose: Vec<&Map<String, Value>> = found
