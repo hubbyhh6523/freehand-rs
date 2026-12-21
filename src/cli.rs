@@ -874,7 +874,10 @@ fn parse_into(parser: &Parser, args: &[String], ns: &mut Namespace) -> Result<()
             missing.join(", ")
         )));
     }
-    if !extras.is_empty() {
+    // `freehand acp` is spawned by editor and agent clients (Orca, editors) that may add
+    // their own arguments or probe `--version` on the same command line. The ACP server
+    // reads JSON-RPC from stdin, so extra arguments are ignored instead of rejected.
+    if !extras.is_empty() && parser.prog != "freehand acp" {
         return Err(parser.error(&format!("unrecognized arguments: {}", extras.join(" "))));
     }
     Ok(())
@@ -1298,7 +1301,8 @@ fn build_parser() -> Parser {
         sub(
             "acp",
             "ACP v1 agent over stdio for editors and other clients",
-            vec![],
+            vec![Opt::flag("version", "version", "show program's version number and exit")
+                .kind(Kind::Version)],
             vec![],
         ),
         sub(
@@ -4799,6 +4803,10 @@ pub fn main(argv: Vec<String>) -> i32 {
     if argv.first().map(String::as_str) == Some("__acp_mcp__") {
         return acp_mcp::worker();
     }
+    #[cfg(all(test, not(unix)))]
+    if argv.first().map(String::as_str) == Some("__test_rust_acp_worker__") {
+        return acp_mcp::rust_fake_worker_entry();
+    }
     let parser = build_parser();
     let (rest, first) = first_message(&argv);
     let mut ns = match parse_cli(&parser, &rest) {
@@ -4936,6 +4944,23 @@ mod tests {
             let (_, first) = first_message(&argv);
             assert_eq!(first.as_deref(), *want, "{argv:?}");
         }
+    }
+
+    #[test]
+    fn acp_ignores_client_arguments_and_answers_version() {
+        let ns = parse(&["acp"]).unwrap();
+        assert_eq!(ns_str(&ns, "command"), Some("acp"));
+        // Orca appends its own arguments (`models --verbose`, `--pcp`, ...) to the agent
+        // command; an ACP client asking for the version gets a version and exit 0.
+        for extra in [
+            &["acp", "models", "--verbose"][..],
+            &["acp", "acp"][..],
+            &["acp", "--acp"][..],
+        ] {
+            let ns = parse(extra).unwrap_or_else(|code| panic!("{extra:?} exited {code}"));
+            assert_eq!(ns_str(&ns, "command"), Some("acp"), "{extra:?}");
+        }
+        assert_eq!(parse(&["acp", "--version"]).err(), Some(0));
     }
 
     #[test]
