@@ -5710,7 +5710,10 @@ impl Agent {
                     "finish_summary".into(),
                     if idle { Value::Null } else { json!(summary) },
                 );
-                if status == "error" {
+                if !idle {
+                    // Every non-reply ending is journaled with its summary, so a
+                    // reload shows why the turn stopped (usage limit, context
+                    // full, refusal), not just the live event.
                     self.journal(
                         "turn_end",
                         obj(json!({"status": status, "summary": summary})),
@@ -5720,6 +5723,12 @@ impl Agent {
                 Ok((status, summary))
             }
             Err(e) => {
+                if let AgentError::Other(message) = &e {
+                    self.journal(
+                        "turn_end",
+                        obj(json!({"status": "error", "summary": message})),
+                    );
+                }
                 // Saved while the lock is still held (see agent.py submit).
                 if matches!(e, AgentError::Cancelled) {
                     match on_cancel {

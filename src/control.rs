@@ -234,10 +234,25 @@ pub(crate) fn history_each(d: &Path, emit: &mut dyn FnMut(Map<String, Value>)) {
             "refusal" => push!(obj(json!({
                 "type": "turn_end", "status": "stopped_refusal", "summary": "",
             }))),
-            "turn_end" => push!(obj(json!({
-                "type": "turn_end", "status": get("status"),
-                "summary": get("summary"), "at": get("ts"),
-            }))),
+            "turn_end" => {
+                // A refusal journals both "refusal" (shown as an empty-summary
+                // turn_end for old sessions) and the turn_end with the summary;
+                // keep only the one that says why.
+                let refusal_placeholder = pending.as_ref().is_some_and(|prev| {
+                    prev.get("type").and_then(Value::as_str) == Some("turn_end")
+                        && prev.get("status").and_then(Value::as_str) == Some("stopped_refusal")
+                        && prev.get("summary").and_then(Value::as_str) == Some("")
+                });
+                if refusal_placeholder
+                    && e.get("status").and_then(Value::as_str) == Some("stopped_refusal")
+                {
+                    pending = None;
+                }
+                push!(obj(json!({
+                    "type": "turn_end", "status": get("status"),
+                    "summary": get("summary"), "at": get("ts"),
+                })));
+            }
             "changes" => push!(obj(json!({
                 "type": "changes", "files": get("files"),
                 "commit": get("commit"), "to": get("to"),
@@ -3382,6 +3397,41 @@ mod tests {
         if let Some(tool) = shown.iter().find(|e| e["type"] == json!("tool")) {
             assert_eq!(tool["name"], json!("bash"));
         }
+    }
+
+    #[test]
+    fn history_keeps_one_refusal_turn_end_with_its_summary() {
+        let root = temp_root("refusal");
+        let log = root.join("log");
+        std::fs::create_dir_all(&log).unwrap();
+        let lines = [
+            json!({"kind": "user", "text": "hi", "ts": 1.0}),
+            json!({"kind": "refusal", "details": {"category": "x"}, "ts": 2.0}),
+            json!({"kind": "turn_end", "status": "stopped_refusal",
+                   "summary": "declined (x)", "ts": 3.0}),
+            json!({"kind": "user", "text": "again", "ts": 4.0}),
+            json!({"kind": "turn_end", "status": "stopped_usage_limit",
+                   "summary": "Usage limit reached", "ts": 5.0}),
+        ];
+        std::fs::write(
+            log.join("journal.jsonl"),
+            lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let shown = history(&root);
+        let ends: Vec<&Map<String, Value>> = shown
+            .iter()
+            .filter(|e| e["type"] == json!("turn_end"))
+            .collect();
+        assert_eq!(ends.len(), 2, "{shown:?}");
+        assert_eq!(ends[0]["summary"], json!("declined (x)"));
+        assert_eq!(ends[1]["status"], json!("stopped_usage_limit"));
+        assert_eq!(ends[1]["summary"], json!("Usage limit reached"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
