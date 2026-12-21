@@ -1074,8 +1074,7 @@ impl Broker {
 /// if job creation or assignment fails the child still runs and `proc.kill()` alone is used.
 #[cfg(windows)]
 fn kill_process_tree(pid: u32) {
-    use std::os::windows::io::AsRawHandle as _;
-    use winapi::um::{handleapi, jobapi, jobapi2, processthreadsapi, winnt};
+    use winapi::um::{handleapi, jobapi2, processthreadsapi, winnt};
     unsafe {
         let job = jobapi2::CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
         if job.is_null() {
@@ -1102,7 +1101,7 @@ fn kill_process_tree(pid: u32) {
             handleapi::CloseHandle(job);
             return;
         }
-        if jobapi::AssignProcessToJobObject(job, process) != 0 {
+        if jobapi2::AssignProcessToJobObject(job, process) != 0 {
             // Closing the job kills the child and any of its descendants.
             handleapi::CloseHandle(process);
             handleapi::CloseHandle(job);
