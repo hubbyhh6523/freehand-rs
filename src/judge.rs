@@ -444,7 +444,11 @@ pub fn test_log(
     output: &str,
     full_output: &str,
 ) -> Option<TestLogDecision> {
-    if mode == Mode::Off {
+    if mode == Mode::Off || !testlog::is_test_command(command) {
+        // Not a test command: no decision to record. In the 2026-12-21 shadow trial
+        // 94 of 95 test-log ledger rows were "unsupported-log" for ordinary commands
+        // (ls/cat/python …), drowning the rows that carry signal. A test command whose
+        // output is not recognized still records "unsupported-log" below.
         return None;
     }
     let plan = testlog::plan(command, output, full_output);
@@ -789,7 +793,10 @@ mod tests {
         assert!(active.applied);
         assert!(active.plan.text.is_some());
 
-        let none = test_log(Mode::Active, "ls", "Tests: 1 passed\n", "/tmp/o.txt").unwrap();
+        // A non-test command records no decision at all (ledger noise in shadow trial).
+        assert!(test_log(Mode::Active, "ls", "Tests: 1 passed\n", "/tmp/o.txt").is_none());
+        // A test command with unrecognized output still records unsupported-log.
+        let none = test_log(Mode::Active, "npm test", "hello\n", "/tmp/o.txt").unwrap();
         assert_eq!(none.outcome, "unsupported-log");
         assert!(!none.applied);
         assert!(none.plan.text.is_none());

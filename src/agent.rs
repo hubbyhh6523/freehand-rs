@@ -4076,7 +4076,8 @@ impl Agent {
         full_path: &str,
         intent: &str,
     ) -> Option<(judge::TestLogDecision, Map<String, Value>)> {
-        if mode == judge::Mode::Off {
+        if mode == judge::Mode::Off || !testlog::is_test_command(cmd) {
+            // Ordinary commands record no test-log decision (see judge::test_log).
             return None;
         }
         let goal = turngate::last_user_message(&self.items);
@@ -4239,7 +4240,36 @@ impl Agent {
             let mut applied = false;
             let mut reason = "rules-backend";
             let mut fallback_error: Option<String> = None;
-            if model_arm {
+            if memory::explicit_standing_rule(&user_text) {
+                // The user explicitly said to remember a standing rule; capture it
+                // deterministically instead of asking the model arm, which scored an
+                // explicit "记住：以后…" preference at p=0.05 in shadow trial.
+                rec.insert("kind".into(), json!("preference"));
+                rec.insert("preference".into(), json!(true));
+                if memory::duplicate_of(&lessons, &user_text).is_some() {
+                    outcome = "duplicate";
+                    reason = "already-stored";
+                } else if capture_mode == judge::Mode::Active {
+                    let lesson = memory::new_lesson(&user_text, &cwd);
+                    match store.append(&lesson) {
+                        Ok(()) => {
+                            outcome = "applied";
+                            applied = true;
+                            reason = "explicit-standing-rule";
+                            rec.insert("lesson_id".into(), json!(lesson.id));
+                            rec.insert("lesson".into(), json!(lesson.lesson));
+                        }
+                        Err(e) => {
+                            outcome = "skip";
+                            reason = "store-error";
+                            rec.insert("store_error".into(), json!(e));
+                        }
+                    }
+                } else {
+                    outcome = "would-capture";
+                    reason = "explicit-standing-rule";
+                }
+            } else if model_arm {
                 let state = json!({
                     "user_message": turngate::clip(&user_text, 400),
                     "previous_assistant_message": turngate::clip(&previous, 400),

@@ -41,6 +41,32 @@ impl Default for Settings {
     }
 }
 
+/// Whether the user explicitly asked for a standing rule to be kept ("记住：以后…",
+/// "from now on …"). Such messages are captured deterministically: in the 2026-12-21 shadow
+/// trial the LLM judge scored an explicit "记住：以后汇报…" preference at p=0.05, so an
+/// unambiguous instruction from the user should not depend on the model arm. Markers are
+/// kept narrow (an explicit remember/always/never/from-now-on phrasing) so ordinary task
+/// requests still go through the judge.
+pub fn explicit_standing_rule(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "记住",
+        "记下来",
+        "以后都",
+        "以后不要",
+        "以后别",
+        "今后都",
+        "不要再",
+        "别再",
+        "from now on",
+        "remember:",
+        "remember that",
+        "always ",
+        "never ",
+    ];
+    MARKERS.iter().any(|m| lower.contains(m))
+}
+
 /// Validate a user-supplied `memory` value (only `path`, `max_candidates`, `max_injected`,
 /// `retire_after`). Missing/null means defaults.
 pub fn validate(value: Option<&Value>) -> Result<Map<String, Value>, String> {
@@ -529,6 +555,17 @@ mod tests {
         assert_eq!(active_for_cwd(&list, "C:/other").len(), 0);
         assert_eq!(active_for_cwd(&list, "C:/proj").len(), 2);
         assert_eq!(active_for_cwd(&list, "").len(), 2);
+    }
+
+    #[test]
+    fn explicit_standing_rule_markers_are_narrow() {
+        assert!(explicit_standing_rule(
+            "记住：以后汇报测试结果只报失败数和总耗时"
+        ));
+        assert!(explicit_standing_rule("以后不要贴完整日志"));
+        assert!(explicit_standing_rule("From now on, always run cargo test"));
+        assert!(!explicit_standing_rule("汇报一下最近一次测试结果"));
+        assert!(!explicit_standing_rule("Fix the bug in agent.rs"));
     }
 
     #[test]
