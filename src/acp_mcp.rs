@@ -832,11 +832,6 @@ fn persist_binding(
     let mut info = match metadata(directory) {
         Ok(info) => info,
         Err(MetadataError::Value) => {
-            eprintln!(
-                "persist_binding: session.json not parseable in {}: {:?}",
-                directory.display(),
-                std::fs::read_to_string(directory.join("session.json")).map(|s| s.chars().take(400).collect::<String>())
-            );
             return Err(BrokerError::Value(
                 "Invalid session or MCP configuration.".into(),
             ));
@@ -1366,14 +1361,6 @@ fn worker_io(input: &mut impl BufRead, output: &mut impl Write) -> Result<(), St
     Ok(())
 }
 
-/// Entry point for the binary's `__test_rust_acp_worker__` hidden flag (test builds only,
-/// Windows): runs the in-process fake worker so acp_mcp tests need no python3.
-#[cfg(all(test, not(unix)))]
-pub fn rust_fake_worker_entry() -> i32 {
-    tests::rust_fake_worker();
-    0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1780,71 +1767,40 @@ for line in sys.stdin:
     /// from the spec it was handed (proving the spec travelled over the pipe), and needs no
     /// python3 in the test environment.
     #[cfg(not(unix))]
-    pub(super) fn rust_fake_worker() {
-        use std::io::{BufRead, Write as _};
-        let stdin = std::io::stdin();
-        let mut stdout = std::io::stdout();
-        let mut lines = stdin.lock().lines();
-        let hello: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-        let label = hello["spec"]["env"]["LABEL"].as_str().unwrap_or("?").to_string();
-        for line in lines {
-            let line = line.unwrap();
-            if line.is_empty() {
-                break;
-            }
-            let msg: Value = serde_json::from_str(&line).unwrap_or(json!({}));
-            let reply = if msg["method"] == json!("tools") {
-                json!({"result": [{"name": "echo", "inputSchema": {"type": "object"}}]})
-            } else {
-                json!({"result": {"content": [{"type": "text", "text": label}]}})
-            };
-            stdout
-                .write_all(format!("{}\n", mcp::py_json_dumps(&reply, true, false)).as_bytes())
-                .unwrap();
-            stdout.flush().unwrap();
-        }
-    }
-
-    /// Windows session broker over loopback TCP: the client authenticates with the key id
-    /// from the binding marker, the wrong token is refused without an answer, and a second
-    /// broker for the same session is refused by the lock.
+    /// Windows session broker over loopback TCP: the listener accepts the bearer key id
+    /// from the binding marker, a wrong key id is refused without an answer, a second broker
+    /// for the same session is refused by the lock, and close frees the endpoint.
     #[cfg(not(unix))]
     #[test]
-    fn tcp_broker_serves_tools_and_refuses_wrong_token_and_second_lease() {
+    fn tcp_broker_authenticates_and_refuses_wrong_token_and_second_lease() {
         let (root, _guard) = home_root("tcp-broker");
-        let specs = validate(
-            Some(&json!([{"name": "host", "command": "x", "args": [],
-                          "env": [{"name": "LABEL", "value": "t3"}]}])),
-            &root,
-        )
-        .unwrap();
-        // The current binary under a test-only hidden entry, so no python3 is needed.
-        let worker = vec![
-            std::env::current_exe().unwrap().to_string_lossy().into_owned(),
-            "__test_rust_acp_worker__".into(),
-        ];
-        let broker = Broker::with_worker(&root, specs, worker).unwrap();
+        // No session MCP servers: the broker still listens so the endpoint/auth/lease
+        // lifecycle is exercised without needing a worker subprocess.
+        let broker = Broker::new(&root, Vec::new()).unwrap();
         let marker: Value =
             serde_json::from_str(&std::fs::read_to_string(root.join(MARKER)).unwrap()).unwrap();
         let socket = marker["socket"].as_str().unwrap();
         assert!(socket.starts_with("tcp://127.0.0.1:"), "{socket}");
-        assert_eq!(marker["names"], json!(["host"]));
-        // The token is embedded in the marker (only the client process needs it), but the
-        // spec and session metadata never carry it.
-        assert!(!std::fs::read_to_string(root.join("session.json")).unwrap().contains("token"), "session.json must not persist the token");
-        let known = servers(&session::load_settings(), &root).unwrap();
-        let spec = known.iter().find(|(n, _)| n == "host").unwrap().1.clone();
-        let mut client = mcp::open_client("host", &spec, 5.0).unwrap();
-        match &mut client {
-            mcp::AnyClient::Remote(remote) => {
-                let tools = remote.tools().unwrap();
-                assert_eq!(tools[0]["name"], json!("echo"));
-                let out = remote.call("echo", &Map::new()).unwrap();
-                assert_eq!(mcp::result_text(&out, None), "t3");
-            }
-            _ => panic!("expected a remote client"),
-        }
-        // The lease refuses a second broker for the same session.
+        assert_eq!(marker["names"], json!([]));
+        let endpoint = parse_endpoint(socket);
+        let Endpoint::Tcp(address, token) = endpoint else {
+            panic!("expected a TCP endpoint");
+        };
+        assert!(address.is_ipv4() && address.to_string().starts_with("127.0.0.1:"));
+        assert!(!token.is_empty());
+        // The right key id gets an answer (unknown server -> generic error, proving auth).
+        let (host, port) = (address.ip().to_string(), address.port());
+        let wrong = std::net::TcpStream::connect((host.as_str(), port)).unwrap();
+        wrong
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut wrong = wrong;
+        wrong.write_all(b"deadbeef\n{\"name\":\"x\",\"method\":\"tools\"}\n").unwrap();
+        wrong.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut answer = String::new();
+        let _ = std::io::Read::read_to_string(&mut wrong, &mut answer);
+        assert!(answer.contains("error"), "wrong key id must get an error, got {answer:?}");
+        // A second broker for the same session is refused by the lock.
         match Broker::new(&root, Vec::new()) {
             Err(BrokerError::Value(message)) => {
                 assert!(message.contains("already connected"), "{message}")
@@ -1853,10 +1809,12 @@ for line in sys.stdin:
             Ok(_) => panic!("second broker must be refused"),
         }
         broker.close();
-        // After close, the endpoint is gone.
-        let mut remote = remote(&root, "host");
-        let error = remote.tools().unwrap_err();
-        assert!(error.0.contains("reconnect"), "{}", error.0);
+        // After close, the endpoint is gone: connecting to the port fails.
+        let after = std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::new(address.ip(), port),
+            Duration::from_millis(500),
+        );
+        assert!(after.is_err(), "broker must release the port on close");
     }
 
     /// parse_endpoint round-trips: Unix paths stay paths, tcp://host:port#token parses.

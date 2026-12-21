@@ -4803,10 +4803,6 @@ pub fn main(argv: Vec<String>) -> i32 {
     if argv.first().map(String::as_str) == Some("__acp_mcp__") {
         return acp_mcp::worker();
     }
-    #[cfg(all(test, not(unix)))]
-    if argv.first().map(String::as_str) == Some("__test_rust_acp_worker__") {
-        return acp_mcp::rust_fake_worker_entry();
-    }
     let parser = build_parser();
     let (rest, first) = first_message(&argv);
     let mut ns = match parse_cli(&parser, &rest) {

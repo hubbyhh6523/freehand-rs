@@ -33,7 +33,8 @@ pub const DISPLAY_NOTE: &str = "\n## Displaying images\n\n\
 pub const INTERACTIVE_NOTE: &str = "\nThis is an interactive session with a person. A reply \
     without a tool call ends your turn and is shown to them; their next message continues the \
     session.\n";
-pub const USER_SETTINGS: [&str; 28] = [
+pub const USER_SETTINGS: [&str; 27] = [
+    "user_agent",
     "model",
     "reasoning_effort",
     "api_base",
@@ -48,8 +49,6 @@ pub const USER_SETTINGS: [&str; 28] = [
     "unbounded_connection_retries",
     "stream_idle_timeout_ms",
     "compaction",
-    "judge",
-    "memory",
     "progress_updates",
     "next_question",
     "send_reasoning",
@@ -64,7 +63,8 @@ pub const USER_SETTINGS: [&str; 28] = [
     "subagent_model",
 ];
 pub const RETRY_BUDGET_S: Option<f64> = None;
-pub const PROVIDER_SETTINGS: [&str; 10] = [
+pub const PROVIDER_SETTINGS: [&str; 11] = [
+    "user_agent",
     "model",
     "api_base",
     "auth",
@@ -76,7 +76,8 @@ pub const PROVIDER_SETTINGS: [&str; 10] = [
     "model_options",
     "service_tier",
 ];
-pub const CONNECTION_SETTINGS: [&str; 13] = [
+pub const CONNECTION_SETTINGS: [&str; 14] = [
+    "user_agent",
     "provider",
     "gateway",
     "reasoning_effort",
@@ -897,12 +898,6 @@ pub fn read_settings() -> Result<Map<String, Value>, SettingsError> {
         )));
     };
     if let Err(exc) = crate::compaction::validate(data.get("compaction")) {
-        return Err(SettingsError(format!("{}: {exc}", path.display())));
-    }
-    if let Err(exc) = crate::judge::validate(data.get("judge")) {
-        return Err(SettingsError(format!("{}: {exc}", path.display())));
-    }
-    if let Err(exc) = crate::memory::validate(data.get("memory")) {
         return Err(SettingsError(format!("{}: {exc}", path.display())));
     }
     Ok(data)
