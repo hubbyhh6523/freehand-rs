@@ -78,7 +78,40 @@ pub fn trace_dir(root: &Path) -> PathBuf {
 // integers as-is, floats by repr() (shortest round-trip, ".0" on integral values, exponent
 // outside [1e-4, 1e16)).
 
-fn write_json_string(out: &mut String, s: &str, ensure_ascii: bool) {
+trait JsonSink {
+    fn push_str(&mut self, s: &str);
+    fn push(&mut self, c: char);
+}
+
+impl JsonSink for String {
+    fn push_str(&mut self, s: &str) {
+        String::push_str(self, s);
+    }
+    fn push(&mut self, c: char) {
+        String::push(self, c);
+    }
+}
+
+/// Hashes and counts the serialized bytes without materializing them: a
+/// request body can be megabytes, and its sha/bytes were computed from a
+/// full clone plus a full serialization on every model call.
+struct HashSink {
+    hasher: Sha256,
+    bytes: usize,
+}
+
+impl JsonSink for HashSink {
+    fn push_str(&mut self, s: &str) {
+        self.hasher.update(s.as_bytes());
+        self.bytes += s.len();
+    }
+    fn push(&mut self, c: char) {
+        let mut buf = [0u8; 4];
+        self.push_str(c.encode_utf8(&mut buf));
+    }
+}
+
+fn write_json_string(out: &mut impl JsonSink, s: &str, ensure_ascii: bool) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -153,7 +186,7 @@ fn py_float(v: f64) -> String {
     out
 }
 
-fn write_json(out: &mut String, v: &Value, ensure_ascii: bool, compact: bool) {
+fn write_json(out: &mut impl JsonSink, v: &Value, ensure_ascii: bool, compact: bool) {
     let (item_sep, key_sep) = if compact { (",", ":") } else { (", ", ": ") };
     match v {
         Value::Null => out.push_str("null"),
@@ -206,6 +239,16 @@ fn json_default(v: &Value) -> String {
     let mut out = String::new();
     write_json(&mut out, v, true, false);
     out
+}
+
+/// (sha256 hex, byte length) of json_default(v), streamed.
+fn json_default_hash(v: &Value) -> (String, usize) {
+    let mut sink = HashSink {
+        hasher: Sha256::new(),
+        bytes: 0,
+    };
+    write_json(&mut sink, v, true, false);
+    (format!("{:x}", sink.hasher.finalize()), sink.bytes)
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -380,18 +423,17 @@ impl Trace {
         }
         // An empty cache_points is falsy in Python: sent unmarked, and no field recorded.
         let points = cache_points.filter(|p| !p.is_empty());
-        let sent = match points {
+        let (sent_sha, sent_bytes) = match points {
             Some(points) => {
                 let mut sent = body_map.clone();
                 sent.insert(
                     key.to_string(),
                     Value::Array(mark_cache_points(items, points)),
                 );
-                Value::Object(sent)
+                json_default_hash(&Value::Object(sent))
             }
-            None => body.clone(),
+            None => json_default_hash(body),
         };
-        let raw = json_default(&sent);
         self.n += 1;
         let frame: Map<String, Value> = body_map
             .iter()
@@ -417,8 +459,8 @@ impl Trace {
         rec.insert("keep".into(), json!(keep));
         rec.insert("add".into(), json!(hs[keep..]));
         rec.insert("items".into(), json!(hs.len()));
-        rec.insert("sha".into(), json!(sha256_hex(raw.as_bytes())));
-        rec.insert("bytes".into(), json!(raw.len()));
+        rec.insert("sha".into(), json!(sent_sha));
+        rec.insert("bytes".into(), json!(sent_bytes));
         if let Some(points) = points {
             rec.insert("cache_points".into(), json!(points));
         }
