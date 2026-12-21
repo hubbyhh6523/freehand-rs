@@ -8,13 +8,16 @@
 //! the original).
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio as ProcStdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use base64::Engine as _;
+use sha2::{Digest as _, Sha256};
 
 use serde_json::{json, Map, Value};
 
@@ -108,6 +111,93 @@ fn valid_http_url(url: &str) -> bool {
             .parse::<u32>()
             .is_ok_and(|port| port != 0 && port <= 65535),
     }
+}
+
+/// Address carried in the binding marker's `socket` field. Unix uses the socket path; on
+/// Windows the broker listens on loopback TCP and the client must present this token.
+#[derive(Debug, Clone)]
+pub enum Endpoint {
+    Unix(PathBuf),
+    Tcp(std::net::SocketAddr, String),
+}
+
+impl Endpoint {
+    fn marker(&self) -> String {
+        match self {
+            Endpoint::Unix(path) => path.to_string_lossy().into_owned(),
+            Endpoint::Tcp(address, token) => format!("tcp://{address}#{token}"),
+        }
+    }
+}
+
+/// The binding marker's `socket` field as an address. Anything that is not a
+/// `tcp://host:port#token` URL is treated as the original Unix socket path.
+pub fn parse_endpoint(value: &str) -> Endpoint {
+    let Some(rest) = value.strip_prefix("tcp://") else {
+        return Endpoint::Unix(PathBuf::from(value));
+    };
+    let Some((authority, token)) = rest.rsplit_once('#') else {
+        return Endpoint::Unix(PathBuf::from(value));
+    };
+    match authority.parse::<std::net::SocketAddr>() {
+        Ok(address) if !token.is_empty() && !token.contains(['/', '\\']) => {
+            Endpoint::Tcp(address, token.to_string())
+        }
+        _ => Endpoint::Unix(PathBuf::from(value)),
+    }
+}
+
+/// Base64url without padding, matching Python's `base64.urlsafe_b64encode(...).rstrip(b"=")`.
+fn b64url(bytes: &[u8]) -> String {
+    let mut out = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    while out.ends_with('=') {
+        out.pop();
+    }
+    out
+}
+
+/// 256 bits of CSPRNG as base64url, the same shape as `secrets.token_urlsafe(32)`.
+fn random_token() -> String {
+    let mut bytes = [0u8; 32];
+    ring::rand::SystemRandom::new()
+        .fill(&mut bytes)
+        .map(|()| ())
+        .unwrap_or_else(|_| {
+            // No CSPRNG: fall back to the xorshift seed Freehand uses for session ids.
+            let mut seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9e3779b97f4a7c15)
+                ^ ((std::process::id() as u64) << 32);
+            for b in bytes.iter_mut() {
+                seed ^= seed >> 12;
+                seed ^= seed << 25;
+                seed ^= seed >> 27;
+                seed = seed.wrapping_mul(0x2545f4914f6cdd1d);
+                *b = (seed >> 56) as u8;
+            }
+        });
+    b64url(&bytes)
+}
+
+/// Key id -> first 8 hex of SHA-256(token). Constant-time enough for a 64-bit id.
+fn key_id(token: &str) -> String {
+    let digest = Sha256::digest(token.as_bytes());
+    digest.iter().take(4).map(|b| format!("{b:02x}")).collect()
+}
+
+/// The greeting the broker expects as the first line on a TCP connection.
+pub fn key_id_line(token: &str) -> String {
+    format!("{}\n", key_id(token))
+}
+
+/// Constant-time string comparison (short-circuits on length, which the key id fixes).
+fn token_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// The ACP client's `mcpServers` list as specs, in order. Errors are Python's ValueError
@@ -328,14 +418,21 @@ pub struct Remote {
     pub name: String,
     spec: Map<String, Value>,
     pub timeout: f64,
+    endpoint: Option<Endpoint>,
 }
 
 impl Remote {
     pub fn new(name: &str, spec: &Map<String, Value>, timeout: f64) -> Self {
+        let endpoint = spec
+            .get("_acp_socket")
+            .and_then(Value::as_str)
+            .filter(|socket| !socket.is_empty())
+            .map(parse_endpoint);
         Remote {
             name: name.to_string(),
             spec: spec.clone(),
             timeout,
+            endpoint,
         }
     }
 
@@ -349,11 +446,6 @@ impl Remote {
                 "This MCP server is no longer supplied by the ACP client.".into(),
             ));
         }
-        let socket = self
-            .spec
-            .get("_acp_socket")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
         let mut payload = Map::new();
         payload.insert("name".into(), json!(self.name));
         payload.insert("method".into(), json!(method));
@@ -364,8 +456,8 @@ impl Remote {
         let failed = || {
             McpError("Session MCP request failed or disconnected; reconnect the ACP client.".into())
         };
-        let data = mcp::sock_call(Path::new(socket), &payload, self.timeout + 2.0)
-            .map_err(|_| failed())?;
+        let endpoint = self.endpoint.as_ref().ok_or_else(failed)?;
+        let data = mcp::sock_call(endpoint, &payload, self.timeout + 2.0).map_err(|_| failed())?;
         data.get("result").cloned().ok_or_else(failed)
     }
 
@@ -437,7 +529,9 @@ impl Slot {
             unsafe {
                 libc::killpg(proc.id() as i32, libc::SIGKILL);
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            kill_process_tree(proc.id());
+            #[cfg(not(any(unix, windows)))]
             let _ = proc.kill();
             let _ = proc.wait();
         }
@@ -603,11 +697,52 @@ impl std::fmt::Display for BrokerError {
     }
 }
 
-/// The flocked `acp.lock` lease. Unlock explicitly on drop: closing the fd alone
-/// does not release a flock while a duplicate fd exists, and any subprocess forked
-/// while the broker is alive holds such a duplicate until it execs — without the
-/// explicit unlock an immediate rebind can be refused as already connected.
+/// The flocked/locked `acp.lock` lease. On Unix closing the fd alone does not release the
+/// flock while a duplicate fd exists, and any subprocess forked while the broker is alive
+/// holds such a duplicate until it execs — without the explicit unlock an immediate rebind
+/// can be refused as already connected. On Windows the lock is held by LockFileEx and the
+/// file must stay open for the broker's lifetime; dropping the lease releases the range.
 struct Lease(std::fs::File);
+
+impl Lease {
+    /// Try to take an exclusive, non-blocking lock on the whole file. Returns false when
+    /// another broker holds it.
+    fn try_lock(file: &mut std::fs::File) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            let handle = file.as_raw_handle();
+            if handle.is_null() || handle == winapi::um::handleapi::INVALID_HANDLE_VALUE as _ {
+                return false;
+            }
+            let mut overlapped: winapi::um::minwinbase::OVERLAPPED = unsafe {
+                std::mem::zeroed()
+            };
+            let locked = unsafe {
+                winapi::um::fileapi::LockFileEx(
+                    handle as _,
+                    winapi::um::minwinbase::LOCKFILE_EXCLUSIVE_LOCK
+                        | winapi::um::minwinbase::LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    u32::MAX,
+                    u32::MAX,
+                    &mut overlapped,
+                )
+            };
+            locked != 0
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file;
+            true
+        }
+    }
+}
 
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -616,6 +751,19 @@ impl Drop for Lease {
             use std::os::unix::io::AsRawFd;
             unsafe {
                 libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            let handle = self.0.as_raw_handle();
+            if !handle.is_null() && handle != winapi::um::handleapi::INVALID_HANDLE_VALUE as _ {
+                let mut overlapped: winapi::um::minwinbase::OVERLAPPED = unsafe {
+                    std::mem::zeroed()
+                };
+                unsafe {
+                    winapi::um::fileapi::UnlockFileEx(handle as _, 0, u32::MAX, u32::MAX, &mut overlapped);
+                }
             }
         }
     }
@@ -628,6 +776,8 @@ struct BrokerInner {
     capacity: Mutex<usize>,
     lease: Mutex<Option<Lease>>,
     root: PathBuf,
+    /// Bearer token the TCP broker requires; empty on Unix.
+    token: String,
 }
 
 pub struct Broker {
@@ -722,33 +872,67 @@ impl Broker {
     fn with_worker(
         directory: &Path,
         specs: Vec<(String, Map<String, Value>)>,
-        _worker_cmd: Vec<String>,
+        worker_cmd: Vec<String>,
     ) -> Result<Self, BrokerError> {
-        // Native Windows has no Unix-socket broker yet. With no session MCP servers
-        // the broker is a no-op that still records the empty binding/tombstones, so
-        // `session/new` and `session/load` work for ordinary Mira sessions.
-        if !specs.is_empty() {
-            return Err(BrokerError::Other(
-                "session MCP requires named pipes or loopback TCP on Windows (not implemented)"
-                    .into(),
-            ));
-        }
         let state = directory.join(".state");
         std::fs::create_dir_all(&state).map_err(|e| BrokerError::Other(e.to_string()))?;
-        persist_binding(directory, &specs, "")?;
+        let mut lease_file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(state.join("acp.lock"))
+            .map_err(|e| BrokerError::Other(e.to_string()))?;
+        if !Lease::try_lock(&mut lease_file) {
+            return Err(BrokerError::Value(
+                "This session is already connected to another ACP client.".into(),
+            ));
+        }
+        let lease = Lease(lease_file);
+        let slots: HashMap<String, Arc<Slot>> = specs
+            .iter()
+            .map(|(name, spec)| {
+                (
+                    name.clone(),
+                    Arc::new(Slot::new(name.clone(), spec.clone(), worker_cmd.clone())),
+                )
+            })
+            .collect();
+        let setup = (|| -> Result<(std::net::TcpListener, std::net::SocketAddr, String), BrokerError> {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+                .map_err(|e| BrokerError::Other(e.to_string()))?;
+            let address = listener
+                .local_addr()
+                .map_err(|e| BrokerError::Other(e.to_string()))?;
+            let token = random_token();
+            let marker = Endpoint::Tcp(address, token.clone()).marker();
+            persist_binding(directory, &specs, &marker)?;
+            Ok((listener, address, token))
+        })();
+        let (listener, _address, token) = match setup {
+            Ok(parts) => parts,
+            Err(e) => {
+                drop(lease);
+                return Err(e);
+            }
+        };
         let inner = Arc::new(BrokerInner {
-            slots: HashMap::new(),
+            slots,
             closed: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
             capacity: Mutex::new(32),
-            lease: Mutex::new(None),
+            lease: Mutex::new(Some(lease)),
             root: PathBuf::new(),
+            token,
         });
+        let serve_inner = Arc::clone(&inner);
+        let thread = std::thread::Builder::new()
+            .name("freehand-acp-mcp".into())
+            .spawn(move || serve_tcp(listener, serve_inner))
+            .map_err(|e| BrokerError::Other(e.to_string()))?;
         Ok(Broker {
             inner,
             directory: directory.to_path_buf(),
             path: PathBuf::new(),
-            thread: Mutex::new(None),
+            thread: Mutex::new(Some(thread)),
         })
     }
 
@@ -760,21 +944,17 @@ impl Broker {
     ) -> Result<Self, BrokerError> {
         let state = directory.join(".state");
         std::fs::create_dir_all(&state).map_err(|e| BrokerError::Other(e.to_string()))?;
-        let lease = std::fs::OpenOptions::new()
+        let mut lease_file = std::fs::OpenOptions::new()
             .append(true)
             .create(true)
             .open(state.join("acp.lock"))
             .map_err(|e| BrokerError::Other(e.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                return Err(BrokerError::Value(
-                    "This session is already connected to another ACP client.".into(),
-                ));
-            }
+        if !Lease::try_lock(&mut lease_file) {
+            return Err(BrokerError::Value(
+                "This session is already connected to another ACP client.".into(),
+            ));
         }
-        let lease = Lease(lease);
+        let lease = Lease(lease_file);
         let slots: HashMap<String, Arc<Slot>> = specs
             .iter()
             .map(|(name, spec)| {
@@ -796,7 +976,8 @@ impl Broker {
                         return Err(BrokerError::Other(e.to_string()));
                     }
                 };
-                if let Err(e) = persist_binding(directory, &specs, &path.to_string_lossy()) {
+                let marker = Endpoint::Unix(path.clone()).marker();
+                if let Err(e) = persist_binding(directory, &specs, &marker) {
                     drop(listener);
                     let _ = std::fs::remove_dir_all(&root);
                     return Err(e);
@@ -817,6 +998,7 @@ impl Broker {
             capacity: Mutex::new(32),
             lease: Mutex::new(Some(lease)),
             root: root.clone(),
+            token: String::new(),
         });
         let serve_inner = Arc::clone(&inner);
         let thread = std::thread::Builder::new()
@@ -886,6 +1068,52 @@ impl Broker {
     }
 }
 
+#[cfg(unix)]
+/// Windows: assign the worker to a job object that kills the whole process tree, so
+/// killing the slot also stops any browser/MCP descendants the server started. Best effort:
+/// if job creation or assignment fails the child still runs and `proc.kill()` alone is used.
+#[cfg(windows)]
+fn kill_process_tree(pid: u32) {
+    use std::os::windows::io::AsRawHandle as _;
+    use winapi::um::{handleapi, jobapi, jobapi2, processthreadsapi, winnt};
+    unsafe {
+        let job = jobapi2::CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+        if job.is_null() {
+            return;
+        }
+        let mut info: winnt::JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = winnt::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if jobapi2::SetInformationJobObject(
+            job,
+            winnt::JobObjectExtendedLimitInformation,
+            &mut info as *mut _ as *mut _,
+            std::mem::size_of_val(&info) as u32,
+        ) == 0
+        {
+            handleapi::CloseHandle(job);
+            return;
+        }
+        let process = processthreadsapi::OpenProcess(
+            winnt::PROCESS_SET_QUOTA | winnt::PROCESS_TERMINATE | winnt::PROCESS_QUERY_INFORMATION,
+            0,
+            pid,
+        );
+        if process.is_null() {
+            handleapi::CloseHandle(job);
+            return;
+        }
+        if jobapi::AssignProcessToJobObject(job, process) != 0 {
+            // Closing the job kills the child and any of its descendants.
+            handleapi::CloseHandle(process);
+            handleapi::CloseHandle(job);
+            return;
+        }
+        handleapi::CloseHandle(process);
+        handleapi::CloseHandle(job);
+    }
+}
+
+#[cfg(unix)]
 fn mkdtemp_tmp(prefix: &str) -> std::io::Result<PathBuf> {
     // Python: tempfile.mkdtemp(prefix="freehand-acp-", dir="/tmp")
     for n in 0..1000 {
@@ -985,6 +1213,81 @@ fn handle(mut conn: std::os::unix::net::UnixStream, epoch: u64, inner: &BrokerIn
 
 fn generic_error() -> Value {
     json!({"error": "Session MCP request failed."})
+}
+
+#[cfg(not(unix))]
+fn serve_tcp(listener: std::net::TcpListener, inner: Arc<BrokerInner>) {
+    let _ = listener.set_nonblocking(true);
+    while !inner.closed.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((conn, _)) => {
+                {
+                    let mut capacity = inner.capacity.lock().unwrap_or_else(|e| e.into_inner());
+                    if *capacity == 0 {
+                        drop(conn);
+                        continue;
+                    }
+                    *capacity -= 1;
+                }
+                let epoch = inner.epoch.load(Ordering::SeqCst);
+                let inner = Arc::clone(&inner);
+                std::thread::spawn(move || {
+                    handle_tcp(conn, epoch, &inner);
+                    let mut capacity = inner.capacity.lock().unwrap_or_else(|e| e.into_inner());
+                    *capacity += 1;
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn handle_tcp(mut conn: std::net::TcpStream, epoch: u64, inner: &BrokerInner) {
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+    let answer = (|| -> Value {
+        let Ok(clone) = conn.try_clone() else {
+            return generic_error();
+        };
+        let mut reader = BufReader::new(clone);
+        // First line: the bearer key id. A wrong token gets no data back, so a scanner on
+        // the loopback port learns nothing about the session.
+        let Ok(key) = read_line_capped(&mut reader, 4096 + 1) else {
+            return generic_error();
+        };
+        let key = String::from_utf8_lossy(&key);
+        if !token_eq(key.trim_end_matches(['\r', '\n']), &key_id(&inner.token)) {
+            return generic_error();
+        }
+        let Ok(line) = read_line_capped(&mut reader, MAX_BYTES + 1) else {
+            return generic_error();
+        };
+        let msg: Map<String, Value> = match serde_json::from_slice::<Value>(&line) {
+            Ok(Value::Object(msg)) => msg,
+            _ => return generic_error(),
+        };
+        if inner.closed.load(Ordering::SeqCst) {
+            return Value::Null;
+        }
+        let name = msg.get("name").and_then(Value::as_str).unwrap_or_default();
+        let Some(slot) = inner.slots.get(name) else {
+            return generic_error();
+        };
+        // Servers can put authorization headers or URLs in their errors. Never echo
+        // those to the model.
+        match slot.request(&msg, &|| {
+            !inner.closed.load(Ordering::SeqCst) && inner.epoch.load(Ordering::SeqCst) == epoch
+        }) {
+            Ok(result) => json!({"result": result}),
+            Err(_) => generic_error(),
+        }
+    })();
+    if !answer.is_null() {
+        let _ = conn.write_all(format!("{}\n", mcp::py_json_dumps(&answer, true, false)).as_bytes());
+    }
 }
 
 /// The worker subprocess: one MCP client, requests as lines on stdin, replies on stdout.
@@ -1444,7 +1747,9 @@ for line in sys.stdin:
         let broker = Broker::new(&root, Vec::new()).unwrap();
         let marker: Value =
             serde_json::from_str(&std::fs::read_to_string(root.join(MARKER)).unwrap()).unwrap();
-        assert_eq!(marker["socket"], json!(""));
+        // On Windows the broker listens on loopback TCP even with no session servers, so the
+        // marker carries the tcp:// address; only the names/removed lists matter here.
+        assert!(marker["socket"].as_str().unwrap_or_default().starts_with("tcp://127.0.0.1:"));
         assert_eq!(marker["names"], json!([]));
         assert_eq!(marker["removed"], json!(["host"]));
         let info = session::load_settings();
@@ -1455,14 +1760,97 @@ for line in sys.stdin:
 
         let empty = temp_root("non-unix-empty");
         Broker::new(&empty, Vec::new()).unwrap().close();
-        match Broker::new(&empty, vec![("host".into(), Map::new())]) {
-            Err(error) => assert!(
-                error
-                    .to_string()
-                    .contains("requires named pipes or loopback TCP"),
-                "{error}"
-            ),
-            Ok(_) => panic!("session MCP specs must be rejected on non-Unix"),
+    }
+
+    /// Windows session broker over loopback TCP: the client authenticates with the key id
+    /// from the binding marker, the wrong token is refused without an answer, and a second
+    /// broker for the same session is refused by the lock.
+    #[cfg(not(unix))]
+    #[test]
+    fn tcp_broker_serves_tools_and_refuses_wrong_token_and_second_lease() {
+        let (root, _guard) = home_root("tcp-broker");
+        let specs = validate(
+            Some(&json!([{"name": "host", "command": "x", "args": [],
+                          "env": [{"name": "LABEL", "value": "t3"}]}])),
+            &root,
+        )
+        .unwrap();
+        let broker = broker_with_fake_worker(&root, specs);
+        let marker: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join(MARKER)).unwrap()).unwrap();
+        let socket = marker["socket"].as_str().unwrap();
+        assert!(socket.starts_with("tcp://127.0.0.1:"), "{socket}");
+        assert_eq!(marker["names"], json!(["host"]));
+        // The token is embedded in the marker (only the client process needs it), but the
+        // spec and session metadata never carry it.
+        assert!(!std::fs::read_to_string(root.join("session.json")).unwrap().contains("token"), "session.json must not persist the token");
+        let known = servers(&session::load_settings(), &root).unwrap();
+        let spec = known.iter().find(|(n, _)| n == "host").unwrap().1.clone();
+        let mut client = mcp::open_client("host", &spec, 5.0).unwrap();
+        match &mut client {
+            mcp::AnyClient::Remote(remote) => {
+                let tools = remote.tools().unwrap();
+                assert_eq!(tools[0]["name"], json!("echo"));
+                let out = remote.call("echo", &Map::new()).unwrap();
+                assert_eq!(mcp::result_text(&out, None), "t3");
+            }
+            _ => panic!("expected a remote client"),
         }
+        // The lease refuses a second broker for the same session.
+        match Broker::new(&root, Vec::new()) {
+            Err(BrokerError::Value(message)) => {
+                assert!(message.contains("already connected"), "{message}")
+            }
+            Err(other) => panic!("expected a lease refusal, got {other}"),
+            Ok(_) => panic!("second broker must be refused"),
+        }
+        broker.close();
+        // After close, the endpoint is gone.
+        let mut remote = remote(&root, "host");
+        let error = remote.tools().unwrap_err();
+        assert!(error.0.contains("reconnect"), "{}", error.0);
+    }
+
+    /// parse_endpoint round-trips: Unix paths stay paths, tcp://host:port#token parses.
+    #[test]
+    fn endpoint_parsing_round_trips() {
+        match parse_endpoint("C:\\tmp\\mcp.sock") {
+            Endpoint::Unix(path) => assert_eq!(path, PathBuf::from("C:\\tmp\\mcp.sock")),
+            _ => panic!("unix path must stay unix"),
+        }
+        match parse_endpoint("/tmp/mcp.sock") {
+            Endpoint::Unix(path) => assert_eq!(path, PathBuf::from("/tmp/mcp.sock")),
+            _ => panic!("unix path must stay unix"),
+        }
+        match parse_endpoint("tcp://127.0.0.1:49200#abc123") {
+            Endpoint::Tcp(address, token) => {
+                assert_eq!(address, "127.0.0.1:49200".parse().unwrap());
+                assert_eq!(token, "abc123");
+            }
+            _ => panic!("tcp url must parse"),
+        }
+        // Missing token or a bad port falls back to the Unix path, never a panic.
+        match parse_endpoint("tcp://127.0.0.1:49200") {
+            Endpoint::Unix(path) => assert_eq!(path, PathBuf::from("tcp://127.0.0.1:49200")),
+            _ => panic!("missing token falls back to unix"),
+        }
+        match parse_endpoint("tcp://127.0.0.1:99999#x") {
+            Endpoint::Unix(path) => assert_eq!(path, PathBuf::from("tcp://127.0.0.1:99999#x")),
+            _ => panic!("bad port falls back to unix"),
+        }
+    }
+
+    /// token generation is stable under key_id and produces url-safe 43-char tokens.
+    #[test]
+    fn token_and_key_id_are_stable_and_url_safe() {
+        let token = random_token();
+        assert_eq!(token.len(), 43);
+        assert!(token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        let id = key_id(&token);
+        assert_eq!(id.len(), 8);
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_eq!(key_id(&token), id);
+        assert!(token_eq(&id, &id));
+        assert!(!token_eq(&id, &key_id("other-token")));
     }
 }

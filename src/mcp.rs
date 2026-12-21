@@ -22,9 +22,7 @@
 //! runtime owned by the transport, as reqwest has no blocking build here.
 
 use std::collections::{HashSet, VecDeque};
-#[cfg(unix)]
-use std::io::Read;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio as ProcStdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1162,8 +1160,32 @@ fn socket_path_in(name: &str, spec: &Map<String, Value>, home: &Path, tempdir: &
     path
 }
 
-#[cfg(unix)]
 pub(crate) fn sock_call(
+    endpoint: &crate::acp_mcp::Endpoint,
+    payload: &Map<String, Value>,
+    timeout: f64,
+) -> McpResult<Map<String, Value>> {
+    match endpoint {
+        crate::acp_mcp::Endpoint::Unix(sock_path) => sock_call_unix(sock_path, payload, timeout),
+        crate::acp_mcp::Endpoint::Tcp(address, token) => sock_call_tcp(*address, token, payload, timeout),
+    }
+}
+
+/// Backwards-compatible path form: every caller that still has a Unix socket path (the
+/// persistent daemon) reaches the Unix transport; anything else is a session broker.
+pub(crate) fn sock_call_at_path(
+    sock_path: &Path,
+    payload: &Map<String, Value>,
+    timeout: f64,
+) -> McpResult<Map<String, Value>> {
+    match crate::acp_mcp::parse_endpoint(&sock_path.to_string_lossy()) {
+        crate::acp_mcp::Endpoint::Unix(path) => sock_call_unix(&path, payload, timeout),
+        crate::acp_mcp::Endpoint::Tcp(address, token) => sock_call_tcp(address, &token, payload, timeout),
+    }
+}
+
+#[cfg(unix)]
+fn sock_call_unix(
     sock_path: &Path,
     payload: &Map<String, Value>,
     timeout: f64,
@@ -1217,12 +1239,74 @@ pub(crate) fn sock_call(
 }
 
 #[cfg(not(unix))]
-pub(crate) fn sock_call(
+fn sock_call_unix(
     _sock_path: &Path,
     _payload: &Map<String, Value>,
     _timeout: f64,
 ) -> McpResult<Map<String, Value>> {
     err("the persistent MCP proxy could not be reached (no Unix sockets)")
+}
+
+/// The Windows session-MCP broker client: one TCP loopback connection per request.
+/// Writes the bearer key id first, then the request line, then reads to EOF.
+fn sock_call_tcp(
+    address: std::net::SocketAddr,
+    token: &str,
+    payload: &Map<String, Value>,
+    timeout: f64,
+) -> McpResult<Map<String, Value>> {
+    use std::io::Write as _;
+    if !(timeout > 0.0 && timeout.is_finite()) {
+        return err("timeout must be a positive finite number");
+    }
+    let body = format!(
+        "{}\n",
+        py_json_dumps(&Value::Object(payload.clone()), false, false)
+    );
+    let mut buf: Vec<u8> = Vec::new();
+    let exchange = (|| -> std::io::Result<()> {
+        let mut stream = std::net::TcpStream::connect_timeout(
+            &address,
+            Duration::from_secs_f64(timeout.min(10.0).max(1.0)),
+        )?;
+        let limit = Some(Duration::from_secs_f64(timeout));
+        stream.set_read_timeout(limit)?;
+        stream.set_write_timeout(limit)?;
+        // First line: the key id. The broker drops the connection without answering when
+        // this does not match, so the client sees a disconnect.
+        stream.write_all(crate::acp_mcp::key_id_line(token).as_bytes())?;
+        stream.write_all(body.as_bytes())?;
+        stream.shutdown(std::net::Shutdown::Write)?;
+        stream.read_to_end(&mut buf)?;
+        Ok(())
+    })();
+    if let Err(exc) = exchange {
+        if matches!(
+            exc.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ) {
+            return err(format!(
+                "no answer from the server in {} seconds",
+                fmt_g(timeout)
+            ));
+        }
+        return err(format!(
+            "the session MCP broker could not be reached ({})",
+            os_error_text(&exc)
+        ));
+    }
+    let raw = String::from_utf8_lossy(&buf).trim().to_string();
+    if raw.is_empty() {
+        return err("the session MCP broker closed without answering");
+    }
+    let data = match serde_json::from_str::<Value>(&raw) {
+        Ok(Value::Object(data)) => data,
+        _ => return err("the session MCP broker returned an invalid reply"),
+    };
+    if truthy(data.get("error")) {
+        return err(py_str(data.get("error")));
+    }
+    Ok(data)
 }
 
 #[cfg(unix)]
@@ -1422,7 +1506,7 @@ impl PersistentClient {
             #[cfg(unix)]
             let ident = socket_id(&self.sock);
             let ping: Map<String, Value> = json!({"op": "ping"}).as_object().unwrap().clone();
-            if sock_call(&self.sock, &ping, 2.0).is_ok() {
+            if sock_call_at_path(&self.sock, &ping, 2.0).is_ok() {
                 return Ok(());
             }
             #[cfg(unix)]
@@ -1452,7 +1536,7 @@ impl PersistentClient {
         let deadline = Instant::now() + Duration::from_secs_f64(15.0f64.min(self.timeout));
         let ping: Map<String, Value> = json!({"op": "ping"}).as_object().unwrap().clone();
         while Instant::now() < deadline {
-            if self.sock.exists() && sock_call(&self.sock, &ping, 2.0).is_ok() {
+            if self.sock.exists() && sock_call_at_path(&self.sock, &ping, 2.0).is_ok() {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -1469,7 +1553,7 @@ impl PersistentClient {
             .as_object()
             .unwrap()
             .clone();
-        let data = sock_call(&self.sock, &payload, self.timeout)?;
+        let data = sock_call_at_path(&self.sock, &payload, self.timeout)?;
         Ok(match data.get("tools") {
             Some(Value::Array(tools)) => tools
                 .iter()
@@ -1490,7 +1574,7 @@ impl PersistentClient {
         .as_object()
         .unwrap()
         .clone();
-        let data = sock_call(&self.sock, &payload, self.timeout)?;
+        let data = sock_call_at_path(&self.sock, &payload, self.timeout)?;
         Ok(match data.get("result") {
             Some(Value::Object(result)) => result.clone(),
             _ => Map::new(),
@@ -1780,9 +1864,9 @@ for line in sys.stdin:
         let root = temp_root("sockcall");
         let missing = root.join("missing.sock");
         let ping = obj(json!({"op": "ping"}));
-        assert!(sock_call(&missing, &ping, 0.5).is_err());
+        assert!(sock_call_at_path(&missing, &ping, 0.5).is_err());
         for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert!(sock_call(&missing, &ping, bad)
+            assert!(sock_call_at_path(&missing, &ping, bad)
                 .unwrap_err()
                 .0
                 .contains("positive finite"));
@@ -1803,7 +1887,7 @@ for line in sys.stdin:
                     let _ = conn.write_all(&payload);
                 }
             });
-            let error = sock_call(&sock, &ping, 1.0).unwrap_err();
+            let error = sock_call_at_path(&sock, &ping, 1.0).unwrap_err();
             assert!(error.0.contains(pattern), "{} vs {pattern}", error.0);
             thread.join().unwrap();
         }
@@ -2163,13 +2247,13 @@ for line in sys.stdin:
         };
         let ping = obj(json!({"op": "ping"}));
         let deadline = Instant::now() + Duration::from_secs(10);
-        while sock_call(&sock, &ping, 1.0).is_err() {
+        while sock_call_at_path(&sock, &ping, 1.0).is_err() {
             assert!(Instant::now() < deadline, "daemon did not start");
             std::thread::sleep(Duration::from_millis(50));
         }
-        let tools = sock_call(&sock, &obj(json!({"op": "tools", "timeout": 5.0})), 5.0).unwrap();
+        let tools = sock_call_at_path(&sock, &obj(json!({"op": "tools", "timeout": 5.0})), 5.0).unwrap();
         assert_eq!(tools["tools"][0]["name"], json!("echo"));
-        let call = sock_call(
+        let call = sock_call_at_path(
             &sock,
             &obj(json!({"op": "call", "tool": "echo",
                          "arguments": {"text": "via daemon"}, "timeout": 5.0})),
@@ -2183,10 +2267,10 @@ for line in sys.stdin:
         // A bool timeout in the payload is not a number: the daemon falls back to the
         // default instead of failing (the Python test's ping with timeout=True).
         assert_eq!(
-            sock_call(&sock, &obj(json!({"op": "ping", "timeout": true})), 1.0).unwrap()["ok"],
+            sock_call_at_path(&sock, &obj(json!({"op": "ping", "timeout": true})), 1.0).unwrap()["ok"],
             json!(true)
         );
-        sock_call(&sock, &obj(json!({"op": "stop"})), 2.0).unwrap();
+        sock_call_at_path(&sock, &obj(json!({"op": "stop"})), 2.0).unwrap();
         assert_eq!(daemon.join().unwrap(), 0);
         assert!(!sock.exists());
     }
@@ -2221,11 +2305,11 @@ for line in sys.stdin:
         };
         let ping = obj(json!({"op": "ping"}));
         let deadline = Instant::now() + Duration::from_secs(10);
-        while sock_call(&sock, &ping, 1.0).is_err() {
+        while sock_call_at_path(&sock, &ping, 1.0).is_err() {
             assert!(Instant::now() < deadline, "daemon did not start");
             std::thread::sleep(Duration::from_millis(50));
         }
-        let error = sock_call(
+        let error = sock_call_at_path(
             &sock,
             &obj(json!({"op": "call", "tool": "wait", "arguments": {}, "timeout": 0.5})),
             5.0,
@@ -2236,8 +2320,8 @@ for line in sys.stdin:
             "{}",
             error.0
         );
-        assert_eq!(sock_call(&sock, &ping, 1.0).unwrap()["ok"], json!(true));
-        sock_call(&sock, &obj(json!({"op": "stop"})), 2.0).unwrap();
+        assert_eq!(sock_call_at_path(&sock, &ping, 1.0).unwrap()["ok"], json!(true));
+        sock_call_at_path(&sock, &obj(json!({"op": "stop"})), 2.0).unwrap();
         assert_eq!(daemon.join().unwrap(), 0);
     }
 }

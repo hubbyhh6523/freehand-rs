@@ -1,0 +1,47 @@
+name: windows-freehand
+
+on:
+  push:
+    branches: [windows-session-mcp, main]
+    paths: ["src/**", "Cargo.toml", "Cargo.lock", ".github/workflows/windows-freehand.yml"]
+  pull_request:
+    paths: ["src/**", "Cargo.toml", "Cargo.lock", ".github/workflows/windows-freehand.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+
+      - name: Check, lint and test
+        run: |
+          cargo clippy --release --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+          cargo test --release --target x86_64-pc-windows-msvc
+
+      - name: Build freehand.exe
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Stage
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path stage | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\freehand.exe stage\
+          Compress-Archive -Path stage\* -DestinationPath "freehand-windows-x64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freehand-windows-x64
+          path: |
+            freehand-windows-x64.zip
+            target/x86_64-pc-windows-msvc/release/freehand.exe

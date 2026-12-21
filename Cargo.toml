@@ -37,6 +37,9 @@ unicode-width = "0.2.3"
 libc = "0.2"
 portable-pty = "0.9"
 
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = ["handleapi", "jobapi", "jobapi2", "minwinbase", "processthreadsapi", "winnt", "fileapi"] }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

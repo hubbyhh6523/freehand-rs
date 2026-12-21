@@ -22,9 +22,10 @@ On Windows (native, no WSL2) build with the GNU toolchain
 over stdio so it can be added as a custom ACP agent (start command `freehand acp`).
 The shell tool defaults to `cmd.exe /D /S /C`; set `shell` in config.json (or
 `FREEHAND_SHELL`) to `bash` (Git Bash/MSYS2), `powershell` or `cmd` to override.
-ACP `session/new` currently accepts only an empty `mcpServers` list on Windows;
-session MCP servers, integrated terminals and the Copilot Python bridge are not
-ported to Windows yet. Builds on Windows; cross builds verified:
+ACP `session/new`/`session/load` accept `mcpServers` on Windows: the broker listens
+on loopback TCP (`tcp://127.0.0.1:<port>#<token>` in the binding marker) and the
+client authenticates with a per-session bearer token; integrated terminals and the
+Copilot Python bridge are not ported to Windows yet. Builds on Windows; cross builds verified:
 `x86_64-unknown-linux-musl` (static), `x86_64-pc-windows-gnu`,
 `aarch64-unknown-linux-musl`. Desktop (Electron shell) bundles the Rust binary
 via `desktop/scripts/bundle-cli.sh`.

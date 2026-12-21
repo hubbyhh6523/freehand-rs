@@ -642,6 +642,7 @@ dependencies = [
  "tracing",
  "unicode-width",
  "webpki-roots 1.0.12",
+ "winapi",
 ]
 
 [[package]]
