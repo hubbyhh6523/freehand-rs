@@ -2500,6 +2500,56 @@ fn transcript_items(d: &Path) -> Vec<Map<String, Value>> {
     }
 }
 
+/// How many items transcript.json holds, counted by streaming: callers that
+/// only need the count (a busy session's state) must not build the whole
+/// item tree of a large transcript.
+pub fn transcript_items_len(d: &Path) -> usize {
+    use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+    fn count_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<usize, A::Error> {
+        let mut n = 0;
+        while seq.next_element::<IgnoredAny>()?.is_some() {
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    struct CountSeed;
+    impl<'de> DeserializeSeed<'de> for CountSeed {
+        type Value = usize;
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<usize, D::Error> {
+            struct CountVisitor;
+            impl<'de> Visitor<'de> for CountVisitor {
+                type Value = usize;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("an items array")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<usize, A::Error> {
+                    count_seq(seq)
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<usize, A::Error> {
+                    let mut n = 0;
+                    while let Some(key) = map.next_key::<String>()? {
+                        if key == "items" {
+                            n = map.next_value_seed(CountSeed)?;
+                        } else {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    Ok(n)
+                }
+            }
+            d.deserialize_any(CountVisitor)
+        }
+    }
+
+    let Ok(file) = std::fs::File::open(d.join("transcript.json")) else {
+        return 0;
+    };
+    let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
+    CountSeed.deserialize(&mut de).unwrap_or(0)
+}
+
 /// The person's first words in the session, without the context block that precedes them.
 /// Streams the transcript and stops at the first user item: listing sessions
 /// must not parse a whole large transcript just for an untitled one's title.
@@ -4010,6 +4060,22 @@ mod tests {
             assert_eq!(item["meta"], json!({}));
             assert_eq!(item["has_messages"], json!(true));
         }
+    }
+
+    #[test]
+    fn transcript_items_len_counts_wrapped_bare_and_broken() {
+        let root = temp_root("items-len");
+        std::fs::write(
+            root.join("transcript.json"),
+            r#"{"items":[{"role":"user"},{"role":"assistant"},3]}"#,
+        )
+        .unwrap();
+        assert_eq!(transcript_items_len(&root), 3);
+        std::fs::write(root.join("transcript.json"), r#"[{"a":1},{"b":2}]"#).unwrap();
+        assert_eq!(transcript_items_len(&root), 2);
+        std::fs::write(root.join("transcript.json"), "not json").unwrap();
+        assert_eq!(transcript_items_len(&root), 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

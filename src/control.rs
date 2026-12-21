@@ -1607,18 +1607,9 @@ impl Inner {
     fn items_len(&self) -> usize {
         match self.agent.try_lock() {
             Ok(agent) => agent.items_len(),
-            Err(_) => std::fs::read_to_string(self.dir.join("transcript.json"))
-                .ok()
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                .and_then(|v| match v {
-                    Value::Object(map) => map
-                        .get("items")
-                        .and_then(Value::as_array)
-                        .map(|items| items.len()),
-                    Value::Array(items) => Some(items.len()),
-                    _ => None,
-                })
-                .unwrap_or(0),
+            // Busy: count by streaming instead of parsing the whole
+            // transcript into a value tree on every state poll.
+            Err(_) => session::transcript_items_len(&self.dir),
         }
     }
 
