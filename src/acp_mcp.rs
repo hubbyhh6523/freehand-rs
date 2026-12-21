@@ -8,7 +8,7 @@
 //! the original).
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio as ProcStdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
+use ring::rand::SecureRandom as _;
 use sha2::{Digest as _, Sha256};
 
 use serde_json::{json, Map, Value};
@@ -1068,7 +1069,6 @@ impl Broker {
     }
 }
 
-#[cfg(unix)]
 /// Windows: assign the worker to a job object that kills the whole process tree, so
 /// killing the slot also stops any browser/MCP descendants the server started. Best effort:
 /// if job creation or assignment fails the child still runs and `proc.kill()` alone is used.
