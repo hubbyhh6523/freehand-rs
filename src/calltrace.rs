@@ -321,13 +321,16 @@ fn lines(path: &Path) -> Vec<Value> {
 }
 
 fn append_line(path: &Path, line: &str) {
+    append_text(path, &format!("{line}\n"));
+}
+
+fn append_text(path: &Path, text: &str) {
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .unwrap_or_else(|e| panic!("open trace file {} for append: {e}", path.display()));
-    f.write_all(line.as_bytes())
-        .and_then(|()| f.write_all(b"\n"))
+    f.write_all(text.as_bytes())
         .unwrap_or_else(|e| panic!("append to trace file {}: {e}", path.display()));
 }
 
@@ -337,6 +340,9 @@ pub struct Trace {
     pub blobs: PathBuf,
     pub requests: PathBuf,
     pub seen: HashSet<String>,
+    /// New blob lines not yet appended; flushed in one append before the
+    /// record that references them (write()).
+    pending_blobs: Vec<String>,
     /// The last request's number and item hashes.
     pub n: i64,
     pub last: Vec<String>,
@@ -380,6 +386,7 @@ impl Trace {
             blobs,
             requests,
             seen,
+            pending_blobs: Vec::new(),
             n,
             last,
         }
@@ -390,7 +397,8 @@ impl Trace {
         let text = json_compact(value);
         let h = sha256_hex(text.as_bytes());
         if !self.seen.contains(&h) {
-            append_line(&self.blobs, &format!("{{\"h\":\"{h}\",\"v\":{text}}}"));
+            self.pending_blobs
+                .push(format!("{{\"h\":\"{h}\",\"v\":{text}}}"));
             self.seen.insert(h.clone());
         }
         h
@@ -517,7 +525,13 @@ impl Trace {
         self.write(&Value::Object(rec));
     }
 
-    fn write(&self, rec: &Value) {
+    fn write(&mut self, rec: &Value) {
+        if !self.pending_blobs.is_empty() {
+            let mut text = self.pending_blobs.join("\n");
+            text.push('\n');
+            self.pending_blobs.clear();
+            append_text(&self.blobs, &text);
+        }
         append_line(&self.requests, &json_compact(rec));
     }
 }
