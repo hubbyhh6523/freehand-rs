@@ -2482,9 +2482,11 @@ fn transcript_items(d: &Path) -> Vec<Map<String, Value>> {
     let Ok(data) = serde_json::from_str::<Value>(&text) else {
         return Vec::new();
     };
-    let items = match &data {
-        Value::Object(map) => map.get("items").cloned().unwrap_or(Value::Null),
-        other => other.clone(),
+    // Consume the parsed tree instead of cloning the items array out of it:
+    // on a large transcript the clone doubles peak memory for nothing.
+    let items = match data {
+        Value::Object(mut map) => map.remove("items").unwrap_or(Value::Null),
+        other => other,
     };
     match items {
         Value::Array(items) => items
