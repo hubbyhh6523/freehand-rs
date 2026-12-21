@@ -92,9 +92,10 @@ impl GateState {
     }
 
     /// Record what a finished bash call implies. A command that only reads files is not an edit;
-    /// once an edit was seen, any later shell command counts as "ran after the edit", mirroring
-    /// mu's completion signal. When one command both edits and checks, a check after the edit in
-    /// the same line counts. Killed commands are ignored, like failed tool results there.
+    /// once an edit was seen, a later check or read-back inspection counts as "ran after the
+    /// edit" (shadow data: `echo > f && cat f` was nudged although the cat verified the write,
+    /// while a bare `ls` after an edit verified nothing). When one command both edits and
+    /// checks, a check after the edit in the same line counts. Killed commands are ignored.
     pub fn note_bash(&mut self, command: &str, killed: bool) {
         if killed {
             return;
@@ -104,7 +105,7 @@ impl GateState {
                 self.edit_signals.push(signal.kind);
             }
             self.ran_command_after_last_edit = runs_check_after(command, signal.end);
-        } else if !self.edit_signals.is_empty() {
+        } else if !self.edit_signals.is_empty() && is_check_command(command) {
             self.ran_command_after_last_edit = true;
         }
     }
@@ -1148,6 +1149,13 @@ fn is_check_command(command: &str) -> bool {
         ) {
             return true;
         }
+        // Reading the edited result back is a verification, if a weak one.
+        if matches!(
+            base.as_str(),
+            "cat" | "head" | "tail" | "grep" | "rg" | "wc" | "stat" | "file" | "diff" | "jq"
+        ) {
+            return true;
+        }
         match base.as_str() {
             "cargo" if matches!(next, Some("check" | "build" | "clippy" | "bench" | "doc")) => {
                 return true
@@ -1380,6 +1388,17 @@ mod tests {
 
         g.note_bash("sed -i 's/c/d/' a.rs && ls", false);
         assert!(!g.ran_command_after_last_edit);
+
+        // Reading the result back verifies it, same line or a later call;
+        // an unrelated command in a later call does not.
+        g.note_bash("echo hi > /tmp/x.txt && cat /tmp/x.txt", false);
+        assert!(g.ran_command_after_last_edit);
+        g.note_bash("sed -i 's/d/e/' a.rs", false);
+        assert!(!g.ran_command_after_last_edit);
+        g.note_bash("ls -la", false);
+        assert!(!g.ran_command_after_last_edit);
+        g.note_bash("cat a.rs", false);
+        assert!(g.ran_command_after_last_edit);
 
         g.note_bash("cargo test && sed -i 's/d/e/' a.rs", false);
         assert!(
