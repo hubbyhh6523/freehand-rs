@@ -75,6 +75,17 @@ fn omittable(kind: Kind) -> bool {
     matches!(kind, Kind::Progress | Kind::Repeat | Kind::Duplicate)
 }
 
+/// A long run of passing-test lines is redundant under the kept summary
+/// (which carries the counts) and the full-output pointer, so the rules arm
+/// folds it without a model call; short pass lists stay, and goal/intent
+/// anchors still protect a run that names a requested test. Slow tests are
+/// already protected line by line in `segment`.
+const MIN_PASS_RUN_LINES: usize = 20;
+
+fn omittable_unit(unit: &Item) -> bool {
+    omittable(unit.kind) || (unit.kind == Kind::Pass && unit.end - unit.start >= MIN_PASS_RUN_LINES)
+}
+
 /// `output` split like `[^\n]*\n|[^\n]+$`: each piece keeps its `\n` (and `\r`), and a
 /// trailing empty piece after a final newline is not produced.
 fn split_lines(output: &str) -> Vec<&str> {
@@ -1240,7 +1251,7 @@ fn render(
     let omit: HashSet<usize> = units
         .iter()
         .enumerate()
-        .filter(|(i, u)| omittable(u.kind) || extra.contains(i))
+        .filter(|(i, u)| omittable_unit(u) || extra.contains(i))
         .map(|(i, _)| i)
         .collect();
     let eol = if output.contains("\r\n") {
@@ -1345,7 +1356,7 @@ pub fn plan_with_extra(
             }
         }
     }
-    if !units.iter().any(|u| omittable(u.kind)) && extra.is_empty() {
+    if !units.iter().any(omittable_unit) && extra.is_empty() {
         return untouched(original_chars, "no-candidates");
     }
     let (text, omitted_lines, omitted_chars) = render(&units, &raw, output, full_output, &extra);
@@ -1683,6 +1694,30 @@ mod tests {
             "cargo test",
             "\x1b[32mtest result: ok. 2 passed; 0 failed\x1b[0m\n"
         ));
+    }
+
+    #[test]
+    fn full_cargo_run_folds_passing_tests_and_keeps_the_failure() {
+        let mut output = String::from(
+            "    Finished `release` profile [optimized] target(s) in 6.74s\n     Running unittests src/main.rs\n\nrunning 559 tests\n",
+        );
+        for i in 0..558 {
+            output.push_str(&format!("test module::case_{i} ... ok\n"));
+        }
+        output.push_str("test module::broken ... FAILED\n\nfailures:\n\n---- module::broken stdout ----\nassertion failed: left == right\n\nfailures:\n    module::broken\n\ntest result: FAILED. 558 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 46.58s\n");
+        let result = plan("cargo test --release", &output, "/tmp/out/t001_c1.txt");
+        let folded = result
+            .text
+            .as_ref()
+            .expect("a full cargo run should fold its passing tests");
+        assert!(result.net_saved_chars > 10_000, "{result:?}");
+        assert!(
+            folded.contains("test module::broken ... FAILED"),
+            "{folded}"
+        );
+        assert!(folded.contains("assertion failed: left == right"));
+        assert!(folded.contains("test result: FAILED. 558 passed; 1 failed"));
+        assert!(!folded.contains("case_100 ... ok"), "{folded}");
     }
 
     #[test]

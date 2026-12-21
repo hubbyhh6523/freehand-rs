@@ -4177,11 +4177,9 @@ impl Agent {
                 }
             }
         }
-        let plan = if omitted.is_empty() {
-            testlog::plan(cmd, full_text, full_path)
-        } else {
-            testlog::plan_with_extra(cmd, full_text, full_path, &goal, intent, &omitted)
-        };
+        // Always pass goal/intent: anchors protect a passing run that names
+        // a requested test from the rules arm's long-pass-run fold.
+        let plan = testlog::plan_with_extra(cmd, full_text, full_path, &goal, intent, &omitted);
         Some((judge::test_log_plan(mode, plan)?, extra))
     }
 
