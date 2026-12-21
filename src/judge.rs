@@ -26,7 +26,7 @@
 //! `compaction`).
 
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 
@@ -665,6 +665,68 @@ pub fn append(log_dir: &Path, record: &Value) {
     );
 }
 
+/// One decision's ledger totals, for `freehand judge`.
+#[derive(Debug, Default, PartialEq)]
+pub struct DecisionSummary {
+    pub total: usize,
+    pub applied: usize,
+    pub saved_chars: i64,
+    pub outcomes: BTreeMap<String, usize>,
+}
+
+/// Aggregate judge ledger records (already parsed JSON lines). Records without a
+/// string `decision` are skipped; `saved_chars` sums only positive values, so a
+/// shadow `would-*` row counts what active mode would have saved.
+pub fn summarize<'a>(
+    records: impl Iterator<Item = &'a Value>,
+) -> BTreeMap<String, DecisionSummary> {
+    let mut out: BTreeMap<String, DecisionSummary> = BTreeMap::new();
+    for record in records {
+        let Some(decision) = record.get("decision").and_then(Value::as_str) else {
+            continue;
+        };
+        let entry = out.entry(decision.to_string()).or_default();
+        entry.total += 1;
+        if record.get("applied").and_then(Value::as_bool) == Some(true) {
+            entry.applied += 1;
+        }
+        if let Some(saved) = record.get("saved_chars").and_then(Value::as_i64) {
+            if saved > 0 {
+                entry.saved_chars += saved;
+            }
+        }
+        let outcome = record
+            .get("outcome")
+            .and_then(Value::as_str)
+            .unwrap_or("(none)");
+        *entry.outcomes.entry(outcome.to_string()).or_insert(0) += 1;
+    }
+    out
+}
+
+/// Human-readable ledger summary lines, decisions in name order, outcomes by
+/// count descending then name.
+pub fn summary_lines(summary: &BTreeMap<String, DecisionSummary>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (decision, entry) in summary {
+        let mut outcomes: Vec<(&String, &usize)> = entry.outcomes.iter().collect();
+        outcomes.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        let parts: Vec<String> = outcomes
+            .iter()
+            .map(|(name, count)| format!("{name} {count}"))
+            .collect();
+        let mut line = format!("{decision}: {} ({})", entry.total, parts.join(", "));
+        if entry.applied > 0 {
+            line += &format!(", applied {}", entry.applied);
+        }
+        if entry.saved_chars > 0 {
+            line += &format!(", saved_chars {}", entry.saved_chars);
+        }
+        lines.push(line);
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -967,5 +1029,28 @@ mod tests {
             "would-fold"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn summarize_counts_outcomes_applied_and_saved_chars() {
+        let records = [
+            json!({"decision": TEST_LOG, "outcome": "would-trim", "applied": false, "saved_chars": 1200}),
+            json!({"decision": TEST_LOG, "outcome": "trimmed", "applied": true, "saved_chars": 800}),
+            json!({"decision": TEST_LOG, "outcome": "would-trim", "applied": false, "saved_chars": -5}),
+            json!({"decision": CONTINUE, "outcome": "end", "applied": false}),
+            json!({"outcome": "orphan"}),
+        ];
+        let summary = summarize(records.iter());
+        assert_eq!(summary.len(), 2);
+        let test_log = &summary[TEST_LOG];
+        assert_eq!(test_log.total, 3);
+        assert_eq!(test_log.applied, 1);
+        assert_eq!(test_log.saved_chars, 2000);
+        assert_eq!(test_log.outcomes["would-trim"], 2);
+        let lines = summary_lines(&summary);
+        assert_eq!(
+            lines[0],
+            "tool.admission.test-log: 3 (would-trim 2, trimmed 1), applied 1, saved_chars 2000"
+        );
+        assert_eq!(lines[1], "turn.continue: 1 (end 1)");
     }
 }

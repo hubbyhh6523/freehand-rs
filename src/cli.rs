@@ -25,8 +25,8 @@ use serde_json::{json, Map, Value};
 
 use crate::agent::{self, Agent};
 use crate::{
-    acp, acp_mcp, auth, connections, copilot, export, hooks, mcp, providers, session, stats, style,
-    ui, usercommands,
+    acp, acp_mcp, auth, connections, copilot, export, hooks, judge, mcp, providers, session, stats,
+    style, ui, usercommands,
 };
 
 pub const DIST: &str = "freehand-ai"; // the distribution name; the command and the package are called freehand
@@ -1345,6 +1345,29 @@ fn build_parser() -> Parser {
             vec![],
         ),
         sub(
+            "judge",
+            "judge ledger summary: decisions, outcomes and saved chars per session",
+            vec![
+                Opt::value(
+                    "days",
+                    "days",
+                    "DAYS",
+                    "only records from the last N days (default: all)",
+                )
+                .kind(Kind::Float)
+                .default(json!(0.0)),
+                Opt::flag("json", "json", "print the summary as one JSON object"),
+            ],
+            vec![Pos {
+                dest: "id",
+                metavar: "id",
+                help: "session ID (a unique prefix; default: every session)",
+                choices: &[],
+                nargs: Nargs::Optional,
+                default: Value::Null,
+            }],
+        ),
+        sub(
             "doctor",
             "offline environment and security self-check (no API calls)",
             vec![],
@@ -1489,7 +1512,7 @@ fn build_parser() -> Parser {
 
 const COMMANDS: &[&str] = &[
     "login", "logout", "status", "models", "sessions", "trace", "skills", "mcp", "acp", "web",
-    "stats", "doctor", "gc", "update", "check",
+    "stats", "judge", "doctor", "gc", "update", "check",
 ];
 
 const VALUE_OPTIONS: &[&str] = &[
@@ -4332,6 +4355,98 @@ fn which_names(name: &str) -> Vec<String> {
     vec![name.to_string()]
 }
 
+/// `freehand judge [id] [--days N] [--json]`: read-only summary of the judge
+/// ledgers (`<session>/log/judge.jsonl`) so shadow data can be reviewed before
+/// a decision is switched to active.
+fn cmd_judge(ns: &Namespace) -> i32 {
+    let days = ns_f64(ns, "days");
+    let cutoff = if days > 0.0 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64() - days * 86400.0)
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let wanted = ns_str(ns, "id");
+    let mut records: Vec<Value> = Vec::new();
+    let mut sessions = 0usize;
+    let mut matched = wanted.is_none();
+    if let Ok(entries) = std::fs::read_dir(session::sessions_dir()) {
+        let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for dir in dirs {
+            let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some(prefix) = wanted {
+                if !name.starts_with(prefix) {
+                    continue;
+                }
+                matched = true;
+            }
+            let Ok(text) = std::fs::read_to_string(dir.join("log").join("judge.jsonl")) else {
+                continue;
+            };
+            sessions += 1;
+            for line in text.lines() {
+                let Ok(record) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if cutoff > 0.0 && record.get("ts").and_then(Value::as_f64).unwrap_or(0.0) < cutoff
+                {
+                    continue;
+                }
+                records.push(record);
+            }
+        }
+    }
+    if !matched {
+        eprintln!("no session matching {}", wanted.unwrap_or_default());
+        return 2;
+    }
+    let summary = judge::summarize(records.iter());
+    if ns_bool(ns, "json") {
+        let decisions: Map<String, Value> = summary
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    json!({
+                        "total": entry.total,
+                        "applied": entry.applied,
+                        "saved_chars": entry.saved_chars,
+                        "outcomes": entry.outcomes,
+                    }),
+                )
+            })
+            .collect();
+        println!(
+            "{}",
+            json!({"sessions": sessions, "records": records.len(), "decisions": decisions})
+        );
+        return 0;
+    }
+    if records.is_empty() {
+        println!("No judge ledger records yet (judge modes are off or no session has run).");
+        return 0;
+    }
+    println!(
+        "Judge ledger: {} records from {} session(s){}",
+        records.len(),
+        sessions,
+        if days > 0.0 {
+            format!(", last {} days", py_g(days))
+        } else {
+            String::new()
+        }
+    );
+    for line in judge::summary_lines(&summary) {
+        println!("{line}");
+    }
+    0
+}
+
 /// Offline environment and security self-check: zero API calls, zero cost.
 fn cmd_doctor(_ns: &Namespace) -> i32 {
     let mut ok = true;
@@ -4834,6 +4949,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         Some("acp") => return cmd_acp(&ns),
         Some("web") => return cmd_web(&ns),
         Some("stats") => return cmd_stats(&ns),
+        Some("judge") => return cmd_judge(&ns),
         Some("doctor") => return cmd_doctor(&ns),
         Some("gc") => return cmd_gc(&ns),
         Some("update") => return cmd_update(&ns),
@@ -5049,7 +5165,7 @@ mod tests {
             "usage: freehand [-h] [--version] [-p TASK] [--json] [-c] [--resume [SESSION]]\n"
         ));
         assert!(help.contains(
-            "                {login,logout,status,models,sessions,trace,skills,mcp,acp,web,stats,doctor,gc,update,check}\n"
+            "                {login,logout,status,models,sessions,trace,skills,mcp,acp,web,stats,judge,doctor,gc,update,check}\n"
         ));
         assert!(help.contains("  -h, --help            show this help message and exit\n"));
         assert!(help.contains("  --fork, --fork-session\n"));
