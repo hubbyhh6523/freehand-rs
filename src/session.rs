@@ -934,7 +934,35 @@ fn json_error_msg(serde_msg: &str) -> String {
 /// The settings, or {} when the file cannot be used: the command line refuses to start with such
 /// a file (cli.main), so this only happens when it breaks while a session is open.
 pub fn load_settings() -> Map<String, Value> {
-    read_settings().unwrap_or_default()
+    // Overview/state polls load settings several times a second; the file
+    // changes rarely. Cache keyed by (path, len, mtime): any write (ours or
+    // an external edit) misses and re-reads. Errors are never cached, so a
+    // broken file keeps reporting through read_settings callers.
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(PathBuf, u64, i128, Map<String, Value>)>> = Mutex::new(None);
+    let path = settings_path();
+    let stat = std::fs::metadata(&path).ok().and_then(|m| {
+        m.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (m.len(), d.as_nanos() as i128))
+    });
+    if let Some((len, nanos)) = stat {
+        if let Ok(cache) = CACHE.lock() {
+            if let Some((cached_path, cached_len, cached_nanos, settings)) = &*cache {
+                if *cached_path == path && *cached_len == len && *cached_nanos == nanos {
+                    return settings.clone();
+                }
+            }
+        }
+    }
+    let settings = read_settings().unwrap_or_default();
+    if let Some((len, nanos)) = stat {
+        if let Ok(mut cache) = CACHE.lock() {
+            *cache = Some((path, len, nanos, settings.clone()));
+        }
+    }
+    settings
 }
 
 /// The "gateway" setting: one service that serves GPT through the Responses API and Claude
