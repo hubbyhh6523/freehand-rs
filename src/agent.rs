@@ -894,34 +894,69 @@ pub fn invalid_arguments(name: Option<&str>, args: &Value) -> Option<String> {
 const IMAGE_TOKENS_EST: i64 = 1500;
 
 pub fn text_size(value: &Value) -> (usize, i64) {
-    fn strip(v: &Value, images: &mut i64) -> Value {
+    // Character count of the compact Python json.dumps of the value with
+    // image parts stripped to {"type": ...}, counted in place: building the
+    // stripped tree and the serialized string just to measure them cloned
+    // the whole transcript on every compaction estimate.
+    fn string_chars(s: &str) -> usize {
+        // write_json_string_py with ensure_ascii=false, counted not written.
+        2 + s
+            .chars()
+            .map(|c| match c {
+                '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0c}' => 2,
+                c if (c as u32) < 0x20 => 6,
+                _ => 1,
+            })
+            .sum::<usize>()
+    }
+    fn count(v: &Value, images: &mut i64) -> usize {
         match v {
+            Value::Null => 4,
+            Value::Bool(b) => {
+                if *b {
+                    4
+                } else {
+                    5
+                }
+            }
+            Value::Number(n) => py_number(n).chars().count(),
+            Value::String(s) => string_chars(s),
+            Value::Array(a) => {
+                2 + a.iter().map(|x| count(x, images)).sum::<usize>()
+                    + a.len().saturating_sub(1) * 2
+            }
             Value::Object(o) => {
                 if matches!(
                     o.get("type").and_then(Value::as_str),
                     Some("input_image" | "image" | "image_url")
                 ) {
                     *images += 1;
-                    return json!({"type": o.get("type").cloned().unwrap_or(Value::Null)});
+                    let ty = o.get("type").cloned().unwrap_or(Value::Null);
+                    return 2 + string_chars("type") + 2 + count(&ty, images);
                 }
-                Value::Object(
-                    o.iter()
-                        .map(|(k, x)| (k.clone(), strip(x, images)))
-                        .collect(),
-                )
+                2 + o
+                    .iter()
+                    .map(|(k, x)| string_chars(k) + 2 + count(x, images))
+                    .sum::<usize>()
+                    + o.len().saturating_sub(1) * 2
             }
-            Value::Array(a) => Value::Array(a.iter().map(|x| strip(x, images)).collect()),
-            other => other.clone(),
         }
     }
     let mut images = 0;
-    let stripped = strip(value, &mut images);
-    (json_dumps_py(&stripped, false).chars().count(), images)
+    (count(value, &mut images), images)
 }
 
 pub fn estimate_tokens(t0: i64, before: &[Value], after: &[Value]) -> (Option<i64>, i64, i64) {
-    let (b, bi) = text_size(&Value::Array(before.to_vec()));
-    let (a, ai) = text_size(&Value::Array(after.to_vec()));
+    let size_of = |items: &[Value]| {
+        let (chars, images) = items
+            .iter()
+            .map(text_size)
+            .fold((0usize, 0i64), |(c, i), (cc, ii)| (c + cc, i + ii));
+        // The wrapping array's brackets and ", " separators.
+        (chars + 2 + items.len().saturating_sub(1) * 2, images)
+    };
+    let (b, bi) = size_of(before);
+    let (a, ai) = size_of(after);
     if t0 == 0 || b == 0 {
         return (None, bi, ai);
     }
@@ -6732,6 +6767,52 @@ impl Drop for SessionLock {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn text_size_counts_without_building_the_stripped_tree() {
+        // Reference: the old strip-then-serialize implementation.
+        fn reference(value: &Value) -> (usize, i64) {
+            fn strip(v: &Value, images: &mut i64) -> Value {
+                match v {
+                    Value::Object(o) => {
+                        if matches!(
+                            o.get("type").and_then(Value::as_str),
+                            Some("input_image" | "image" | "image_url")
+                        ) {
+                            *images += 1;
+                            return json!({"type": o.get("type").cloned().unwrap_or(Value::Null)});
+                        }
+                        Value::Object(
+                            o.iter()
+                                .map(|(k, x)| (k.clone(), strip(x, images)))
+                                .collect(),
+                        )
+                    }
+                    Value::Array(a) => Value::Array(a.iter().map(|x| strip(x, images)).collect()),
+                    other => other.clone(),
+                }
+            }
+            let mut images = 0;
+            let stripped = strip(value, &mut images);
+            (json_dumps_py(&stripped, false).chars().count(), images)
+        }
+        for value in [
+            json!(null),
+            json!(true),
+            json!(2.0),
+            json!("a\nb\u{1}c\"d"),
+            json!([1, "x", {"k": [null, false]}]),
+            json!({"type": "input_image", "image_url": "data:image/png;base64,AAAA"}),
+            json!({"role": "user", "content": [
+                {"type": "input_text", "text": "hi"},
+                {"type": "image", "source": {"data": "AAAA"}},
+            ]}),
+            json!({}),
+            json!([]),
+        ] {
+            assert_eq!(text_size(&value), reference(&value), "{value}");
+        }
+    }
+
     #[test]
     fn write_transcript_json_matches_wrapped_write_json_bytes() {
         let dir = std::env::temp_dir().join(format!(
