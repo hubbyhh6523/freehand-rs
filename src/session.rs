@@ -2200,6 +2200,117 @@ pub fn project_path(info: &Map<String, Value>) -> Option<Value> {
     }
 }
 
+/// (last record's time, any records) from messages.json, streamed: only the
+/// last record's `time` is kept, so listing sessions does not build a value
+/// tree of every message ever sent. A malformed last `time` reads as no
+/// messages, as the Python float() failure did.
+fn last_message_time(d: &Path) -> (f64, bool) {
+    use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+    struct RecordSeed;
+    impl<'de> DeserializeSeed<'de> for RecordSeed {
+        type Value = Option<Value>;
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Option<Value>, D::Error> {
+            struct RecordVisitor;
+            impl<'de> Visitor<'de> for RecordVisitor {
+                type Value = Option<Value>;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a message record")
+                }
+                fn visit_map<A: MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Option<Value>, A::Error> {
+                    let mut time = None;
+                    while let Some(key) = map.next_key::<String>()? {
+                        if key == "time" {
+                            time = Some(map.next_value::<Value>()?);
+                        } else {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    Ok(time)
+                }
+                fn visit_seq<A: SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Option<Value>, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(None)
+                }
+                fn visit_bool<E>(self, _v: bool) -> Result<Option<Value>, E> {
+                    Ok(None)
+                }
+                fn visit_i64<E>(self, _v: i64) -> Result<Option<Value>, E> {
+                    Ok(None)
+                }
+                fn visit_u64<E>(self, _v: u64) -> Result<Option<Value>, E> {
+                    Ok(None)
+                }
+                fn visit_f64<E>(self, _v: f64) -> Result<Option<Value>, E> {
+                    Ok(None)
+                }
+                fn visit_str<E>(self, _v: &str) -> Result<Option<Value>, E> {
+                    Ok(None)
+                }
+                fn visit_unit<E>(self) -> Result<Option<Value>, E> {
+                    Ok(None)
+                }
+            }
+            d.deserialize_any(RecordVisitor)
+        }
+    }
+
+    struct RecordsSeed;
+    impl<'de> DeserializeSeed<'de> for RecordsSeed {
+        type Value = (Option<Value>, bool);
+        fn deserialize<D: serde::Deserializer<'de>>(
+            self,
+            d: D,
+        ) -> Result<(Option<Value>, bool), D::Error> {
+            struct RecordsVisitor;
+            impl<'de> Visitor<'de> for RecordsVisitor {
+                type Value = (Option<Value>, bool);
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a messages array")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<(Option<Value>, bool), A::Error> {
+                    let mut last = None;
+                    let mut any = false;
+                    while let Some(time) = seq.next_element_seed(RecordSeed)? {
+                        any = true;
+                        last = time;
+                    }
+                    Ok((last, any))
+                }
+            }
+            d.deserialize_seq(RecordsVisitor)
+        }
+    }
+
+    let Ok(file) = std::fs::File::open(d.join("messages.json")) else {
+        return (0.0, false);
+    };
+    let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
+    let Ok((time, any)) = RecordsSeed.deserialize(&mut de) else {
+        return (0.0, false);
+    };
+    if !any {
+        return (0.0, false);
+    }
+    match time {
+        Some(t) if t.is_number() => (t.as_f64().unwrap_or(0.0), true),
+        Some(Value::String(text)) if text.parse::<f64>().is_ok() => {
+            // as_f64 on a string is None in the old code: asked stays 0.
+            (0.0, true)
+        }
+        _ => (0.0, false),
+    }
+}
+
 pub fn info(d: &Path) -> Map<String, Value> {
     let mut data = match std::fs::read_to_string(d.join("session.json"))
         .ok()
@@ -2235,29 +2346,7 @@ pub fn info(d: &Path) -> Map<String, Value> {
     data.insert("updated".into(), json!(updated));
     // when the person last sent a message: what lists are ordered by, so a session does not move
     // while it works
-    let (asked, has_messages) = match std::fs::read_to_string(d.join("messages.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-    {
-        Some(Value::Array(records)) => {
-            let asked = records
-                .last()
-                .and_then(|r| r.get("time"))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            // Python: float(records[-1]["time"]) raises (caught) when the shape is wrong.
-            let ok = records.is_empty()
-                || records.last().and_then(|r| r.get("time")).is_some_and(|t| {
-                    t.is_number() || t.as_str().is_some_and(|s| s.parse::<f64>().is_ok())
-                });
-            if ok {
-                (asked, !records.is_empty())
-            } else {
-                (0.0, false)
-            }
-        }
-        _ => (0.0, false),
-    };
+    let (asked, has_messages) = last_message_time(d);
     data.insert(
         "asked".into(),
         json!(if asked != 0.0 { asked } else { updated }),
@@ -4060,6 +4149,25 @@ mod tests {
             assert_eq!(item["meta"], json!({}));
             assert_eq!(item["has_messages"], json!(true));
         }
+    }
+
+    #[test]
+    fn last_message_time_streams_and_matches_old_shapes() {
+        let root = temp_root("messages-time");
+        let write = |text: &str| std::fs::write(root.join("messages.json"), text).unwrap();
+        write(r#"[{"time":1.5,"text":"a"},{"time":2.5,"text":"b"}]"#);
+        assert_eq!(last_message_time(&root), (2.5, true));
+        write(r#"[{"time":"3.5"}]"#);
+        assert_eq!(last_message_time(&root), (0.0, true));
+        write(r#"[{"time":"soon"}]"#);
+        assert_eq!(last_message_time(&root), (0.0, false));
+        write(r#"[42,{"time":4.0}]"#);
+        assert_eq!(last_message_time(&root), (4.0, true));
+        write("[]");
+        assert_eq!(last_message_time(&root), (0.0, false));
+        write("not json");
+        assert_eq!(last_message_time(&root), (0.0, false));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
