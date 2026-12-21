@@ -618,6 +618,17 @@ impl<'de> serde::Deserialize<'de> for TranscriptItems {
     }
 }
 
+fn file_stat(path: &Path) -> Option<(u64, i128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let nanos = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0);
+    Some((meta.len(), nanos))
+}
+
 pub(crate) fn sha_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -1717,6 +1728,10 @@ pub struct Agent {
     pub tools: Vec<Value>,
     pub meta: Map<String, Value>,
     pub transcript_sha: String,
+    /// (len, mtime nanos) of transcript.json as last saved/seen: lets the
+    /// edited-check skip reading and hashing the whole file before every
+    /// model call when nothing touched it.
+    pub transcript_stat: Option<(u64, i128)>,
     pub saved_len: usize,
     pub saved_bytes: usize,
     pub edited_pending: bool,
@@ -1791,6 +1806,7 @@ impl Agent {
             tools: tool_specs(&user),
             meta: default_meta(),
             transcript_sha: String::new(),
+            transcript_stat: None,
             saved_len: 0,
             saved_bytes: 0,
             edited_pending: false,
@@ -2402,6 +2418,7 @@ impl Agent {
             Ok(raw) => {
                 self.saved_bytes = raw.len();
                 self.transcript_sha = sha_hex(&raw);
+                self.transcript_stat = file_stat(&path);
                 self.saved_len = self.items.len();
                 self.meta
                     .insert("transcript_sha".into(), json!(self.transcript_sha));
@@ -2442,17 +2459,22 @@ impl Agent {
     pub fn load_transcript_if_edited(&mut self, when: &str) {
         self.ensure_items();
         let p = self.h.join("transcript.json");
+        let stat = file_stat(&p);
+        if stat.is_some() && stat == self.transcript_stat && !self.transcript_sha.is_empty() {
+            return; // untouched since we saved/saw it: no read, no hash
+        }
         let Ok(raw) = std::fs::read(&p) else {
             return;
         };
         if sha_hex(&raw) == self.transcript_sha {
+            self.transcript_stat = stat;
             return;
         }
         let tail: Vec<Value> = self.items[self.saved_len.min(self.items.len())..].to_vec();
         let parsed: Result<Vec<Value>, String> = (|| {
             let data: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
             let items = match data {
-                Value::Object(ref o) => o.get("items").cloned().unwrap_or(Value::Null),
+                Value::Object(mut o) => o.remove("items").unwrap_or(Value::Null),
                 other => other,
             };
             match items {
@@ -2467,6 +2489,7 @@ impl Agent {
                     "[harness] transcript.json was edited but could not be loaded ({exc}); the previous transcript is used."
                 ));
                 self.transcript_sha = sha_hex(&raw);
+                self.transcript_stat = stat;
                 return;
             }
         };
@@ -2479,6 +2502,7 @@ impl Agent {
         self.items = items;
         self.items.extend(tail.iter().cloned());
         self.transcript_sha = sha_hex(&raw);
+        self.transcript_stat = stat;
         self.edited_pending = true;
         self.meta_inc("transcript_edits", 1);
         let kept = if tail.is_empty() {
