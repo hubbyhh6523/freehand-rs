@@ -51,6 +51,7 @@ const BODY_MAX: i64 = 64_000_000; // a message may carry a few images
                                   // grow memory without limit (the container deployment listens on 0.0.0.0).
 const MAX_CONNECTIONS: usize = 256; // concurrent connection threads; excess is dropped
 const READ_TIMEOUT: Duration = Duration::from_secs(30); // per-read; SSE only writes
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30); // per-write; progress resets it
 const REQUEST_LINE_MAX: usize = 16 * 1024;
 const HEADER_LINE_MAX: usize = 16 * 1024;
 const HEADERS_TOTAL_MAX: usize = 64 * 1024; // all header lines together, CRLFs included
@@ -3773,6 +3774,11 @@ fn handle_connection(server: &Arc<Server>, stream: TcpStream) {
     // event stream writes on this socket without reading, so SSE is unaffected,
     // and a body that keeps arriving resets the clock on every read.
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+    // Likewise a peer that stops reading (dead phone, wedged proxy) must not
+    // pin this thread on a blocked write forever. The timeout is per write
+    // call, so a slow-but-progressing download or SSE stream is unaffected;
+    // only 30s without the kernel accepting bytes drops the connection.
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let Ok(read_half) = stream.try_clone() else {
         return;
     };
