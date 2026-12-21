@@ -939,7 +939,8 @@ pub fn load_settings() -> Map<String, Value> {
     // an external edit) misses and re-reads. Errors are never cached, so a
     // broken file keeps reporting through read_settings callers.
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<(PathBuf, u64, i128, Map<String, Value>)>> = Mutex::new(None);
+    type Cached = (PathBuf, u64, i128, Map<String, Value>);
+    static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
     let path = settings_path();
     let stat = std::fs::metadata(&path).ok().and_then(|m| {
         m.modified()

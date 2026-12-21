@@ -735,6 +735,8 @@ mod tests {
         assert_eq!(trace.put(&json!({"x": 1})), a);
         assert_ne!(trace.put(&json!({"x": 2})), a);
         assert_eq!(a.len(), 64);
+        // Blobs append in one batch when the referencing record is written.
+        trace.write(&json!({"kind": "note"}));
         let blobs = std::fs::read_to_string(dir.join("blobs.jsonl")).unwrap();
         assert_eq!(blobs.lines().count(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
