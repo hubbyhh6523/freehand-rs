@@ -665,30 +665,7 @@ fn write_json_py(
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => out.push_str(&py_number(n)),
         Value::String(s) => write_json_string_py(s, ensure_ascii, out),
-        Value::Array(a) => {
-            if a.is_empty() {
-                out.push_str("[]");
-                return;
-            }
-            out.push('[');
-            for (i, item) in a.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                if let Some(ind) = indent {
-                    out.push('\n');
-                    out.push_str(&" ".repeat(ind * (level + 1)));
-                } else if i > 0 {
-                    out.push(' ');
-                }
-                write_json_py(item, ensure_ascii, indent, level + 1, out);
-            }
-            if let Some(ind) = indent {
-                out.push('\n');
-                out.push_str(&" ".repeat(ind * level));
-            }
-            out.push(']');
-        }
+        Value::Array(a) => write_json_array_py(a, ensure_ascii, indent, level, out),
         Value::Object(o) => {
             if o.is_empty() {
                 out.push_str("{}");
@@ -716,6 +693,37 @@ fn write_json_py(
             out.push('}');
         }
     }
+}
+
+fn write_json_array_py(
+    a: &[Value],
+    ensure_ascii: bool,
+    indent: Option<usize>,
+    level: usize,
+    out: &mut String,
+) {
+    if a.is_empty() {
+        out.push_str("[]");
+        return;
+    }
+    out.push('[');
+    for (i, item) in a.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if let Some(ind) = indent {
+            out.push('\n');
+            out.push_str(&" ".repeat(ind * (level + 1)));
+        } else if i > 0 {
+            out.push(' ');
+        }
+        write_json_py(item, ensure_ascii, indent, level + 1, out);
+    }
+    if let Some(ind) = indent {
+        out.push('\n');
+        out.push_str(&" ".repeat(ind * level));
+    }
+    out.push(']');
 }
 
 fn py_number(n: &serde_json::Number) -> String {
@@ -771,6 +779,25 @@ pub fn read_json(path: &Path, default: Value) -> Value {
 
 pub fn write_json(path: &Path, data: &Value) -> std::io::Result<Vec<u8>> {
     let raw = format!("{}\n", json_dumps_pretty1(data)).into_bytes();
+    let tmp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension()
+            .map(|e| e.to_string_lossy())
+            .unwrap_or_default()
+    ));
+    std::fs::write(&tmp, &raw)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(raw)
+}
+
+/// `{"items": [...]}` pretty-printed exactly as write_json of the wrapped
+/// value, but serialized from the borrowed slice: wrapping first cloned the
+/// whole transcript tree on every save.
+pub fn write_transcript_json(path: &Path, items: &[Value]) -> std::io::Result<Vec<u8>> {
+    let mut out = String::from("{\n \"items\": ");
+    write_json_array_py(items, false, Some(1), 1, &mut out);
+    out.push_str("\n}\n");
+    let raw = out.into_bytes();
     let tmp = path.with_extension(format!(
         "{}.tmp",
         path.extension()
@@ -2370,9 +2397,8 @@ impl Agent {
         self.ensure_items();
         self.meta
             .insert("transcript_edit_pending".into(), json!(self.edited_pending));
-        let data = json!({"items": self.items});
         let path = self.h.join("transcript.json");
-        match write_json(&path, &data) {
+        match write_transcript_json(&path, &self.items) {
             Ok(raw) => {
                 self.saved_bytes = raw.len();
                 self.transcript_sha = sha_hex(&raw);
@@ -6682,6 +6708,30 @@ impl Drop for SessionLock {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn write_transcript_json_matches_wrapped_write_json_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "freehand-transcript-write-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for items in [
+            vec![],
+            vec![json!({"role": "user", "content": "hi"})],
+            vec![
+                json!({"role": "assistant", "content": [{"type": "text", "text": "x\ny"}]}),
+                json!({"n": 2.0, "nested": {"a": [1, null, true]}}),
+            ],
+        ] {
+            let a = dir.join("a.json");
+            let b = dir.join("b.json");
+            let raw_a = write_json(&a, &json!({"items": items})).unwrap();
+            let raw_b = write_transcript_json(&b, &items).unwrap();
+            assert_eq!(raw_a, raw_b);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use crate::providers::HttpStatusError;
     use std::collections::VecDeque;
