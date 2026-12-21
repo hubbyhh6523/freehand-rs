@@ -299,6 +299,24 @@ pub fn analyze(
     .flatten()
     .min();
     let threshold_met = threshold_tokens.is_some_and(|t| tokens >= t);
+    if !threshold_met && remembered.is_empty() {
+        // Nothing can be selected below the threshold (remembered ids are
+        // the only exception): skip scanning every item and tool result,
+        // which shadow mode otherwise pays on every turn.
+        return Analysis {
+            usage_percent,
+            threshold_met,
+            threshold_tokens,
+            reason: if threshold_tokens.is_none() {
+                "no-context-window"
+            } else {
+                "below-usage-threshold"
+            },
+            candidates: Vec::new(),
+            original_chars: 0,
+            saved_chars: 0,
+        };
+    }
     let names = collect_tool_names(items);
     let user_positions: Vec<usize> = items
         .iter()
