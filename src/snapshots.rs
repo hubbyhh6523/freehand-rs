@@ -534,7 +534,12 @@ impl Drop for LockedGuard {
         if state.depth == 0 {
             state.owner = None;
             state.flocked = false;
-            state.flock_file = None; // closing releases the flock
+            // Unlock explicitly: closing alone does not release a flock while
+            // a duplicate fd exists (a forked child that inherited it), which
+            // would leave other processes blocked on a lock nobody holds.
+            if let Some(file) = state.flock_file.take() {
+                flock_unlock(&file);
+            }
             cvar.notify_all();
         }
     }
@@ -644,11 +649,15 @@ impl Snapshots {
         let _ = std::fs::create_dir_all(&self.git_dir);
         let mut flocked = false;
         let mut file = None;
-        if let Ok(f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.git_dir.join("freehand.lock"))
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            // Git/bash children must not inherit the lock fd.
+            options.custom_flags(libc::O_CLOEXEC);
+        }
+        if let Ok(f) = options.open(self.git_dir.join("freehand.lock")) {
             flocked = flock_exclusive(&f);
             file = Some(f);
         }
@@ -1869,6 +1878,15 @@ fn flock_exclusive(_file: &std::fs::File) -> bool {
     false // no flock: the thread lock still holds
 }
 
+#[cfg(unix)]
+fn flock_unlock(file: &std::fs::File) {
+    use std::os::unix::io::AsRawFd as _;
+    // SAFETY: flock on a live fd.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+}
+#[cfg(not(unix))]
+fn flock_unlock(_file: &std::fs::File) {}
+
 /// As changes_since() says it: A (the file is there now, and goes), D (it is not, and comes back), M.
 fn status_of(now: &PlanResult, result: &PlanResult) -> &'static str {
     if matches!(now, PlanResult::Absent) {
@@ -2065,6 +2083,36 @@ mod tests {
         std::fs::create_dir_all(&sess).unwrap();
         let snaps = Snapshots::new(&sess, &work);
         (root, work, snaps, guard)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn releasing_the_lock_unlocks_even_if_the_fd_was_duplicated() {
+        use std::os::unix::io::AsRawFd as _;
+        let (root, _work, snaps, _guard) = setup("flock-dup");
+        let guard = snaps.locked();
+        assert!(snaps.flocked());
+        // A duplicate fd, as a forked child would hold: closing the lock's
+        // own fd alone would not release the flock while this exists.
+        let dup = {
+            let state = snaps.lock.0.lock().unwrap();
+            let fd = state.flock_file.as_ref().unwrap().as_raw_fd();
+            // SAFETY: dup of a live fd.
+            unsafe { libc::dup(fd) }
+        };
+        assert!(dup >= 0);
+        drop(guard);
+        // Another open of the same file can take the lock at once.
+        let other = std::fs::OpenOptions::new()
+            .append(true)
+            .open(snaps.git_dir.join("freehand.lock"))
+            .unwrap();
+        // SAFETY: flock on a live fd.
+        let took = unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 };
+        // SAFETY: closing our dup.
+        unsafe { libc::close(dup) };
+        assert!(took, "flock still held after guard drop");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn git(cwd: &Path, args: &[&str]) -> String {
