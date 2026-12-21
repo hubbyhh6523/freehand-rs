@@ -1366,6 +1366,14 @@ fn worker_io(input: &mut impl BufRead, output: &mut impl Write) -> Result<(), St
     Ok(())
 }
 
+/// Entry point for the binary's `__test_rust_acp_worker__` hidden flag (test builds only,
+/// Windows): runs the in-process fake worker so acp_mcp tests need no python3.
+#[cfg(all(test, not(unix)))]
+pub fn rust_fake_worker_entry() -> i32 {
+    tests::rust_fake_worker();
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1768,6 +1776,35 @@ for line in sys.stdin:
         Broker::new(&empty, Vec::new()).unwrap().close();
     }
 
+    /// A Rust worker stand-in: speaks the broker's line protocol over stdin/stdout, answers
+    /// from the spec it was handed (proving the spec travelled over the pipe), and needs no
+    /// python3 in the test environment.
+    #[cfg(not(unix))]
+    pub(super) fn rust_fake_worker() {
+        use std::io::{BufRead, Write as _};
+        let stdin = std::io::stdin();
+        let mut stdout = std::io::stdout();
+        let mut lines = stdin.lock().lines();
+        let hello: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        let label = hello["spec"]["env"]["LABEL"].as_str().unwrap_or("?").to_string();
+        for line in lines {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            let msg: Value = serde_json::from_str(&line).unwrap_or(json!({}));
+            let reply = if msg["method"] == json!("tools") {
+                json!({"result": [{"name": "echo", "inputSchema": {"type": "object"}}]})
+            } else {
+                json!({"result": {"content": [{"type": "text", "text": label}]}})
+            };
+            stdout
+                .write_all(format!("{}\n", mcp::py_json_dumps(&reply, true, false)).as_bytes())
+                .unwrap();
+            stdout.flush().unwrap();
+        }
+    }
+
     /// Windows session broker over loopback TCP: the client authenticates with the key id
     /// from the binding marker, the wrong token is refused without an answer, and a second
     /// broker for the same session is refused by the lock.
@@ -1781,7 +1818,12 @@ for line in sys.stdin:
             &root,
         )
         .unwrap();
-        let broker = broker_with_fake_worker(&root, specs);
+        // The current binary under a test-only hidden entry, so no python3 is needed.
+        let worker = vec![
+            std::env::current_exe().unwrap().to_string_lossy().into_owned(),
+            "__test_rust_acp_worker__".into(),
+        ];
+        let broker = Broker::with_worker(&root, specs, worker).unwrap();
         let marker: Value =
             serde_json::from_str(&std::fs::read_to_string(root.join(MARKER)).unwrap()).unwrap();
         let socket = marker["socket"].as_str().unwrap();
