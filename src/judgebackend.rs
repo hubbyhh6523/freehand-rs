@@ -165,6 +165,7 @@ async fn jev_post(cfg: &BackendConfig, body: &Value) -> Result<String, BackendEr
     };
     let headers = jev_auth_headers(cfg)?;
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_millis(cfg.timeout_ms.min(5000) as u64))
         .timeout(Duration::from_millis(cfg.timeout_ms.max(1) as u64))
         .build()

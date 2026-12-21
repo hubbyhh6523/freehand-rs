@@ -15,8 +15,10 @@
 //! `ProviderError::Cancelled`. `SendCtx` carries the rest of the agent integration points as closures
 //! (`_on_stream`, `_check_cancel`, `sending`, `fallback_http`, `account`, the steer registration).
 //!
-//! TODO (later slices): redirect semantics (reqwest follows 307/308 with the body resent; urllib turned a redirected POST
-//! into a GET — no provider route is known to redirect, so this is left as reqwest's behaviour).
+//! Redirects are not followed: no provider route is known to redirect, and
+//! following one would resend the request body (and, same-host, the auth
+//! headers) to wherever the 3xx points. A redirect surfaces as the HTTP
+//! error it is instead.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -4196,7 +4198,9 @@ fn build_client(
     if let Some(client) = &ctx.client {
         return client.clone();
     }
-    let mut builder = reqwest::Client::builder().connect_timeout(connect_timeout);
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .redirect(reqwest::redirect::Policy::none());
     if options.no_proxy {
         builder = builder.no_proxy();
     }
@@ -6602,6 +6606,31 @@ mod tests {
             },
         ));
         (agent, dir)
+    }
+
+    #[tokio::test]
+    async fn provider_client_does_not_follow_redirects() {
+        let (base, requests) = serve(Arc::new(|index, _req, mut stream| {
+            Box::pin(async move {
+                let body = if index == 0 {
+                    reply_with(307, "text/plain", "", &[("Location", "/elsewhere")])
+                } else {
+                    reply(200, "text/plain", "followed")
+                };
+                let _ = stream.write_all(&body).await;
+            })
+        }))
+        .await;
+        let ctx = SendCtx::default();
+        let client = build_client(&ctx, &PostOptions::default(), Duration::from_secs(5));
+        let response = client
+            .post(format!("{base}/v1/messages"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 307);
+        assert_eq!(requests.lock().unwrap().len(), 1, "redirect was followed");
     }
 
     #[tokio::test]
