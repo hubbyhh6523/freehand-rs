@@ -2499,32 +2499,116 @@ fn transcript_items(d: &Path) -> Vec<Map<String, Value>> {
 }
 
 /// The person's first words in the session, without the context block that precedes them.
+/// Streams the transcript and stops at the first user item: listing sessions
+/// must not parse a whole large transcript just for an untitled one's title.
 pub fn first_user_text(d: &Path) -> String {
-    for item in transcript_items(d) {
-        if item.get("role").and_then(Value::as_str) == Some("user") {
-            let text = match item.get("content") {
-                // Chat Completions keeps a message without images as a bare string, the other
-                // APIs as a list of parts.
-                Some(Value::String(text)) => text.clone(),
-                Some(Value::Array(parts)) => parts
-                    .iter()
-                    .filter_map(|part| {
-                        part.as_object()
-                            .and_then(|p| p.get("text"))
-                            .and_then(Value::as_str)
-                    })
-                    .collect::<String>(),
-                _ => String::new(),
-            };
-            let text = text.rsplit("</context>").next().unwrap_or("").trim();
-            return if text.is_empty() {
-                String::new()
-            } else {
-                clip_title(text.lines().next().unwrap_or(""), 80)
-            };
+    let Some(item) = first_user_item(d) else {
+        return String::new();
+    };
+    let text = match item.get("content") {
+        // Chat Completions keeps a message without images as a bare string, the other
+        // APIs as a list of parts.
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| {
+                part.as_object()
+                    .and_then(|p| p.get("text"))
+                    .and_then(Value::as_str)
+            })
+            .collect::<String>(),
+        _ => String::new(),
+    };
+    let text = text.rsplit("</context>").next().unwrap_or("").trim();
+    if text.is_empty() {
+        String::new()
+    } else {
+        clip_title(text.lines().next().unwrap_or(""), 80)
+    }
+}
+
+/// The first `role: "user"` item of transcript.json (wrapped in
+/// `{"items": [...]}` or a bare list), parsed incrementally: items after it
+/// are never read, so a corrupt tail past the first user message no longer
+/// hides the title.
+fn first_user_item(d: &Path) -> Option<Map<String, Value>> {
+    use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type Found = Rc<RefCell<Option<Map<String, Value>>>>;
+
+    fn scan_seq<'de, A: SeqAccess<'de>>(found: &Found, mut seq: A) -> Result<(), A::Error> {
+        while let Some(item) = seq.next_element::<Value>()? {
+            if let Value::Object(map) = item {
+                if map.get("role").and_then(Value::as_str) == Some("user") {
+                    *found.borrow_mut() = Some(map);
+                    // Abort the parse: nothing after the first user item
+                    // matters for the title.
+                    return Err(serde::de::Error::custom("first user item found"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    struct ItemsSeed(Found);
+    impl<'de> DeserializeSeed<'de> for ItemsSeed {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            struct ItemsVisitor(Found);
+            impl<'de> Visitor<'de> for ItemsVisitor {
+                type Value = ();
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("an items array")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+                    scan_seq(&self.0, seq)
+                }
+            }
+            // A non-array "items" is no items, as the full parse had it.
+            match d.deserialize_any(ItemsVisitor(self.0)) {
+                Ok(()) => Ok(()),
+                Err(e) if e.to_string().contains("first user item found") => Err(e),
+                Err(_) => Ok(()),
+            }
         }
     }
-    String::new()
+
+    struct RootSeed(Found);
+    impl<'de> DeserializeSeed<'de> for RootSeed {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            struct RootVisitor(Found);
+            impl<'de> Visitor<'de> for RootVisitor {
+                type Value = ();
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a transcript")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                    while let Some(key) = map.next_key::<String>()? {
+                        if key == "items" {
+                            map.next_value_seed(ItemsSeed(self.0.clone()))?;
+                        } else {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    Ok(())
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+                    scan_seq(&self.0, seq)
+                }
+            }
+            d.deserialize_any(RootVisitor(self.0))
+        }
+    }
+
+    let file = std::fs::File::open(d.join("transcript.json")).ok()?;
+    let found: Found = Rc::new(RefCell::new(None));
+    let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
+    let _ = RootSeed(found.clone()).deserialize(&mut de);
+    let item = found.borrow_mut().take();
+    item
 }
 
 /// A first line too long to be a title, ended at a word with an ellipsis: cut mid-word, it reads
@@ -3924,6 +4008,28 @@ mod tests {
             assert_eq!(item["meta"], json!({}));
             assert_eq!(item["has_messages"], json!(true));
         }
+    }
+
+    #[test]
+    fn first_user_text_stops_before_a_corrupt_or_huge_tail() {
+        let (root, _guard) = home_root("title-stream");
+        let saved = create(Some(&root), true, None, true, None, false).unwrap();
+        // Valid first user item, then garbage: the streaming scan never reads it.
+        std::fs::write(
+            saved.join("transcript.json"),
+            "{\"items\": [{\"role\": \"assistant\", \"content\": \"x\"}, \
+             {\"role\": \"user\", \"content\": \"early title\"},{broken",
+        )
+        .unwrap();
+        assert_eq!(first_user_text(&saved), "early title");
+        // Bare list, non-object items skipped, first user wins even when empty.
+        std::fs::write(
+            saved.join("transcript.json"),
+            "[1, {\"role\": \"user\", \"content\": \"<context>c</context>\"}, \
+             {\"role\": \"user\", \"content\": \"later\"}]",
+        )
+        .unwrap();
+        assert_eq!(first_user_text(&saved), "");
     }
 
     #[test]
