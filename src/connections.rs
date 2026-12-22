@@ -1331,7 +1331,9 @@ pub async fn list_models(
         .and_then(Value::as_object)
     {
         // every model the gateway serves, whichever API it takes
-        let key = providers::api_key(Some(&py_str(gateway.get("api_key_env")))).unwrap_or_default();
+        let key = providers::request_key(Some(&py_str(gateway.get("api_key_env"))))
+            .map_err(|_| DiscoveryError::Credentials)?
+            .unwrap_or_default();
         let models = auth::list_models(&key, &py_str(gateway.get("api_base")), 5.0)
             .await
             .map_err(|e| listing_error(e.message()))?;
@@ -1380,7 +1382,8 @@ pub async fn list_models(
     let key = if cfg.get("auth").and_then(Value::as_str) == Some("none") {
         None
     } else {
-        providers::api_key(Some(&py_str(cfg.get("api_key_env"))))
+        providers::request_key(Some(&py_str(cfg.get("api_key_env"))))
+            .map_err(|_| DiscoveryError::Credentials)?
     };
     if provider == providers::ANTHROPIC {
         let Some(key) = key else {

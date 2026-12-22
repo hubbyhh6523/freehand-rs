@@ -2777,7 +2777,7 @@ impl Agent {
         }
         if mode == "auto" || mode == "api_key" {
             let env = providers::key_env(&self.cfg, self.provider);
-            if let Some(key) = providers::api_key(env.as_deref()) {
+            if let Some(key) = providers::request_key(env.as_deref())? {
                 return Ok((Some(key), "api_key"));
             }
         }

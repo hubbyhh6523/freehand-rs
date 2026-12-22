@@ -2321,7 +2321,8 @@ fn cmd_models(ns: &Namespace) -> i32 {
         eprintln!("This provider has no address of its own: set \"api_base\" in config.json.");
         return 1;
     }
-    if !(name == providers::RESPONSES && gw.is_none() && auth::Store::new(None).has_login())
+    let plan = name == providers::RESPONSES && gw.is_none() && auth::Store::new(None).has_login();
+    if !plan
         && providers::api_key(Some(&env)).is_none()
         && base.trim_end_matches('/') == prov.api_base().trim_end_matches('/')
     {
@@ -2336,8 +2337,33 @@ fn cmd_models(ns: &Namespace) -> i32 {
         );
         return 1;
     }
+    // Validate only the selected key: an invalid unused key must not block a plan
+    // sign-in, and a malformed one is reported by variable name, never by value.
+    let key = if plan {
+        None
+    } else {
+        match providers::request_key(Some(&env)) {
+            Ok(key) => key,
+            Err(exc) => {
+                eprintln!("{exc}");
+                return 1;
+            }
+        }
+    };
+    if name == providers::ANTHROPIC && key.is_none() {
+        // No selected key for this address: never send a request that could pick up
+        // ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN from the environment instead.
+        if env.is_empty() {
+            eprintln!(
+                "Name the variable that holds the key for this address (\"api_key_env\" in config.json)."
+            );
+        } else {
+            eprintln!("Set {env}.");
+        }
+        return 1;
+    }
     let models: Result<Vec<Map<String, Value>>, String> = block_on(async {
-        if name == providers::RESPONSES && gw.is_none() && auth::Store::new(None).has_login() {
+        if plan {
             // Not shortened: the server rotates the refresh token before it answers, so a
             // refresh cut off at 5 s leaves a retired token behind and the next refresh signs
             // the person out.
@@ -2351,17 +2377,6 @@ fn cmd_models(ns: &Namespace) -> i32 {
             let _ = session::refresh_models(&token, &base, providers::RESPONSES, 5.0).await;
             Ok(models)
         } else {
-            let key = providers::api_key(Some(&env));
-            if key.is_none() && base.trim_end_matches('/') == prov.api_base().trim_end_matches('/')
-            {
-                let mut cfg = Map::new();
-                cfg.insert("provider".to_string(), json!(name));
-                let problem = session::credentials_problem(&cfg)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| format!("Set {env}."));
-                return Err(problem);
-            }
             if name == providers::ANTHROPIC {
                 let listed =
                     session::refresh_models(key.as_deref().unwrap_or_default(), &base, &name, 5.0)
@@ -2713,7 +2728,13 @@ fn cmd_check(ns: &Namespace) -> i32 {
         }
         let base = ns_str(&cfg, "api_base").unwrap_or_default().to_string();
         let env = ns_str(&cfg, "api_key_env").unwrap_or_default().to_string();
-        let key = providers::api_key(Some(&env));
+        let key = match providers::request_key(Some(&env)) {
+            Ok(key) => key,
+            Err(exc) => {
+                eprintln!("{exc}");
+                return 1;
+            }
+        };
         println!("Freehand {} check: {prov_name} at {base}", agent::VERSION);
         let listed: Result<Vec<Map<String, Value>>, String> = if prov_name == providers::COPILOT {
             let mut notify = |_: &Value| {};
@@ -5227,6 +5248,89 @@ mod tests {
         );
         assert!(update_command(&td, &td.join("src/freehand/cli.py")).is_none());
         let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn cmd_models_anthropic_without_selected_key_sends_no_request() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root =
+            std::env::temp_dir().join(format!("freehand-cli-models-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let seen = std::sync::Arc::new(AtomicUsize::new(0));
+        let keys = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        {
+            let seen = seen.clone();
+            let keys = keys.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { break };
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                raw.extend_from_slice(&buf[..n]);
+                                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&raw).into_owned();
+                    for line in head.lines() {
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.trim().eq_ignore_ascii_case("x-api-key") {
+                                keys.lock().unwrap().push(value.trim().to_string());
+                            }
+                        }
+                    }
+                    let body = r#"{"data": [{"id": "gw-claude", "display_name": "GW Claude"}]}"#;
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                }
+            });
+        }
+        session::save_setting("provider", json!(providers::ANTHROPIC)).unwrap();
+        session::save_setting("api_base", json!(format!("http://127.0.0.1:{port}"))).unwrap();
+        // A key in the environment under Anthropic's own name is not selected for
+        // this address: no request may be sent with it (or at all).
+        std::env::set_var("ANTHROPIC_API_KEY", "sk-ant-from-env");
+        std::env::remove_var("FH_TEST_MODELS_KEY");
+        let ns = parse(&["models"]).unwrap();
+        assert_eq!(cmd_models(&ns), 1);
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            0,
+            "request sent without a selected key"
+        );
+        // Naming a variable that is not set likewise sends nothing.
+        session::save_setting("api_key_env", json!("FH_TEST_MODELS_KEY")).unwrap();
+        assert_eq!(cmd_models(&ns), 1);
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            0,
+            "request sent without a selected key"
+        );
+        // With the named variable set, the listing goes out with that key only.
+        std::env::set_var("FH_TEST_MODELS_KEY", "other-key");
+        assert_eq!(cmd_models(&ns), 0);
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        assert_eq!(keys.lock().unwrap().as_slice(), ["other-key"]);
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        std::env::remove_var("FH_TEST_MODELS_KEY");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

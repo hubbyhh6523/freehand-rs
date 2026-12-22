@@ -29,6 +29,7 @@ use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::Agent;
+use crate::auth::AuthError;
 use crate::calltrace::mark_cache_points;
 use crate::wsclient::{self, WsError};
 
@@ -5270,12 +5271,14 @@ pub fn api_key_with(
 ) -> Option<String> {
     let env_name = env_name.filter(|n| !n.is_empty())?;
     if let Some(value) = env_value.filter(|v| !v.is_empty()) {
-        return Some(value);
+        // Surrounding whitespace is trimmed; a value that is only whitespace stays
+        // Some("") so request_key can tell "set but invalid" from "not set".
+        return Some(value.trim().to_string());
     }
     let keys = saved_api_keys(auth_path?);
     keys.get(env_name)
         .and_then(Value::as_str)
-        .map(str::to_string)
+        .map(|value| value.trim().to_string())
 }
 
 /// The key named *env_name*: from the environment, else the one saved under that name with
@@ -5283,6 +5286,37 @@ pub fn api_key_with(
 pub fn api_key(env_name: Option<&str>) -> Option<String> {
     let env_value = env_name.and_then(|n| std::env::var(n).ok());
     api_key_with(env_name, env_value, auth_json_path().as_deref())
+}
+
+/// `request_key` with the environment value and auth file spelled out, so tests need neither.
+pub fn request_key_with(
+    env_name: Option<&str>,
+    env_value: Option<String>,
+    auth_path: Option<&std::path::Path>,
+) -> Result<Option<String>, AuthError> {
+    let key = api_key_with(env_name, env_value, auth_path);
+    // HTTP header errors can include the entire value. Reject a malformed selected key
+    // before handing it to the transport, naming only the variable, never the value.
+    // (After trimming, an empty key means the value was set but held nothing usable;
+    // an unset variable is None and is not an error here.)
+    if let Some(key) = &key {
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(AuthError::NeedLogin(format!(
+                "Invalid API key for {}; check the value for unexpected characters.",
+                env_name.unwrap_or_default()
+            )));
+        }
+    }
+    Ok(key)
+}
+
+/// The selected key for a request: like `api_key`, but a set-but-malformed value (empty
+/// after trimming, non-ASCII, or holding unprintable characters such as an inner space)
+/// is a NeedLogin naming the variable. Validate only the selected key, not unrelated
+/// settings checked while choosing a sign-in.
+pub fn request_key(env_name: Option<&str>) -> Result<Option<String>, AuthError> {
+    let env_value = env_name.and_then(|n| std::env::var(n).ok());
+    request_key_with(env_name, env_value, auth_json_path().as_deref())
 }
 
 #[cfg(test)]
@@ -6891,6 +6925,53 @@ mod tests {
             api_key_with(Some("FH_KEY"), None, Some(&dir.join("nope.json"))),
             None
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn request_key_trims_and_rejects_malformed_selected_keys() {
+        let dir = std::env::temp_dir().join(format!("freehand-rs-reqkey-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let auth = dir.join("auth.json");
+        std::fs::write(
+            &auth,
+            r#"{"api_keys": {"FH_KEY": "  saved-value\r\n", "BLANK": "   "}}"#,
+        )
+        .unwrap();
+        // Surrounding whitespace is trimmed, from the environment and from saved keys.
+        assert_eq!(
+            request_key_with(Some("FH_KEY"), Some("  env-value\r\n".into()), Some(&auth)),
+            Ok(Some("env-value".to_string()))
+        );
+        assert_eq!(
+            request_key_with(Some("FH_KEY"), None, Some(&auth)),
+            Ok(Some("saved-value".to_string()))
+        );
+        assert_eq!(
+            api_key_with(Some("FH_KEY"), Some("  env-value  ".into()), Some(&auth)),
+            Some("env-value".to_string())
+        );
+        // Not set is not an error; set-but-unusable is, naming only the variable.
+        assert_eq!(
+            request_key_with(Some("FH_MISSING"), None, Some(&auth)),
+            Ok(None)
+        );
+        assert_eq!(
+            request_key_with(None, Some("x".into()), Some(&auth)),
+            Ok(None)
+        );
+        assert_eq!(request_key_with(Some(""), None, Some(&auth)), Ok(None));
+        for bad in ["   ", "a b", "a\nb", "a\tb", "caf\u{e9}", "a\u{7f}b"] {
+            let err = request_key_with(Some("FH_KEY"), Some(bad.into()), Some(&auth)).unwrap_err();
+            assert!(err.is_need_login(), "{bad:?}: {err}");
+            assert_eq!(
+                err.to_string(),
+                "Invalid API key for FH_KEY; check the value for unexpected characters."
+            );
+            assert!(!err.to_string().contains(bad.trim()), "value echoed: {err}");
+        }
+        // A saved blank value is likewise set-but-invalid, not missing.
+        assert!(request_key_with(Some("BLANK"), None, Some(&auth)).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
