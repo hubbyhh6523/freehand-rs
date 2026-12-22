@@ -235,6 +235,7 @@ fn normcase_abspath(path: &Path) -> String {
 
 /// Whether *path* is a link: a symlink, or on Windows any reparse point (a directory
 /// junction is one, and `is_symlink` misses it).
+#[allow(clippy::needless_bool)]
 pub fn is_link(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
@@ -249,9 +250,7 @@ pub fn is_link(path: &Path) -> bool {
         meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
     #[cfg(not(windows))]
-    {
-        false
-    }
+    false
 }
 
 /// `os.replace`. On Windows the destination cannot be replaced in the instant another
@@ -693,6 +692,7 @@ mod tests {
         let path = dir.join("x.lock");
         let first = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&path)

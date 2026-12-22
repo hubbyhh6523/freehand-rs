@@ -4350,6 +4350,7 @@ mod tests {
         std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
         let file = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&lock_path)
