@@ -658,11 +658,11 @@ pub fn append(log_dir: &Path, record: &Value) {
     else {
         return;
     };
-    let _ = writeln!(
-        file,
-        "{}",
-        serde_json::to_string(record).unwrap_or_else(|_| "null".into())
-    );
+    // Streamed: no intermediate String for the record.
+    if serde_json::to_writer(&mut file, record).is_err() {
+        let _ = file.write_all(b"null");
+    }
+    let _ = file.write_all(b"\n");
 }
 
 /// One decision's ledger totals, for `freehand judge`.
