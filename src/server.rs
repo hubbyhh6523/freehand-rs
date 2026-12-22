@@ -2827,15 +2827,20 @@ impl Hub {
         if parts.len() == 3 && parts[..2] == ["api", "sessions"] {
             let controller = self.controller(parts[2])?;
             // ?history=recent pages the newest turns (older ones by cursor);
-            // ?history=sent&before= pages the person's messages alone.
+            // ?history=sent&before= pages the person's messages alone. Opening
+            // a conversation also returns the reply being streamed (said) and
+            // the event cursor (seq) it pairs with (upstream 4eab151).
             let mode = query_str("history");
-            if mode == "recent" || mode == "sent" {
-                let before = query_str("before");
-                let sent_only = mode == "sent";
-                if (!before.is_empty() || sent_only) && !valid_history_cursor(before) {
+            let before = if mode == "recent" || mode == "sent" {
+                query_str("before")
+            } else {
+                ""
+            };
+            if !before.is_empty() || mode == "sent" {
+                if !valid_history_cursor(before) {
                     return Err(ApiError::new(400, "Invalid history cursor.").into());
                 }
-                let Some(page) = controller.history_page(before, sent_only) else {
+                let Some(page) = controller.history_page(before, mode == "sent") else {
                     return Err(ApiError::code(
                         409,
                         "Conversation changed. Reopen it to see earlier messages.",
@@ -2843,9 +2848,17 @@ impl Hub {
                     )
                     .into());
                 };
-                if !before.is_empty() {
-                    return Ok(json_reply(page));
-                }
+                return Ok(json_reply(page));
+            }
+            if mode == "recent" {
+                let Some(page) = controller.opening_history(true) else {
+                    return Err(ApiError::code(
+                        409,
+                        "Conversation changed. Reopen it to see earlier messages.",
+                        "history_changed",
+                    )
+                    .into());
+                };
                 let mut out = Map::new();
                 out.insert("state".into(), Value::Object(controller.state()));
                 out.extend(page);
@@ -2856,15 +2869,33 @@ impl Hub {
                 out.insert("asset_ticket_expires_in".into(), json!(TICKET_TTL_S));
                 return Ok(json_reply(out));
             }
-            // Streamed into one preallocated buffer (Content-Length is kept):
-            // no root Value tree and no second 100 MB String for a large
-            // session. The bytes are the same object json_reply produced —
-            // same key order, same serializer for every part.
-            let mut body = Vec::new();
-            body.extend_from_slice(b"{\"state\":");
-            let _ = serde_json::to_writer(&mut body, &controller.state());
-            body.extend_from_slice(b",\"history\":");
-            history_json(controller.dir(), &mut body);
+            // The full history, streamed into one preallocated buffer
+            // (Content-Length is kept): no root Value tree and no second
+            // 100 MB String for a large session. The bytes are the same
+            // object json_reply produced — same key order, same serializer
+            // for every part. A reply finishing mid-read retries the read
+            // (the buffer is truncated and rewritten), so said never repeats
+            // what the history already shows.
+            let mut body = vec![b'{'];
+            let opening = controller.opening_streamed(&mut |dir| {
+                body.truncate(1);
+                body.extend_from_slice(b"\"state\":");
+                let _ = serde_json::to_writer(&mut body, &controller.state());
+                body.extend_from_slice(b",\"history\":");
+                history_json(dir, &mut body);
+            });
+            let Some((said, seq)) = opening else {
+                return Err(ApiError::code(
+                    409,
+                    "Conversation changed. Reopen it to see earlier messages.",
+                    "history_changed",
+                )
+                .into());
+            };
+            body.extend_from_slice(b",\"said\":");
+            let _ = serde_json::to_writer(&mut body, &said);
+            body.extend_from_slice(b",\"seq\":");
+            let _ = serde_json::to_writer(&mut body, &seq);
             body.extend_from_slice(b",\"asset_ticket\":");
             let ticket = self.issue_ticket(&format!("/api/sessions/{}/", parts[2]), "");
             let _ = serde_json::to_writer(&mut body, &ticket);
@@ -4127,26 +4158,62 @@ fn write_route_reply(stream: &mut TcpStream, reply: Reply, close: bool) {
 /// (Last-Event-ID), then live.
 fn events(controller: &Arc<Controller>, after: Option<i64>, stream: &mut TcpStream) {
     let (inbox_tx, inbox_rx) = std::sync::mpsc::channel::<Map<String, Value>>();
-    let missed = after.and_then(|after| controller.replay_after(after));
-    let listener = controller.add_listener(Box::new(move |event: &Map<String, Value>| {
-        let _ = inbox_tx.send(event.clone());
+    // Subscribe first, atomically with the replay: even if more than a buffer
+    // of events arrives while we read a snapshot, none can escape.
+    let (listener, missed, mut hello_seq) = controller.subscribe(
+        after,
+        Box::new(move |event: &Map<String, Value>| {
+            let _ = inbox_tx.send(event.clone());
+        }),
+    );
+    let mut hello = obj(json!({
+        "type": "hello",
+        "resumed": missed.is_some(),
+        "seq": hello_seq,
     }));
-    let hello_seq = controller.seq();
+    if after.is_some() && missed.is_none() {
+        // The replay window expired: recover from a history snapshot instead
+        // of losing (or repeating) the streamed reply (upstream 4eab151).
+        match controller.opening_history(true) {
+            Some(snapshot) => {
+                hello_seq = snapshot
+                    .get("seq")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(hello_seq);
+                hello.insert("snapshot".into(), Value::Object(snapshot));
+                hello.insert("seq".into(), json!(hello_seq));
+            }
+            None => {
+                controller.remove_listener(listener);
+                let error = ApiError::code(
+                    409,
+                    "Conversation changed. Reopen it to see new messages.",
+                    "history_changed",
+                );
+                let _ = write_json(stream, &Value::Object(error.payload), error.status, true);
+                return;
+            }
+        }
+    }
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
                 Cache-Control: no-store\r\nConnection: close\r\n\r\n";
     if stream.write_all(head.as_bytes()).is_err() {
         controller.remove_listener(listener);
         return;
     }
-    let mut pending: Vec<Map<String, Value>> = vec![obj(json!({
-        "type": "hello",
-        "state": controller.state(),
-        "resumed": missed.is_some(),
-        "seq": hello_seq,
-    }))];
+    hello.insert("state".into(), Value::Object(controller.state()));
+    // Keep the hello key order the page has always seen: type, state, ...
+    let mut ordered = Map::new();
+    ordered.insert("type".into(), json!("hello"));
+    ordered.insert(
+        "state".into(),
+        hello.shift_remove("state").unwrap_or(Value::Null),
+    );
+    ordered.extend(hello.into_iter().filter(|(key, _)| key != "type"));
+    let mut pending: Vec<Map<String, Value>> = vec![ordered];
     pending.extend(missed.unwrap_or_default());
-    // Replayed events go out as they are; a live event at or before hello_seq was
-    // already in the replay (or before the listener) and is not sent twice.
+    // Replayed events go out as they are; a live event at or before hello_seq
+    // is already in the replay (or in the replacement snapshot).
     loop {
         let replaying = !pending.is_empty();
         let event = if replaying {
@@ -4734,6 +4801,39 @@ mod tests {
         let (status, full) = fx.get(&format!("/api/sessions/{sid}"));
         assert_eq!(status, 200);
         assert_eq!(full["history"].as_array().unwrap().len(), 80);
+    }
+
+    #[test]
+    fn opening_a_session_returns_said_and_seq_and_expired_sse_snapshots() {
+        // Upstream 4eab151.
+        let fx = fixture("opening-said");
+        let sid = fx.create_session();
+        let controller = fx.server.hub().controller(&sid).unwrap();
+        controller.emit(obj(json!({"type": "text", "delta": "Half of "})));
+        for query in ["", "?history=recent"] {
+            let (status, body) = fx.get(&format!("/api/sessions/{sid}{query}"));
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["said"], "Half of ");
+            assert_eq!(body["seq"], json!(controller.seq()));
+        }
+        // Push the replay window past the buffer, then reconnect from 0:
+        // the hello carries a snapshot instead of the missed events.
+        for _ in 0..505 {
+            controller.emit(obj(json!({"type": "block_end"})));
+        }
+        controller.emit(obj(json!({"type": "text", "delta": "a reply"})));
+        let text = read_events(
+            &fx,
+            &format!("/api/sessions/{sid}/events?after=0"),
+            "\"snapshot\"",
+        );
+        assert!(text.contains("\"type\":\"hello\""), "{text:.400}");
+        assert!(text.contains("\"resumed\":false"), "{text:.400}");
+        assert!(text.contains("\"said\":\"Half of a reply\""), "{text:.600}");
+        assert!(
+            text.contains(&format!("\"seq\":{}", controller.seq())),
+            "{text:.600}"
+        );
     }
 
     #[test]

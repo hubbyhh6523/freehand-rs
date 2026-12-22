@@ -812,6 +812,8 @@ struct State {
     asked_at: f64,
     said: String,
     said_at: i64,
+    /// Journal offset before the current model call (upstream 4eab151).
+    reply_start: u64,
     elsewhere: bool,
     elsewhere_since: Option<f64>,
     journal_size: u64,
@@ -897,6 +899,14 @@ impl Inner {
             } else if matches!(kind.as_str(), "model_call" | "turn_end") {
                 state.transport_notice = None;
             }
+            if kind == "text" {
+                // With its number, for a page that opens between two of them.
+                if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                    state.said.push_str(delta);
+                }
+            } else if kind == "turn_end" {
+                state.said = String::new();
+            }
             state.seq += 1;
             event.insert("seq".into(), json!(state.seq));
             state.buffer.push_back(event.clone());
@@ -920,6 +930,55 @@ impl Inner {
         std::fs::metadata(self.dir.join("log").join("journal.jsonl"))
             .map(|m| m.len())
             .unwrap_or(0)
+    }
+
+    fn reply_written(&self, start: u64, size: u64) -> bool {
+        // The agent appends to items before writing the assistant record.
+        // Only the latter is visible to history.
+        use std::io::{BufRead, BufReader, Seek, SeekFrom};
+        if size <= start {
+            return false;
+        }
+        let Ok(mut stream) = std::fs::File::open(self.dir.join("log").join("journal.jsonl")) else {
+            return false;
+        };
+        if stream.seek(SeekFrom::Start(start)).is_err() {
+            return false;
+        }
+        let mut reader = BufReader::new(stream);
+        let mut offset = start;
+        while offset < size {
+            let mut raw = Vec::new();
+            let read = {
+                let mut limited = std::io::Read::take(&mut reader, size - offset);
+                limited.read_until(b'\n', &mut raw)
+            };
+            match read {
+                Ok(0) | Err(_) => break,
+                Ok(n) => offset += n as u64,
+            }
+            // A partial record is not visible to history either.
+            if let Ok(ev) = serde_json::from_slice::<Value>(&raw) {
+                if ev.get("kind").and_then(Value::as_str) == Some("assistant") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// The (said, seq) to open with, once the journal stood still while the
+    /// history was read: a reply that moved from the live buffer into the
+    /// journal during the read is in the history, not repeated in `said`.
+    fn opening_said(&self, size: u64) -> Option<(String, i64)> {
+        let (mut said, start, seq) = {
+            let state = self.state();
+            (state.said.clone(), state.reply_start, state.seq)
+        };
+        if !said.is_empty() && self.reply_written(start, size) {
+            said = String::new();
+        }
+        (size == self.journal_size()).then_some((said, seq))
     }
 
     /// Whether another Freehand process runs a turn of this session now: it holds the
@@ -1006,10 +1065,12 @@ impl Inner {
         let data = data.as_object().cloned().unwrap_or_default();
         match kind {
             "model_call" => {
+                let start = self.journal_size();
                 {
                     let mut state = self.state();
                     state.said = String::new();
                     state.said_at = py_int(data.get("items"));
+                    state.reply_start = start;
                 }
                 self.emit(obj(json!({
                     "type": "model_call",
@@ -1032,7 +1093,6 @@ impl Inner {
                     .to_string();
                 match event {
                     "response.output_text.delta" => {
-                        self.state().said.push_str(&delta);
                         self.emit(obj(json!({"type": "text", "delta": delta})));
                     }
                     "response.reasoning_summary_text.delta" => {
@@ -1436,6 +1496,7 @@ impl Controller {
                 asked_at: 0.0,
                 said: String::new(),
                 said_at: -1,
+                reply_start: 0,
                 elsewhere: false,
                 elsewhere_since: None,
                 journal_size: 0,
@@ -2283,8 +2344,43 @@ impl Controller {
 
     /// Events emitted after *last_seq* when still in the ring buffer, or None if the gap
     /// is too old.
-    pub fn replay_after(&self, last_seq: i64) -> Option<Vec<Map<String, Value>>> {
-        let state = self.inner.state();
+    /// The history a page opens with, plus the reply being streamed (`said`)
+    /// and the event cursor (`seq`) it pairs with (upstream 4eab151). A reply
+    /// can move from the live buffer to the journal while the page is being
+    /// read; retry that handoff, not every text delta, and never hold the
+    /// stream lock during disk I/O. None after three moving reads.
+    pub fn opening_history(&self, recent: bool) -> Option<Map<String, Value>> {
+        for _ in 0..3 {
+            let size = self.inner.journal_size();
+            let mut page = if recent {
+                self.history_page("", false)?
+            } else {
+                obj(json!({"history": history(&self.inner.dir)}))
+            };
+            if let Some((said, seq)) = self.inner.opening_said(size) {
+                page.insert("said".into(), json!(said));
+                page.insert("seq".into(), json!(seq));
+                return Some(page);
+            }
+        }
+        None
+    }
+
+    /// `opening_history` for the streamed full-history reply: *write* renders
+    /// the history (into the caller's buffer, which it truncates first on a
+    /// retry) and the (said, seq) to append comes back.
+    pub fn opening_streamed(&self, write: &mut dyn FnMut(&Path)) -> Option<(String, i64)> {
+        for _ in 0..3 {
+            let size = self.inner.journal_size();
+            write(&self.inner.dir);
+            if let Some(pair) = self.inner.opening_said(size) {
+                return Some(pair);
+            }
+        }
+        None
+    }
+
+    fn replay_locked(state: &State, last_seq: i64) -> Option<Vec<Map<String, Value>>> {
         if last_seq < 0 || last_seq > state.seq {
             return None;
         }
@@ -2306,6 +2402,36 @@ impl Controller {
                 .cloned()
                 .collect(),
         )
+    }
+
+    pub fn replay_after(&self, last_seq: i64) -> Option<Vec<Map<String, Value>>> {
+        Self::replay_locked(&self.inner.state(), last_seq)
+    }
+
+    /// Subscribe and replay atomically (upstream 4eab151): the missed events
+    /// after *after*, the listener id, and the seq at subscription, with no
+    /// event able to slip between the replay and the subscription.
+    pub fn subscribe(
+        &self,
+        after: Option<i64>,
+        listener: Listener,
+    ) -> (u64, Option<Vec<Map<String, Value>>>, i64) {
+        let state = self.inner.state();
+        let missed = after.and_then(|after| Self::replay_locked(&state, after));
+        let seq = state.seq;
+        let mut next = self
+            .inner
+            .next_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *next += 1;
+        let id = *next;
+        self.inner
+            .listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, Arc::new(listener)));
+        (id, missed, seq)
     }
 
     pub fn state(&self) -> Map<String, Value> {
@@ -4151,6 +4277,64 @@ mod tests {
             "\"at\":null}]"
         );
         assert_eq!(shown, expected);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opening_history_pairs_the_streamed_reply_with_its_cursor() {
+        // Upstream 4eab151: a conversation opened while the model writes has
+        // the reply so far, and what follows the cursor neither repeats nor
+        // loses text; once the assistant record is journaled, said is empty.
+        let root = temp_root("opening");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let directory = session::create(Some(&root), true, None, true, None, false).unwrap();
+        let ctl = Controller::new(&directory, &root).unwrap();
+        let say = |text: &str| {
+            ctl.inner.observe(
+                "stream",
+                &json!({"event": "response.output_text.delta", "data": {"delta": text}}),
+            );
+        };
+        let opened = ctl.opening_history(false).unwrap();
+        assert_eq!(opened["said"], json!(""));
+        assert_eq!(opened["seq"], json!(ctl.seq()));
+        ctl.inner.observe("model_call", &json!({"turn": 1}));
+        say("Half of ");
+        let opened = ctl.opening_history(true).unwrap();
+        assert_eq!(opened["said"], json!("Half of "));
+        let seq = opened["seq"].as_i64().unwrap();
+        say("a reply");
+        let replay = ctl.replay_after(seq).unwrap();
+        let deltas: Vec<&str> = replay
+            .iter()
+            .filter(|e| e["type"] == json!("text"))
+            .map(|e| e["delta"].as_str().unwrap())
+            .collect();
+        assert_eq!(deltas, ["a reply"]);
+        assert_eq!(
+            ctl.opening_history(false).unwrap()["said"],
+            json!("Half of a reply")
+        );
+        // In memory only is not in history yet; journaled, it is history's.
+        append_journal(
+            &directory,
+            &[json!({"kind": "assistant", "text": "Half of a reply"})],
+        );
+        let opened = ctl.opening_history(false).unwrap();
+        assert_eq!(opened["said"], json!(""));
+        assert!(opened["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == json!("assistant")));
+        // A turn that ends in error is not a reply being written any more.
+        ctl.inner.observe("model_call", &json!({"turn": 2}));
+        say("Cut off");
+        ctl.emit(obj(
+            json!({"type": "turn_end", "status": "error", "summary": "no connection"}),
+        ));
+        assert_eq!(ctl.opening_history(true).unwrap()["said"], json!(""));
+        ctl.set_closed();
         let _ = std::fs::remove_dir_all(&root);
     }
 
