@@ -5779,14 +5779,13 @@ impl Agent {
         // (dropping the future cuts its socket) instead of delaying the kill.
         let mut ka_plan = self.cache_keepalive_plan();
         let mut ka_sent = 0usize;
-        let mut refresh: Option<
-            Pin<Box<dyn Future<Output = std::result::Result<Value, Option<u16>>> + Send>>,
-        > = None;
+        type Refresh =
+            Pin<Box<dyn Future<Output = std::result::Result<Value, Option<u16>>> + Send>>;
+        let mut refresh: Option<Refresh> = None;
         let rc = loop {
             match child.try_wait()? {
                 Some(status) => {
-                    if refresh.is_some() {
-                        refresh = None;
+                    if refresh.take().is_some() {
                         self.last_wire = None;
                     }
                     break status.code().unwrap_or(-signal_of(&status));
@@ -5794,8 +5793,7 @@ impl Agent {
                 None => {
                     let now = Instant::now();
                     if now >= deadline {
-                        if refresh.is_some() {
-                            refresh = None;
+                        if refresh.take().is_some() {
                             self.last_wire = None;
                         }
                         killed = true;
@@ -5804,8 +5802,7 @@ impl Agent {
                         break status.code().unwrap_or(-signal_of(&status));
                     }
                     if self.shared.is_cancelled() && !cancel_killed {
-                        if refresh.is_some() {
-                            refresh = None;
+                        if refresh.take().is_some() {
                             self.last_wire = None;
                         }
                         kill_group(pid);
@@ -5818,7 +5815,7 @@ impl Agent {
                                 .map(|t0| t0 + Duration::from_secs_f64(interval));
                             if ka_sent >= cap || self.last_wire.is_none() || due.is_none() {
                                 ka_plan = None;
-                            } else if now >= due.unwrap() {
+                            } else if due.is_some_and(|due| now >= due) {
                                 let after = self.meta_f64("cost_usd")
                                     + self.last_cache_tokens as f64 * read;
                                 let age = self
@@ -6136,13 +6133,15 @@ impl Agent {
             Some(w) => format!(" / {}", py_commas(py_int(Some(w), 0))),
             None => String::new(),
         };
-        let used = if (self.provider == Provider::Copilot
-            || self.cfg.get("provider").and_then(Value::as_str) == Some(providers::COPILOT))
-            && self.context_est.is_some()
-        {
-            self.context_est.unwrap()
-        } else {
-            self.meta_i64("last_context_tokens")
+        let used = match self.context_est {
+            Some(est)
+                if self.provider == Provider::Copilot
+                    || self.cfg.get("provider").and_then(Value::as_str)
+                        == Some(providers::COPILOT) =>
+            {
+                est
+            }
+            _ => self.meta_i64("last_context_tokens"),
         };
         format!(
             "[harness] turn {} | context {}{window} tokens | total in {} (cached {}) out {}{cost} | {:.1} min elapsed",
