@@ -6026,7 +6026,7 @@ mod tests {
         let mut agent = lazy_agent(&h);
         assert!(agent.start_lazy().unwrap());
         mock_say(&mut agent, "the summary");
-        assert!(agent.compact_context(false).await.unwrap());
+        assert!(agent.compact_context(false).await.unwrap().is_some());
         assert!(agent.items[0]["content"][0]["text"]
             .as_str()
             .unwrap()

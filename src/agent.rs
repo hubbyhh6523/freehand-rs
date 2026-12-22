@@ -3814,13 +3814,17 @@ impl Agent {
         self.observe(kind, Value::Object(fields));
     }
 
-    pub async fn compact_context(&mut self, force: bool) -> AgentResult<bool> {
+    /// Compact when over the threshold (or forced). On success returns
+    /// the pre-compaction items: the caller's rollback if the service
+    /// rejects the compacted continuation. The clone is the one this
+    /// path already makes for the archive; no other turn pays for it.
+    pub async fn compact_context(&mut self, force: bool) -> AgentResult<Option<Vec<Value>>> {
         self.ensure_items();
         if let Some(error) = &self.transcript_load_error {
             return Err(AgentError::Other(error.clone()));
         }
         let Ok(opts) = compaction::settings(&self.cfg) else {
-            return Ok(false);
+            return Ok(None);
         };
         let enabled = opts.get("enabled") == Some(&Value::Bool(true));
         let before = compaction::context_tokens(
@@ -3841,11 +3845,11 @@ impl Agent {
         };
         let limit = compaction::threshold(&self.cfg, &resolved);
         if !force && limit.is_none_or(|limit| before <= limit) {
-            return Ok(false);
+            return Ok(None);
         }
         let keep_recent = py_int(opts.get("keep_recent_tokens"), 20000);
         let Some(prepared) = compaction::prepare(&self.items, keep_recent) else {
-            return Ok(false);
+            return Ok(None);
         };
         self.check_cancel()?;
         let original = self.items.clone();
@@ -3893,23 +3897,29 @@ impl Agent {
             Err(CallFailure::Model(exc)) => {
                 let error = self.failure_text(&exc);
                 self.compaction_event("compaction_failed", obj(json!({"error": error})));
-                return Ok(false);
+                return Ok(None);
             }
             Err(CallFailure::NeedLogin(m)) => {
                 self.compaction_event("compaction_failed", obj(json!({"error": m})));
-                return Ok(false);
+                return Ok(None);
             }
             Err(CallFailure::Other(exc)) => {
                 self.compaction_event("compaction_failed", obj(json!({"error": exc.to_string()})));
-                return Ok(false);
+                return Ok(None);
             }
         };
         self.check_cancel()?;
+        let mut kept = prepared.kept.clone();
+        if self.provider == Provider::Anthropic {
+            // Thinking is bound to the old prefix. Strip it only on the
+            // kept copies: the archive and rollback need the original.
+            Anthropic::strip_reasoning(&mut kept);
+        }
         let mut replacement = vec![self.provider_user(vec![json!({
             "type": "input_text",
             "text": format!("{}{summary}{}", compaction::PREFIX, compaction::SUFFIX)
         })])];
-        replacement.extend(prepared.kept.iter().cloned());
+        replacement.extend(kept);
         if summary.is_empty()
             || compaction::estimate(&Value::Array(replacement.clone()))
                 >= compaction::estimate(&Value::Array(original.clone()))
@@ -3918,7 +3928,7 @@ impl Agent {
                 "compaction_failed",
                 obj(json!({"error": "the summary would not reduce the context"})),
             );
-            return Ok(false);
+            return Ok(None);
         }
         // A concurrent transcript edit must win over the summary of the old version.
         self.load_transcript_if_edited("before the call");
@@ -3927,7 +3937,7 @@ impl Agent {
                 "compaction_failed",
                 obj(json!({"error": "the transcript changed while summarizing; kept the edit"})),
             );
-            return Ok(false);
+            return Ok(None);
         }
         let archive = self.out_dir.join(format!(
             "compaction-{:04}-{}.json",
@@ -3936,14 +3946,14 @@ impl Agent {
         ));
         // The archive is the only copy of the history being removed: if it
         // cannot be written, keep the original items and do not commit.
-        if let Err(e) = write_json(&archive, &json!({"items": original})) {
+        if let Err(e) = write_transcript_json(&archive, &original) {
             let error = format!(
                 "could not archive the original transcript to {}: {e}; kept the original items",
                 archive.display()
             );
             self.log(&format!("ERROR: compaction aborted: {error}"));
             self.compaction_event("compaction_failed", obj(json!({"error": error})));
-            return Ok(false);
+            return Ok(None);
         }
         if let Some(trace) = self.shared.trace.lock().unwrap().as_mut() {
             trace.edit(self.meta_i64("turn"), "compaction", &original, &replacement);
@@ -3972,7 +3982,7 @@ impl Agent {
                 "archive": archive.to_string_lossy(), "reason": reason, "fallback": !enabled
             })),
         );
-        Ok(true)
+        Ok(Some(original))
     }
 
     async fn summarize(
@@ -6183,7 +6193,9 @@ impl Agent {
         } else {
             None
         };
-        let mut overflow_compacted = false;
+        // The pre-compaction history, while a compacted continuation is
+        // still unverified by an accepted request.
+        let mut rollback: Option<(Vec<Value>, bool)> = None;
         loop {
             let max_turns = self
                 .cfg
@@ -6219,6 +6231,10 @@ impl Agent {
                 let image_count = images.len();
                 parts.extend(images);
                 let item = self.provider_user(parts);
+                if let Some((items, _)) = rollback.as_mut() {
+                    // A message arrived while the forced summary was running.
+                    items.push(item.clone());
+                }
                 self.items.push(item);
                 self.journal(
                     "user",
@@ -6227,8 +6243,14 @@ impl Agent {
                 self.observe("delivered", json!({"text": text, "images": image_count}));
             }
             self.meta_inc("turn", 1);
-            if !overflow_compacted {
-                self.compact_context(false).await?;
+            // The last accepted file can predate queued input or an
+            // unverified edit; compaction replaces the list, so keep the
+            // exact pre-compaction state for a possible rollback.
+            let edited_before = self.edited_pending;
+            if rollback.is_none() {
+                if let Some(before) = self.compact_context(false).await? {
+                    rollback = Some((before, edited_before));
+                }
             }
             if let Some(reason) = self.budget_stop() {
                 return Ok(("stopped_max_cost".into(), reason));
@@ -6270,11 +6292,42 @@ impl Agent {
                         return Ok(("error".into(), self.failure_text(&exc)));
                     }
                     if compaction::overflow(Some(exc.status), exc.code.as_deref(), &exc.body) {
-                        if !overflow_compacted && self.compact_context(true).await? {
-                            overflow_compacted = true;
-                            continue;
+                        if rollback.is_none() {
+                            if let Some(before) = self.compact_context(true).await? {
+                                rollback = Some((before, edited_before));
+                                continue;
+                            }
                         }
                         return Ok(("context_full".into(), self.context_full_text()));
+                    }
+                    if rollback.is_some() && exc.rejects_transcript_edit() {
+                        // Retrying the restored, over-threshold history would
+                        // pay for the same summary again.
+                        let (items, edited_pending) = rollback.take().unwrap();
+                        self.items = items;
+                        self.edited_pending = edited_pending;
+                        self.context_est = Some(compaction::context_tokens(
+                            &self.items,
+                            &self.cfg,
+                            self.provider.name(),
+                            &self.prompt,
+                            &self.tools,
+                            &self.meta,
+                        ));
+                        self.journal(
+                            "transcript_revert",
+                            obj(json!({"reason": "compaction",
+                                       "error": exc.body.chars().take(1500).collect::<String>()})),
+                        );
+                        self.save_transcript(true);
+                        self.save_meta();
+                        return Ok((
+                            "error".into(),
+                            "The service rejected the compacted conversation. Restored the \
+                             original and stopped to avoid repeated summary charges. "
+                                .to_string()
+                                + &self.failure_text(&exc),
+                        ));
                     }
                     let last_good = self.state_dir.join("transcript.last_good.json");
                     if self.edited_pending && exc.rejects_transcript_edit() && last_good.is_file() {
@@ -6374,7 +6427,7 @@ impl Agent {
                 self.steered(&texts);
             }
             self.account(&resp);
-            overflow_compacted = false;
+            rollback = None; // the service accepted the continuation
             if let Some(mut checkpoint) = checkpoint {
                 if let Some(obj) = checkpoint.as_object_mut() {
                     obj.insert("tokens".into(), json!(self.meta_i64("last_context_tokens")));
@@ -8488,7 +8541,7 @@ mod tests {
         ];
         agent.save_transcript(true);
         let (_script, seen) = scripted(&mut agent, vec![Ok(say("the summary"))]);
-        assert!(agent.compact_context(false).await.unwrap());
+        assert!(agent.compact_context(false).await.unwrap().is_some());
         assert!(agent.items[0]["content"][0]["text"]
             .as_str()
             .unwrap()
@@ -8582,7 +8635,7 @@ mod tests {
         std::fs::remove_dir_all(&out_dir).unwrap();
         std::fs::write(&out_dir, "not a directory").unwrap();
         scripted(&mut agent, vec![Ok(say("the summary"))]);
-        assert!(!agent.compact_context(false).await.unwrap());
+        assert!(agent.compact_context(false).await.unwrap().is_none());
         // Nothing committed: items and the on-disk transcript are untouched.
         assert_eq!(agent.items, original);
         assert_eq!(transcript(&h).len(), original.len());
@@ -8712,7 +8765,7 @@ mod tests {
         );
         assert!(seen.lock().unwrap().is_empty());
         // A direct compaction is stopped before its first summary request too.
-        assert!(!agent.compact_context(false).await.unwrap());
+        assert!(agent.compact_context(false).await.unwrap().is_none());
         assert!(seen.lock().unwrap().is_empty());
     }
 
@@ -8986,6 +9039,279 @@ mod tests {
         agent.ensure_items();
         assert_eq!(agent.items, items);
         assert!(agent.transcript_load_error.is_none());
+    }
+
+    fn compaction_history(agent: &Agent) -> Vec<Value> {
+        vec![
+            agent.provider_user(vec![json!({
+                "type": "input_text", "text": format!("old user request\n{}", "x".repeat(12000))
+            })]),
+            json!({"type": "message", "role": "assistant",
+                   "content": [{"type": "output_text",
+                                "text": format!("old progress\n{}", "y".repeat(6000))}]}),
+            agent.provider_user(vec![json!({
+                "type": "input_text", "text": format!("recent request\n{}", "z".repeat(1200))
+            })]),
+        ]
+    }
+
+    fn http_error(status: u16, body: &str) -> ProviderError {
+        ProviderError::HttpStatus(HttpStatusError {
+            status,
+            body: body.to_string(),
+            retry_after: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn anthropic_continues_after_compaction_without_stale_thinking() {
+        let (h, _work) = session(
+            "compact-anthropic",
+            json!({"provider": "anthropic", "max_turns": 3,
+                   "compaction": {"enabled": true, "threshold_tokens": 2000,
+                                  "keep_recent_tokens": 200}}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let tool = json!({"type": "tool_use", "id": "toolu_1", "name": "bash",
+                          "input": {"command": "true"}});
+        agent.items = vec![
+            json!({"role": "user", "content": [
+                {"type": "text", "text": format!("old user request\n{}", "x".repeat(12000))}]}),
+            json!({"role": "assistant", "content": [
+                {"type": "text", "text": format!("old progress\n{}", "y".repeat(6000))}]}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": format!("recent request\n{}", "z".repeat(1200))}]}),
+            json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "recent", "signature": "old-signature"},
+                {"type": "redacted_thinking", "data": "old-redaction"},
+                {"type": "text", "text": "progress"},
+                tool.clone(),
+            ]}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1",
+                 "content": "output".repeat(200)}]}),
+        ];
+        agent.save_transcript(true);
+        let original = agent.items.clone();
+        let anthropic_say = |text: &str| {
+            json!({"status": "completed", "model": "fake", "usage": usage(),
+                   "output": [{"type": "text", "text": text}]})
+        };
+        let (_script, seen) = scripted(
+            &mut agent,
+            vec![
+                Ok(anthropic_say("checkpoint")),
+                Ok(anthropic_say("checkpoint")),
+                Ok(anthropic_say("finished")),
+            ],
+        );
+        assert_eq!(
+            agent.run_turn(true).await.unwrap(),
+            ("replied".into(), "finished".into())
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.iter()
+                .map(|r| r["tools"].as_array().is_some_and(|t| !t.is_empty()))
+                .collect::<Vec<_>>(),
+            vec![false, false, true]
+        );
+        let sent = seen[2]["items"].to_string();
+        assert!(!sent.contains("old-signature"), "{sent}");
+        assert!(!sent.contains("old-redaction"), "{sent}");
+        drop(seen);
+        assert_eq!(
+            agent.items[1]["content"],
+            json!([{"type": "text", "text": "progress"}, tool])
+        );
+        assert_eq!(agent.items[2], original[4]);
+        let archives: Vec<_> = std::fs::read_dir(agent.out_dir.clone())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("compaction-"))
+            })
+            .collect();
+        assert_eq!(archives.len(), 1);
+        let archive: Value =
+            serde_json::from_str(&std::fs::read_to_string(&archives[0]).unwrap()).unwrap();
+        assert_eq!(archive["items"], Value::Array(original));
+    }
+
+    #[tokio::test]
+    async fn rejected_compaction_restores_history_and_stops_before_paying_again() {
+        for mode in ["threshold", "fallback", "overflow"] {
+            let (h, _work) = session(
+                &format!("compact-reject-{mode}"),
+                json!({"max_turns": 4,
+                       "compaction": {"enabled": mode == "threshold",
+                                      "threshold_tokens": 2000,
+                                      "keep_recent_tokens": 200}}),
+            );
+            let mut agent = agent_at(&h);
+            agent.start().unwrap();
+            agent.items = compaction_history(&agent);
+            agent.save_transcript(true);
+            if mode == "fallback" {
+                let tokens = compaction::context_tokens(
+                    &agent.items,
+                    &agent.cfg,
+                    agent.provider.name(),
+                    &agent.prompt,
+                    &agent.tools,
+                    &agent.meta,
+                );
+                agent
+                    .cfg
+                    .insert("context_window".into(), json!(tokens + 1000));
+            }
+            let original = agent.items.clone();
+            agent.queue_message("first follow-up", vec![]);
+            let seen: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+            let seen2 = seen.clone();
+            let mode_owned = mode.to_string();
+            agent.send_override = Some(Arc::new(move |agent, _token, _kind| {
+                let compacting = agent.compacting;
+                seen2.lock().unwrap().push(compacting);
+                if compacting {
+                    if mode_owned == "overflow" {
+                        agent.queue_message("during forced summary", vec![]);
+                    }
+                    return Ok(say("checkpoint"));
+                }
+                if mode_owned == "overflow" && seen2.lock().unwrap().len() == 1 {
+                    return Err(http_error(400, "prompt is too long"));
+                }
+                Err(http_error(400, "messages.1.content: invalid type"))
+            }));
+            let (status, reason) = agent.run_turn(true).await.unwrap();
+            assert_eq!(status, "error", "mode={mode}");
+            assert!(reason.contains("compacted conversation"), "{reason}");
+            assert!(reason.contains("invalid type"), "{reason}");
+            let expected_seen: Vec<bool> = if mode == "overflow" {
+                vec![false, true, false]
+            } else {
+                vec![true, false]
+            };
+            assert_eq!(*seen.lock().unwrap(), expected_seen, "mode={mode}");
+            let mut expected = original.clone();
+            expected.push(agent.provider_user(vec![json!({
+                "type": "input_text", "text": "first follow-up"
+            })]));
+            if mode == "overflow" {
+                expected.push(agent.provider_user(vec![json!({
+                    "type": "input_text", "text": "during forced summary"
+                })]));
+            }
+            assert_eq!(agent.items, expected, "mode={mode}");
+            assert_eq!(transcript(&h), expected, "mode={mode}");
+            assert!(!agent.edited_pending, "mode={mode}");
+            assert_eq!(agent.meta["model_calls"], json!(1), "mode={mode}");
+            assert!(agent.meta_f64("cost_usd") > 0.0, "mode={mode}");
+            let journal = std::fs::read_to_string(h.join("log").join("journal.jsonl")).unwrap();
+            assert!(
+                journal.contains("\"transcript_revert\"")
+                    && journal.contains("\"reason\": \"compaction\""),
+                "mode={mode} {journal}"
+            );
+            let archives = std::fs::read_dir(h.join("log").join("outputs"))
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("compaction-"))
+                .count();
+            assert_eq!(archives, 1, "mode={mode}");
+            let mut resumed = agent_at(&h);
+            assert!(resumed.start().unwrap(), "mode={mode}");
+            assert_eq!(resumed.items, expected, "mode={mode}");
+            assert!(!resumed.edited_pending, "mode={mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_compaction_does_not_promote_a_pending_manual_edit() {
+        let (h, _work) = session(
+            "compact-reject-edit",
+            json!({"max_turns": 3,
+                   "compaction": {"enabled": true, "threshold_tokens": 2000,
+                                  "keep_recent_tokens": 200}}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = compaction_history(&agent);
+        agent.save_transcript(true);
+        let accepted = agent.items.clone();
+        let mut edited = accepted.clone();
+        edited.push(agent.provider_user(vec![json!({
+            "type": "input_text", "text": "unverified edit"
+        })]));
+        std::fs::write(
+            h.join("transcript.json"),
+            json!({"items": edited}).to_string(),
+        )
+        .unwrap();
+        agent.send_override = Some(Arc::new(move |agent, _token, _kind| {
+            if agent.compacting {
+                Ok(say("checkpoint"))
+            } else {
+                Err(http_error(422, "messages.1.content: invalid type"))
+            }
+        }));
+        assert_eq!(agent.run_turn(false).await.unwrap().0, "error");
+        assert!(agent.edited_pending);
+        assert_eq!(transcript(&h)[..edited.len()], edited[..]);
+        let last_good: Value = serde_json::from_str(
+            &std::fs::read_to_string(h.join(".state").join("transcript.last_good.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(last_good["items"], Value::Array(accepted));
+    }
+
+    #[tokio::test]
+    async fn accepted_continuation_allows_compaction_again_after_progress() {
+        let (h, _work) = session(
+            "compact-again",
+            json!({"max_turns": 3,
+                   "compaction": {"enabled": true, "threshold_tokens": 10,
+                                  "keep_recent_tokens": 5}}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = vec![
+            agent.provider_user(vec![json!({
+                "type": "input_text", "text": "old task ".repeat(50)
+            })]),
+            json!({"type": "message", "role": "assistant",
+                   "content": [{"type": "output_text", "text": "old answer ".repeat(50)}]}),
+            agent.provider_user(vec![json!({
+                "type": "input_text", "text": "recent question"
+            })]),
+        ];
+        agent.save_transcript(true);
+        let seen: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        agent.send_override = Some(Arc::new(move |agent, _token, _kind| {
+            let compacting = agent.compacting;
+            let mut seen = seen2.lock().unwrap();
+            seen.push(compacting);
+            let main_calls = seen.iter().filter(|c| !**c).count();
+            drop(seen);
+            if compacting {
+                Ok(say("checkpoint"))
+            } else if main_calls == 1 {
+                agent.queue_message(&format!("next request{}", "x".repeat(1200)), vec![]);
+                Ok(call_bash("c1", "true"))
+            } else {
+                Ok(say("finished"))
+            }
+        }));
+        assert_eq!(
+            agent.run_turn(false).await.unwrap(),
+            ("done".into(), "finished".into())
+        );
+        assert_eq!(*seen.lock().unwrap(), vec![true, false, true, false]);
     }
 
     #[test]
