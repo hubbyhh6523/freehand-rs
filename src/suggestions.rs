@@ -184,34 +184,33 @@ pub fn clean(text: &str) -> String {
 
 pub fn context(entries: &[Value]) -> String {
     // Only public conversation text: never tool output, reasoning, project instructions, images
-    // or credentials.
-    let mut recent: Vec<Value> = entries
-        .iter()
-        .filter_map(Value::as_object)
-        .filter(|e| {
-            matches!(
-                e.get("type").and_then(Value::as_str),
-                Some("user" | "assistant")
-            )
-        })
-        .map(|e| {
-            let text = py_str_or_empty(e.get("text"));
-            let tail: String = text
-                .chars()
-                .skip(text.chars().count().saturating_sub(3000))
-                .collect();
-            let mut item = Map::new();
-            item.insert(
-                "role".to_string(),
-                Value::String(e["type"].as_str().unwrap_or_default().to_string()),
-            );
-            item.insert("text".to_string(), Value::String(tail));
-            Value::Object(item)
-        })
-        .collect();
-    if recent.len() > 8 {
-        recent.drain(..recent.len() - 8);
+    // or credentials. Only the last 8 such entries are used, so scan from
+    // the end instead of tailing every message in the session.
+    let mut recent: Vec<Value> = Vec::new();
+    for e in entries.iter().rev().filter_map(Value::as_object) {
+        if recent.len() == 8 {
+            break;
+        }
+        if !matches!(
+            e.get("type").and_then(Value::as_str),
+            Some("user" | "assistant")
+        ) {
+            continue;
+        }
+        let text = py_str_or_empty(e.get("text"));
+        let tail = match text.char_indices().rev().nth(2999) {
+            Some((byte, _)) => &text[byte..],
+            None => &text[..],
+        };
+        let mut item = Map::new();
+        item.insert(
+            "role".to_string(),
+            Value::String(e["type"].as_str().unwrap_or_default().to_string()),
+        );
+        item.insert("text".to_string(), Value::String(tail.to_string()));
+        recent.push(Value::Object(item));
     }
+    recent.reverse();
     while !recent.is_empty()
         && json_dumps_py(&Value::Array(recent.clone())).chars().count() > MAX_CONTEXT_CHARS
     {
