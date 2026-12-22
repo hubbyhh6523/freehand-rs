@@ -409,6 +409,7 @@ impl HttpFail {
 
 fn http_client(timeout_s: f64) -> reqwest::Client {
     reqwest::Client::builder()
+        .user_agent(USER_AGENT)
         .timeout(Duration::from_secs_f64(timeout_s.max(0.0)))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())

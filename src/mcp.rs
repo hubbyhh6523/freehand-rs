@@ -754,8 +754,9 @@ impl Transport for Http {
             Failed(String),
         }
         let gathered = self.runtime.block_on(async {
-            let mut builder =
-                reqwest::Client::builder().timeout(Duration::from_secs_f64(timeout.max(0.001)));
+            let mut builder = reqwest::Client::builder()
+                .user_agent(crate::auth::USER_AGENT)
+                .timeout(Duration::from_secs_f64(timeout.max(0.001)));
             if is_loopback_url(&url) {
                 // A local server never goes through a proxy (urllib honours NO_PROXY
                 // for it; reqwest's env-proxy reading does not always).

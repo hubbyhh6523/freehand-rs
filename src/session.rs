@@ -1744,6 +1744,7 @@ async fn anthropic_models(
 ) -> Result<Vec<Map<String, Value>>, String> {
     let url = format!("{}/v1/models?limit=1000", api_base.trim_end_matches('/'));
     let client = reqwest::Client::builder()
+        .user_agent(auth::USER_AGENT)
         .timeout(Duration::from_secs_f64(timeout.max(0.0)))
         .build()
         .map_err(|e| e.to_string())?;

@@ -4199,6 +4199,7 @@ fn build_client(
         return client.clone();
     }
     let mut builder = reqwest::Client::builder()
+        .user_agent(crate::auth::USER_AGENT)
         .connect_timeout(connect_timeout)
         .redirect(reqwest::redirect::Policy::none());
     if options.no_proxy {
@@ -4550,7 +4551,11 @@ impl Responses {
         kind: &str,
     ) -> Result<Value> {
         let body = Self::body(agent, kind == "chatgpt");
-        let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        let mut headers = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            // Also on the WebSocket handshake, which post_with never sees.
+            ("User-Agent".to_string(), agent.user_agent()),
+        ];
         if let Some(token) = token.filter(|t| !t.is_empty()) {
             headers.push(("Authorization".to_string(), format!("Bearer {token}")));
         }
