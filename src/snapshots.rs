@@ -19,6 +19,8 @@ use std::thread::ThreadId;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
+
+use crate::safepath;
 use sha2::{Digest as _, Sha256};
 
 pub const TIMEOUT_S: u64 = 30;
@@ -1622,11 +1624,9 @@ impl Snapshots {
                 PlanResult::Absent => self.remove(path),
                 PlanResult::Bytes(bytes) => {
                     self.clear_dir(path);
-                    let target = self.workdir.join(path);
-                    if let Some(parent) = target.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::write(&target, bytes);
+                    // A link in the file's place is replaced, never written through.
+                    safepath::write_bytes(&self.workdir, &self.workdir.join(path), bytes)
+                        .map_err(|e| SnapshotError::Error(e.to_string()))?;
                 }
                 PlanResult::Version(_, _) => {
                     self.clear_dir(path);
@@ -1746,17 +1746,16 @@ impl Snapshots {
 
     fn remove(&self, path: &str) {
         let target = self.workdir.join(path);
-        let is_dir = std::fs::symlink_metadata(&target)
-            .map(|m| m.is_dir())
-            .unwrap_or(false);
-        if is_dir {
-            let _ = std::fs::remove_dir_all(&target);
-        } else {
-            let _ = std::fs::remove_file(&target);
-        }
+        let _ = safepath::remove(&self.workdir, &target);
         let mut parent = target.parent().map(|p| p.to_path_buf());
         while let Some(dir) = parent {
-            if dir == self.workdir || !dir.is_dir() {
+            // Empty-parent cleanup never follows a link: neither the folder itself nor
+            // any folder between it and the workdir may be one.
+            if dir == self.workdir
+                || dir.is_symlink()
+                || !dir.is_dir()
+                || safepath::check_within(&self.workdir, &dir).is_err()
+            {
                 break;
             }
             let empty = std::fs::read_dir(&dir)
@@ -1775,7 +1774,7 @@ impl Snapshots {
             .map(|m| m.is_dir())
             .unwrap_or(false);
         if is_dir {
-            let _ = std::fs::remove_dir_all(&target);
+            let _ = safepath::remove(&self.workdir, &target);
         }
     }
 

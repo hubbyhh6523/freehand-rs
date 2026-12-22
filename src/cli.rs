@@ -25,8 +25,8 @@ use serde_json::{json, Map, Value};
 
 use crate::agent::{self, Agent};
 use crate::{
-    acp, acp_mcp, auth, connections, copilot, export, hooks, judge, mcp, providers, session, stats,
-    style, ui, usercommands,
+    acp, acp_mcp, auth, connections, copilot, export, hooks, judge, mcp, providers, safepath,
+    session, stats, style, ui, usercommands,
 };
 
 pub const DIST: &str = "freehand-ai"; // the distribution name; the command and the package are called freehand
@@ -3567,8 +3567,14 @@ fn cmd_sessions(ns: &Namespace) -> i32 {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(crate::calltrace::trace_dir(&dir));
+        if let Err(exc) = safepath::remove(&session::sessions_dir(), &dir) {
+            eprintln!("{exc}");
+            return 1;
+        }
+        let trace = crate::calltrace::trace_dir(&dir);
+        if let Some(parent) = trace.parent() {
+            let _ = safepath::remove(parent, &trace);
+        }
         println!("Deleted {name}");
         return 0;
     }
@@ -4657,8 +4663,22 @@ fn cmd_gc(ns: &Namespace) -> i32 {
     let dry = ns_bool(ns, "dry_run");
     let mut freed: u64 = 0;
     let mut actions: Vec<String> = Vec::new();
+    // Remove *path*, which must be inside Freehand's home through real folders only: a
+    // link on the way (a session's log/ pointing elsewhere, say) is never followed, and
+    // a link itself is removed, not its target.
     let remove = |path: &Path, label: &str, freed: &mut u64, actions: &mut Vec<String>| {
-        let size = dir_bytes(path);
+        if safepath::check_within(&home, path).is_err() {
+            actions.push(format!(
+                "  skipped {label}: it is reached through a link or is not under {}",
+                home.display()
+            ));
+            return;
+        }
+        let size = if path.is_symlink() {
+            0
+        } else {
+            dir_bytes(path)
+        };
         *freed += size;
         actions.push(format!(
             "  {} {label} ({})",
@@ -4666,10 +4686,8 @@ fn cmd_gc(ns: &Namespace) -> i32 {
             fmt_bytes(size)
         ));
         if !dry {
-            if path.is_dir() && !path.is_symlink() {
-                let _ = std::fs::remove_dir_all(path);
-            } else {
-                let _ = std::fs::remove_file(path);
+            if let Err(exc) = safepath::remove(&home, path) {
+                actions.push(format!("  could not remove {label}: {exc}"));
             }
         }
     };
@@ -4785,13 +4803,14 @@ fn cmd_gc(ns: &Namespace) -> i32 {
     }
     // 4. Stale snapshot repos (workdir gone) + git gc --auto on active ones
     let snaps = home.join("snapshots");
-    if snaps.is_dir() {
+    if snaps.is_dir() && !snaps.is_symlink() {
         for repo in sorted_entries(&snaps) {
-            if !repo.is_dir() {
+            if repo.is_symlink() || !repo.is_dir() {
+                // a snapshot repository is a real folder Freehand made
                 continue;
             }
             let wf = repo.join("workdir");
-            if wf.is_file() {
+            if wf.is_file() && !wf.is_symlink() {
                 let target = std::fs::read_to_string(&wf)
                     .map(|t| PathBuf::from(t.trim()))
                     .unwrap_or_default();

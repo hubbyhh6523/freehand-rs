@@ -78,6 +78,55 @@ impl std::fmt::Display for BridgeError {
 
 impl std::error::Error for BridgeError {}
 
+/// How the adapter is started (upstream pylaunch.BOOT, f0e2395): `python -m module`
+/// puts the working directory first on sys.path, and the adapter runs in the project
+/// folder, whose own modules must never be imported in place of Freehand's. Started
+/// with `-c` instead, its first act is to drop that entry before anything else is
+/// imported. `import sys` and `import runpy` resolve to the interpreter's own modules:
+/// sys is built in, and the working directory is off sys.path before runpy is looked up.
+pub const BOOT: &str = "import sys\n\
+if sys.path and sys.path[0] in ('', '.'):\n\
+    del sys.path[0]\n\
+module = sys.argv.pop(1)\n\
+import runpy\n\
+runpy.run_module(module, run_name='__main__', alter_sys=True)\n";
+
+/// The command that runs *module* like `python -m module`, without importing from the
+/// working directory.
+pub fn module_command(python: &str, module: &str) -> Vec<String> {
+    vec![
+        python.to_string(),
+        "-c".to_string(),
+        BOOT.to_string(),
+        module.to_string(),
+    ]
+}
+
+/// *env* without PYTHONPATH entries that would be read relative to the project folder,
+/// and with PYTHONUNBUFFERED set (the `-u` the module command no longer carries).
+fn child_env(env: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (key, value) in env {
+        if key == "PYTHONUNBUFFERED" {
+            continue;
+        }
+        if key == "PYTHONPATH" {
+            let kept: Vec<&str> = value
+                .split(if cfg!(windows) { ';' } else { ':' })
+                .filter(|part| !part.is_empty() && Path::new(part).is_absolute())
+                .collect();
+            if kept.is_empty() {
+                continue;
+            }
+            out.push((key, kept.join(if cfg!(windows) { ";" } else { ":" })));
+        } else {
+            out.push((key, value));
+        }
+    }
+    out.push(("PYTHONUNBUFFERED".to_string(), "1".to_string()));
+    out
+}
+
 fn copilot_python() -> Option<String> {
     std::env::var("FREEHAND_COPILOT_PYTHON")
         .ok()
@@ -200,12 +249,7 @@ impl Default for BridgeConfig {
     fn default() -> Self {
         let python = copilot_python().unwrap_or_else(|| "python3".to_string());
         BridgeConfig {
-            command: vec![
-                python,
-                "-u".into(),
-                "-m".into(),
-                "freehand.copilot_bridge".into(),
-            ],
+            command: module_command(&python, "freehand.copilot_bridge"),
             home: auth::home(),
             idle_seconds: IDLE_SECONDS,
             available: None,
@@ -328,6 +372,7 @@ impl Bridge {
             .collect();
         env.sort();
         env.dedup_by(|a, b| a.0 == b.0);
+        let env = child_env(env);
         let (program, args) = self
             .state
             .config

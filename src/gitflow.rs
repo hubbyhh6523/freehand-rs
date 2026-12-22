@@ -15,7 +15,8 @@ use serde_json::{Map, Value};
 use crate::auth;
 
 pub use crate::workbench::{
-    git, git_root, git_timeout, require, require_status, resolve, run, Result, WorkbenchError,
+    filters, git, git_root, git_timeout, push_target, read_git, require, require_status, resolve,
+    run, status_rows, Result, WorkbenchError, GIT,
 };
 
 type PrCache = HashMap<(String, String), (Instant, Option<Map<String, Value>>)>;
@@ -94,8 +95,11 @@ fn repo_path(path: &str) -> Option<String> {
     }
 }
 
+/// A read the header makes by itself: nothing the repository's config names is run
+/// (workbench.read_git). names=[]: none of the commands the header reads with converts
+/// file contents, so no filter applies.
 fn try_git(root: &Path, args: &[&str]) -> String {
-    git(root, args)
+    read_git(root, args, Some(&[]))
         .map(|out| out.trim().to_string())
         .unwrap_or_default()
 }
@@ -274,14 +278,10 @@ pub fn summary(cwd: &Path, pr: bool) -> Result<Map<String, Value>> {
         }
     };
     let branch = try_git(&root, &["branch", "--show-current"]);
-    let files: Vec<String> = git(
-        &root,
-        &["status", "--porcelain=v1", "--untracked-files=normal"],
-    )?
-    .lines()
-    .filter(|line| !line.is_empty())
-    .map(str::to_string)
-    .collect();
+    let files: Vec<String> = status_rows(&root, &filters(&root))?
+        .iter()
+        .map(|row| row["path"].as_str().unwrap_or_default().to_string())
+        .collect();
     let remotes: Vec<String> = try_git(&root, &["remote"])
         .lines()
         .map(str::to_string)
@@ -317,12 +317,7 @@ pub fn summary(cwd: &Path, pr: bool) -> Result<Map<String, Value>> {
     let changed: Vec<Value> = files
         .iter()
         .take(20)
-        .map(|line| {
-            // line[3:].split(" -> ")[-1].strip('"')
-            let rest: String = line.chars().skip(3).collect();
-            let last = rest.rsplit(" -> ").next().unwrap_or_default();
-            Value::String(last.trim_matches('"').to_string())
-        })
+        .map(|path| Value::String(path.clone()))
         .collect();
     let web = if remote.is_empty() {
         None
@@ -345,6 +340,21 @@ pub fn summary(cwd: &Path, pr: bool) -> Result<Map<String, Value>> {
         pull_request(&root, &branch).map_or(Value::Null, Value::Object)
     } else {
         Value::Null
+    };
+    let target = if upstream.is_empty() {
+        None
+    } else {
+        push_target(&root, &branch)
+    };
+    let push_to = match &target {
+        Some((remote, reference)) => format!(
+            "{remote}/{}",
+            reference.strip_prefix("refs/heads/").unwrap_or(reference)
+        ),
+        None if !remote.is_empty() && !branch.is_empty() && upstream.is_empty() => {
+            format!("{remote}/{branch}")
+        }
+        None => String::new(),
     };
     let mut out = Map::new();
     out.insert("repo".into(), Value::Bool(true));
@@ -369,6 +379,7 @@ pub fn summary(cwd: &Path, pr: bool) -> Result<Map<String, Value>> {
     out.insert("gh".into(), Value::Bool(which("gh").is_some()));
     out.insert("branches".into(), Value::Array(branches));
     out.insert("pr".into(), pr_value);
+    out.insert("push_to".into(), Value::String(push_to));
     let quick = quick_action(&out);
     out.insert("quick".into(), Value::Object(quick));
     Ok(out)
@@ -458,13 +469,40 @@ pub fn commit_all(root: &Path, message: &Value) -> Result<String> {
     git_timeout(root, &["commit", "-m", &message], 120)
 }
 
-pub fn push(root: &Path) -> Result<String> {
+/// A remote the repository has configured, by its exact name: never an option, an empty
+/// or an unknown name. (`[A-Za-z0-9_][A-Za-z0-9_./-]{0,199}`, no `..`.)
+pub fn remote_name(raw: Option<&Value>, remotes: &[String]) -> Result<String> {
+    let name = raw.and_then(Value::as_str).unwrap_or_default();
+    let mut chars = name.chars();
+    let valid = match chars.next() {
+        Some(c) if c.is_ascii_alphanumeric() || c == '_' => {
+            name.chars().count() <= 200
+                && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-'))
+                && !name.contains("..")
+        }
+        _ => false,
+    };
+    require(valid, "Invalid remote name.")?;
+    require(
+        remotes.iter().any(|r| r == name),
+        "Choose a configured remote.",
+    )?;
+    Ok(name.to_string())
+}
+
+fn valid_branch(root: &Path, name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && try_git(root, &["check-ref-format", "--branch", name]) == name
+}
+
+/// Where a push of the current branch goes: (branch, remote, remote branch, set
+/// upstream). Read from the repository's state alone, so it can be shown before the
+/// person confirms and checked again right before.
+pub fn push_plan(root: &Path, upstream: Option<&Value>) -> Result<(String, String, String, bool)> {
     let branch = try_git(root, &["branch", "--show-current"]);
     require(!branch.is_empty(), "Switch to a branch before pushing.")?;
-    require(!branch.starts_with('-'), "Invalid branch name.")?;
-    if !try_git(root, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_empty() {
-        return git_timeout(root, &["push"], 120);
-    }
+    require(valid_branch(root, &branch), "Invalid branch name.")?;
     let remotes: Vec<String> = try_git(root, &["remote"])
         .lines()
         .map(str::to_string)
@@ -473,22 +511,82 @@ pub fn push(root: &Path) -> Result<String> {
         !remotes.is_empty(),
         "Add a remote in the Git panel before pushing.",
     )?;
-    let remote = if remotes.iter().any(|r| r == "origin") {
+    if upstream.is_some() {
+        let remote = remote_name(upstream, &remotes)?;
+        return Ok((branch.clone(), remote, branch, true));
+    }
+    if !try_git(root, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_empty() {
+        let target = push_target(root, &branch);
+        require_status(
+            target.is_some(),
+            "Git's configuration does not name one branch this push would update. Push from a terminal.",
+            409,
+        )?;
+        let (remote, reference) = target.expect("checked above");
+        let into = reference
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&reference)
+            .to_string();
+        let remote = remote_name(Some(&Value::String(remote)), &remotes)?;
+        return Ok((branch, remote, into, false));
+    }
+    let chosen = if remotes.iter().any(|r| r == "origin") {
         "origin".to_string()
     } else {
         remotes[0].clone()
     };
-    require(!remote.starts_with('-'), "Invalid remote name.")?;
-    git_timeout(
-        root,
-        &["push", "--set-upstream", "--", &remote, &branch],
-        120,
-    )
+    let remote = remote_name(Some(&Value::String(chosen)), &remotes)?;
+    Ok((branch.clone(), remote, branch, true))
+}
+
+/// Push the current branch to the one remote branch push_plan() names, as one explicit
+/// refspec after `--`: a remote or branch name can never be read as an option, and
+/// push.default or a remote's push refspecs cannot widen it. *expect* ("remote/branch",
+/// as the confirmation showed it) must still be the target, or nothing is pushed and
+/// the person confirms again.
+pub fn push(root: &Path, upstream: Option<&Value>, expect: Option<&Value>) -> Result<String> {
+    let (branch, remote, into, track) = push_plan(root, upstream)?;
+    if let Some(expect) = expect {
+        require_status(
+            expect.as_str() == Some(format!("{remote}/{into}").as_str()),
+            &format!(
+                "The push target changed to {remote}/{into} after you confirmed. Nothing was pushed; check the branch and remote, then push again."
+            ),
+            409,
+        )?;
+    }
+    require(valid_branch(root, &into), "Invalid remote branch name.")?;
+    // The repository's config does not choose the program run on the other side of a
+    // local or SSH remote (a command-line --receive-pack wins over
+    // remote.<name>.receivepack; a -c one would not), nor an ext:: transport.
+    let mut argv: Vec<String> = GIT.iter().map(|s| s.to_string()).collect();
+    argv.extend(
+        [
+            "-c",
+            "protocol.ext.allow=never",
+            "push",
+            "--receive-pack=git-receive-pack",
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
+    if track {
+        argv.push("--set-upstream".to_string());
+    }
+    argv.push("--".to_string());
+    argv.push(remote);
+    argv.push(format!("refs/heads/{branch}:refs/heads/{into}"));
+    run(root, &argv, 120)
 }
 
 /// A pull request of the current branch into the default one: with the GitHub CLI when there is
 /// one, else the compare page in the browser, where the person writes it.
-pub fn create_pr(root: &Path, title: &str, body: &str) -> Result<Map<String, Value>> {
+pub fn create_pr(
+    root: &Path,
+    title: &str,
+    body: &str,
+    expect: Option<&Value>,
+) -> Result<Map<String, Value>> {
     let s = summary(root, false)?;
     let branch = s
         .get("branch")
@@ -512,7 +610,7 @@ pub fn create_pr(root: &Path, title: &str, body: &str) -> Result<Map<String, Val
         ),
     )?;
     if !truthy(s.get("upstream")) || py_int(s.get("ahead")) != 0 {
-        push(root)?;
+        push(root, None, expect)?;
     }
     forget_pull_request(root, &branch);
     if truthy(s.get("gh")) {
@@ -958,7 +1056,7 @@ mod tests {
 
         let root = git_root(&cwd).unwrap();
         commit_all(&root, &json!("add b")).unwrap();
-        push(&root).unwrap();
+        push(&root, None, None).unwrap();
         assert!(sh(&remote, &["log", "--format=%s", "-1"]).contains("add b"));
 
         sh(&cwd, &["switch", "-c", "feature"]);
@@ -983,7 +1081,7 @@ mod tests {
         );
         {
             assert!(which("gh").is_none());
-            let pr = create_pr(&root, "", "").unwrap();
+            let pr = create_pr(&root, "", "", None).unwrap();
             assert_eq!(
                 pr["url"],
                 json!("https://github.com/me/proj/compare/main...feature?expand=1")
@@ -1156,7 +1254,7 @@ mod tests {
             ],
         );
         sh(&cwd, &["remote", "add", "origin", "."]);
-        let err = push(&cwd).unwrap_err();
+        let err = push(&cwd, None, None).unwrap_err();
         assert!(
             err.message.contains("Invalid branch name"),
             "{}",

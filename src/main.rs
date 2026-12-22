@@ -64,6 +64,8 @@ mod progress;
 #[allow(dead_code)]
 mod providers;
 #[allow(dead_code)]
+mod safepath;
+#[allow(dead_code)]
 mod server;
 #[allow(dead_code)]
 mod session;
