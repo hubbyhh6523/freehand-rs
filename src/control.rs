@@ -2973,7 +2973,7 @@ fn turn(inner: &Arc<Inner>, text: &str, images: &[(String, Vec<u8>)]) -> bool {
         let asked = asked.clone();
         let snap = Arc::clone(&snap);
         let weak = inner.weak();
-        inner.snaps.checkpoint_async(
+        match inner.snaps.checkpoint_async(
             &asked
                 .lines()
                 .next()
@@ -2994,7 +2994,15 @@ fn turn(inner: &Arc<Inner>, text: &str, images: &[(String, Vec<u8>)]) -> bool {
                 }
             },
             None,
-        )
+        ) {
+            Ok(ready) => ready,
+            Err(exc) => {
+                inner.emit(obj(json!({
+                    "type": "turn_end", "status": "error", "summary": exc,
+                })));
+                return false;
+            }
+        }
     };
     inner.state().last_snap = Some(ready.clone());
     let gate = Arc::new(AtomicBool::new(false));

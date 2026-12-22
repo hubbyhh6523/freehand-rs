@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 
 use crate::agent::{base_model, default_config, Agent};
-use crate::{auth, connections, mcp, modelmetadata, providers, ui};
+use crate::{auth, connections, mcp, modelmetadata, providers, safepath, ui};
 
 pub const DEFAULT_MODEL: &str = "gpt-6.1-sol";
 pub const DEFAULT_CATALOG_URL: &str = "https://models.dev/api.json";
@@ -3074,36 +3074,73 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Held session locks; dropping the guard releases them.
+pub struct SessionLock {
+    _files: Vec<std::fs::File>,
+}
+
+fn file_lock(d: &Path, name: &str, shared: bool) -> Result<std::fs::File, String> {
+    // A session that never ran has no locks yet. Create them only inside the managed
+    // session folder.
+    let lock = safepath::check_within(&sessions_dir(), &d.join(".state").join(name))
+        .map_err(|e| e.to_string())?;
+    if let Some(parent) = lock.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(&lock).map_err(|e| e.to_string())?;
+    if !flock_try(&file, shared) {
+        return Err(if name == "checkpoint.lock" {
+            "A file checkpoint or deletion is in progress. Try again shortly.".to_string()
+        } else {
+            "the model is working in that session in another Freehand; stop it there first"
+                .to_string()
+        });
+    }
+    Ok(file)
+}
+
+/// Reserve a background checkpoint: several text turns can finish before their
+/// checkpoints, so this is shared and does not block the next model call.
+pub fn checkpointing(d: &Path) -> Result<SessionLock, String> {
+    Ok(SessionLock {
+        _files: vec![file_lock(d, "checkpoint.lock", true)?],
+    })
+}
+
+/// Keep the session idle, including checkpoint callbacks still writing after a text
+/// reply, until its directory has moved or been removed.
+pub fn locked(d: &Path) -> Result<SessionLock, String> {
+    let session = file_lock(d, "session.lock", false)?;
+    let checkpoint = file_lock(d, "checkpoint.lock", false)?;
+    Ok(SessionLock {
+        _files: vec![session, checkpoint],
+    })
+}
+
 /// Take a session out of every list by moving it to trash/ under Freehand's home (as the web's
 /// delete does): not deleted, so a mistake can be undone by moving it back. Refused while a turn
 /// runs in it elsewhere.
 pub fn trash(d: &Path) -> Result<PathBuf, String> {
-    // Taken even when no turn has made the lock file yet (a branch that never ran), and held
-    // until the folder has moved: a turn starting meanwhile in another Freehand is refused
-    // instead of writing into it.
-    std::fs::create_dir_all(d.join(".state")).map_err(|e| e.to_string())?;
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(d.join(".state").join("session.lock"))
-        .map_err(|e| e.to_string())?;
-    if !flock_try_exclusive(&lock_file) {
-        return Err(
-            "the model is working in that session in another Freehand; stop it there first"
-                .to_string(),
-        );
-    }
+    let _guard = locked(d)?;
     move_to_trash(d)
 }
 
 #[cfg(unix)]
-fn flock_try_exclusive(file: &std::fs::File) -> bool {
+fn flock_try(file: &std::fs::File, shared: bool) -> bool {
     use std::os::unix::io::AsRawFd as _;
     // SAFETY: flock on a live fd; LOCK_NB makes a held lock an error, as BlockingIOError was.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    let operation = if shared { libc::LOCK_SH } else { libc::LOCK_EX };
+    unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) == 0 }
 }
 #[cfg(not(unix))]
-fn flock_try_exclusive(_file: &std::fs::File) -> bool {
+fn flock_try(_file: &std::fs::File, _shared: bool) -> bool {
     true
 }
 

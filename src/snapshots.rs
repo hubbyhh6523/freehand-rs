@@ -986,10 +986,19 @@ impl Snapshots {
         label: &str,
         then: F,
         lock: Option<Arc<Mutex<()>>>,
-    ) -> SnapshotEvent
+    ) -> Result<SnapshotEvent, String>
     where
         F: FnOnce(Option<String>) + Send + 'static,
     {
+        // Reserve before scheduling: a reply can finish even before the worker gets
+        // its first timeslice. The shared lock is held through the final callback, so
+        // deletion meanwhile is refused.
+        let session_dir = self
+            .index
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+        let guard = crate::session::checkpointing(&session_dir)?;
         let done = SnapshotEvent::new();
         let snaps = self.clone();
         let label = label.to_string();
@@ -1005,10 +1014,11 @@ impl Snapshots {
                     None => snaps.checkpoint(&label),
                 };
                 then(commit);
+                drop(guard);
                 event.set();
             })
-            .expect("spawn snapshot thread");
-        done
+            .map_err(|e| e.to_string())?;
+        Ok(done)
     }
 
     /// Record the files as they are before a turn. Returns the commit, or None when undo is
@@ -2125,7 +2135,10 @@ mod tests {
     fn setup(tag: &str) -> (PathBuf, PathBuf, Snapshots, crate::session::TestEnvGuard) {
         let root = temp_root(tag);
         let guard = crate::session::test_env_guard(&root.join("home"));
-        let (work, sess) = (root.join("work"), root.join("session"));
+        let (work, sess) = (
+            root.join("work"),
+            root.join("home").join("sessions").join("session"),
+        );
         std::fs::create_dir_all(&work).unwrap();
         std::fs::create_dir_all(&sess).unwrap();
         let snaps = Snapshots::new(&sess, &work);
@@ -2917,11 +2930,13 @@ mod tests {
         std::fs::write(work.join("a.txt"), "a1").unwrap();
         let got: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
         let sink = got.clone();
-        let done = snaps.checkpoint_async(
-            "async turn",
-            move |commit| *sink.lock().unwrap() = Some(commit),
-            None,
-        );
+        let done = snaps
+            .checkpoint_async(
+                "async turn",
+                move |commit| *sink.lock().unwrap() = Some(commit),
+                None,
+            )
+            .unwrap();
         done.wait();
         assert!(done.is_set());
         assert!(got.lock().unwrap().as_ref().unwrap().is_some());

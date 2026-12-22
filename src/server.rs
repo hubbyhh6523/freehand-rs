@@ -2148,6 +2148,10 @@ impl Hub {
             )
             .into());
         }
+        // Another process may still be finishing a checkpoint: refused here, the
+        // session stays open and nothing is emitted.
+        session::trash(controller.dir())
+            .map_err(|exc| ApiError::new(409, exc))?;
         {
             let mut terminals = self
                 .workbench
@@ -2166,15 +2170,6 @@ impl Hub {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(sid);
-        let trash = auth::home().join("trash");
-        std::fs::create_dir_all(&trash).map_err(|e| unexpected(format!("OSError: {e}")))?;
-        let mut target = trash.join(sid);
-        if target.exists() {
-            target = trash.join(format!("{sid}-{}", now_s() as i64));
-        }
-        // Write the timestamp before the session becomes visible to gc.
-        let _ = std::fs::File::create(controller.dir().join(session::TRASHED_AT));
-        move_path(controller.dir(), &target).map_err(|e| unexpected(format!("OSError: {e}")))?;
         Ok(())
     }
 
@@ -2382,29 +2377,6 @@ impl Hub {
         self.workbench.close();
         self.html_previews.close();
     }
-}
-
-fn move_path(source: &Path, target: &Path) -> std::io::Result<()> {
-    if std::fs::rename(source, target).is_ok() {
-        return Ok(());
-    }
-    copy_tree(source, target)?;
-    std::fs::remove_dir_all(source)
-}
-
-fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(target)?;
-    for entry in std::fs::read_dir(source)? {
-        let entry = entry?;
-        let from = entry.path();
-        let to = target.join(entry.file_name());
-        if from.is_dir() && !from.is_symlink() {
-            copy_tree(&from, &to)?;
-        } else {
-            std::fs::copy(&from, &to)?;
-        }
-    }
-    Ok(())
 }
 
 fn walk_files(root: &Path, dir: &Path, found: &mut Vec<String>) {

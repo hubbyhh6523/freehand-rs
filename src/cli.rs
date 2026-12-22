@@ -3558,7 +3558,13 @@ fn cmd_sessions(ns: &Namespace) -> i32 {
             );
             let _ = std::io::stdout().flush();
             let mut line = String::new();
-            let _ = std::io::stdin().read_line(&mut line);
+            match std::io::stdin().read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    eprintln!("No answer; nothing was deleted (use -y).");
+                    return 1;
+                }
+                Ok(_) => {}
+            }
             if line.trim().to_lowercase() != "y" {
                 return 1;
             }
@@ -3567,6 +3573,13 @@ fn cmd_sessions(ns: &Namespace) -> i32 {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let _guard = match session::locked(&dir) {
+            Ok(guard) => guard,
+            Err(exc) => {
+                eprintln!("{exc}");
+                return 1;
+            }
+        };
         if let Err(exc) = safepath::remove(&session::sessions_dir(), &dir) {
             eprintln!("{exc}");
             return 1;

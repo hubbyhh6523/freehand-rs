@@ -5796,9 +5796,16 @@ impl TurnApp {
             );
         };
         let label = tui::fit(text.trim().lines().next().unwrap_or(""), 80);
-        let ready = self
+        let ready = match self
             .snaps
-            .checkpoint_async(&label, record, Some(self.snap_lock.clone()));
+            .checkpoint_async(&label, record, Some(self.snap_lock.clone()))
+        {
+            Ok(ready) => ready,
+            Err(exc) => {
+                self.say(&exc, "err");
+                return false;
+            }
+        };
         let gate = Arc::new(AtomicBool::new(false));
         {
             let gate = gate.clone();
