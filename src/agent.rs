@@ -1146,21 +1146,31 @@ pub fn user_message(parts: Vec<Value>) -> Value {
 }
 
 pub fn truncate_middle(text: &str, limit: i64, full_path: Option<&str>) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if limit <= 0 || chars.len() as i64 <= limit {
+    // Count and cut by char_indices; no Vec<char> copy of a multi-MB result.
+    let count = text.bytes().filter(|b| b & 0xC0 != 0x80).count();
+    if limit <= 0 || count as i64 <= limit {
         return text.to_string();
     }
     let limit = limit as usize;
     let head = limit / 2;
     let tail = limit - head;
-    let removed = chars.len() - head - tail;
+    let removed = count - head - tail;
     let where_ = full_path
         .map(|p| format!("; full output: {p}"))
         .unwrap_or_default();
+    let head_end = text.char_indices().nth(head).map_or(text.len(), |(i, _)| i);
+    let tail_start = match tail {
+        0 => text.len(),
+        _ => text
+            .char_indices()
+            .rev()
+            .nth(tail - 1)
+            .map_or(0, |(i, _)| i),
+    };
     format!(
         "{}\n\u{2026}[{removed} chars truncated{where_}]\u{2026}\n{}",
-        chars[..head].iter().collect::<String>(),
-        chars[chars.len() - tail..].iter().collect::<String>()
+        &text[..head_end],
+        &text[tail_start..]
     )
 }
 
