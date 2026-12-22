@@ -456,10 +456,57 @@ pub fn iter_sse<'a, I: IntoIterator<Item = &'a [u8]>>(lines: I) -> Vec<(Option<S
 /// `response.completed` (or `response.incomplete`) supplies status and usage. Anything else is
 /// a failure. `feed_line` returns Some once the call is decided (final event or failure);
 /// `finish` is the end-of-stream verdict.
+/// Output items of one response, keyed by (position, indexed) (upstream 738ecdf):
+/// a replayed `response.output_item.done` replaces the item at its explicit
+/// index instead of executing twice. A missing index gives arrival order, not
+/// an identity that can replace an indexed item, so unindexed items are kept.
+/// Insertion order breaks position ties, as Python's stable sort over the dict.
+#[derive(Debug, Default)]
+pub(crate) struct ResponseItems {
+    items: Vec<((i64, bool), Value)>,
+}
+
+impl ResponseItems {
+    pub(crate) fn add(&mut self, event: &Value) {
+        let Some(item) = get(event, "item").filter(|i| i.is_object()) else {
+            return;
+        };
+        let index = get(event, "output_index").filter(|v| !v.is_null());
+        let position = match index {
+            Some(_) => py_int(index, self.items.len() as i64),
+            None => self.items.len() as i64,
+        };
+        let key = (position, index.is_some());
+        if let Some(slot) = self.items.iter_mut().find(|(k, _)| *k == key) {
+            slot.1 = item.clone();
+        } else {
+            self.items.push((key, item.clone()));
+        }
+    }
+
+    /// The final response object: `response` from the completed/incomplete
+    /// event, with `output` replaced by the collected items when there are any.
+    pub(crate) fn finish(&mut self, event: &Value) -> Map<String, Value> {
+        let mut final_ = match get(event, "response") {
+            Some(Value::Object(o)) => o.clone(),
+            _ => Map::new(),
+        };
+        if !self.items.is_empty() {
+            let mut items = std::mem::take(&mut self.items);
+            items.sort_by_key(|((position, _), _)| *position);
+            final_.insert(
+                "output".into(),
+                Value::Array(items.into_iter().map(|(_, it)| it).collect()),
+            );
+        }
+        final_
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ResponsesStream {
     decoder: SseDecoder,
-    items: Vec<(i64, Value)>,
+    items: ResponseItems,
 }
 
 impl ResponsesStream {
@@ -502,26 +549,11 @@ impl ResponsesStream {
         emit(&mut listener, &kind, d.clone());
         match kind.as_str() {
             "response.output_item.done" => {
-                if let Some(item) = get(&d, "item").filter(|i| i.is_object()) {
-                    let index = py_int(get(&d, "output_index"), self.items.len() as i64);
-                    self.items.push((index, item.clone()));
-                }
+                self.items.add(&d);
                 None
             }
             "response.completed" | "response.incomplete" => {
-                let mut final_ = match get(&d, "response") {
-                    Some(Value::Object(o)) => o.clone(),
-                    _ => Map::new(),
-                };
-                if !self.items.is_empty() {
-                    self.items.sort_by_key(|(index, _)| *index);
-                    let items = std::mem::take(&mut self.items);
-                    final_.insert(
-                        "output".into(),
-                        Value::Array(items.into_iter().map(|(_, it)| it).collect()),
-                    );
-                }
-                Some(Ok(Value::Object(final_)))
+                Some(Ok(Value::Object(self.items.finish(&d))))
             }
             "response.failed" => {
                 let err = get(&d, "response")
@@ -4798,7 +4830,7 @@ impl Responses {
         let mut stall_deadline = Instant::now() + Duration::from_secs_f64(stall_limit);
         let mut output: Vec<Value> = Vec::new();
         let mut consumed: Vec<String> = Vec::new();
-        let mut items: Vec<(i64, Value)> = Vec::new();
+        let mut items = ResponseItems::default();
         let mut last: Option<Value> = None;
         let mut streaming = true; // a response of the chain is under way
         loop {
@@ -4883,7 +4915,7 @@ impl Responses {
                                 state.pending.push(text);
                             }
                         }
-                        items = Vec::new();
+                        items = ResponseItems::default();
                         streaming = true;
                     }
                     if let Some(listener) = ctx.listener() {
@@ -4891,23 +4923,10 @@ impl Responses {
                     }
                     match kind.as_str() {
                         "response.output_item.done" => {
-                            if let Some(item) = get(&d, "item").filter(|i| i.is_object()) {
-                                let index = py_int(get(&d, "output_index"), items.len() as i64);
-                                items.push((index, item.clone()));
-                            }
+                            items.add(&d);
                         }
                         "response.completed" | "response.incomplete" => {
-                            let mut final_ = match get(&d, "response") {
-                                Some(Value::Object(o)) => o.clone(),
-                                _ => Map::new(),
-                            };
-                            if !items.is_empty() {
-                                items.sort_by_key(|(index, _)| *index);
-                                final_.insert(
-                                    "output".into(),
-                                    Value::Array(items.drain(..).map(|(_, it)| it).collect()),
-                                );
-                            }
+                            let final_ = items.finish(&d);
                             let final_value = Value::Object(final_);
                             if let Some(Value::Array(out)) = get(&final_value, "output") {
                                 output.extend(out.iter().cloned());
@@ -5713,6 +5732,46 @@ mod tests {
         assert_eq!(out["output"][0]["type"], json!("message"));
         assert_eq!(out["output"][1]["call_id"], json!("c1"));
         assert_eq!(seen[0], "response.created");
+    }
+
+    #[test]
+    fn responses_stream_replaces_indexed_items_but_preserves_unindexed() {
+        // Upstream 738ecdf: a replayed done replaces its index; unindexed
+        // items keep arrival order and are never replaced.
+        let say = |text: &str| {
+            json!({"type": "message", "role": "assistant",
+                   "content": [{"type": "output_text", "text": text}]})
+        };
+        let done = |text: &str, index: Option<i64>| {
+            let mut event = json!({"type": "response.output_item.done", "item": say(text)});
+            if let Some(index) = index {
+                event["output_index"] = json!(index);
+            }
+            format!("data: {event}\n\n")
+        };
+        let stream = [
+            done("old", Some(1)),
+            done("unindexed", None),
+            done("first", Some(0)),
+            done("updated", Some(1)),
+            done("last", None),
+            "data: {\"type\":\"response.incomplete\"}\n\n".to_string(),
+        ]
+        .concat();
+        let out = read_stream(lines(&stream), None).unwrap();
+        assert_eq!(
+            out["output"],
+            json!([say("first"), say("updated"), say("unindexed"), say("last")])
+        );
+        // A replayed function call is one item, so it executes once.
+        let call = json!({"type": "function_call", "call_id": "c1", "name": "bash",
+                          "arguments": "{\"command\":\"true\"}"});
+        let event = json!({"type": "response.output_item.done", "output_index": 0, "item": call});
+        let stream = format!(
+            "data: {event}\n\ndata: {event}\n\ndata: {{\"type\":\"response.completed\",\"response\":{{}}}}\n\n"
+        );
+        let out = read_stream(lines(&stream), None).unwrap();
+        assert_eq!(out["output"].as_array().unwrap().len(), 1);
     }
 
     #[test]
