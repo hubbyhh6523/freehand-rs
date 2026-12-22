@@ -13,8 +13,10 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::future::Future;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -330,6 +332,8 @@ pub fn default_config() -> Map<String, Value> {
         "keep_reasoning_items": true,
         "workdir": "/app",
         "bash_timeout_s": 120,
+        "cache_keepalive_s": 240,
+        "cache_keepalive_max": null,
         "tool_output_max_chars": 40000,
         "image_max_bytes": 4000000,
         "status_line": true,
@@ -367,6 +371,8 @@ pub fn default_config() -> Map<String, Value> {
             "keep_reasoning_items": "keep encrypted reasoning items in the transcript (continuity of reasoning across turns)",
             "workdir": "cwd of bash and the base for relative paths",
             "bash_timeout_s": "default seconds before a bash command is killed (bash may pass timeout_s per call)",
+            "cache_keepalive_s": "anthropic: while a command runs, refresh the prompt cache this many seconds after the last request began, so that a wait longer than the cache's five-minute lifetime does not make the next call write the whole context again; null or 0 = never",
+            "cache_keepalive_max": "most refreshes during one command; null = as many as cost less than writing the context again at the model's prices",
             "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; the full text is saved under log/outputs/",
             "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
             "status_line": "append a one-line status (turn, context size, tokens, cost, elapsed) after every turn",
@@ -1930,6 +1936,13 @@ pub struct Agent {
     /// the (model, context_window) last applied and the configured ceiling read then.
     pub copilot_applied: Option<(Value, Option<Value>)>,
     pub copilot_ceiling: i64,
+    /// Anthropic prompt-cache keepalive (upstream 31462c9): the exact cached
+    /// wire of the last tool_use request, when that request began, its cache
+    /// tokens, and whether a refusal disabled refreshing for this session.
+    pub last_wire: Option<Value>,
+    pub cache_t0: Option<Instant>,
+    pub last_cache_tokens: i64,
+    pub keepalive_off: bool,
     /// Test hook: scales retry/empty-reply sleeps (1.0 in production).
     pub retry_delay_scale: f64,
     pub(crate) retry_waited: f64,
@@ -2000,6 +2013,10 @@ impl Agent {
             copilot_bridge: None,
             copilot_applied: None,
             copilot_ceiling: 0,
+            last_wire: None,
+            cache_t0: None,
+            last_cache_tokens: 0,
+            keepalive_off: false,
             retry_delay_scale: 1.0,
             retry_waited: 0.0,
             compacting: false,
@@ -2470,8 +2487,12 @@ impl Agent {
         if self.provider == Provider::Copilot {
             Copilot::apply_window(self);
         }
+        self.last_wire = None;
+        self.keepalive_off = false;
         self.load_prompt();
         self.request_ends = Vec::new();
+        self.last_wire = None;
+        self.keepalive_off = false;
         self.edited_pending = false;
         if before > 0 {
             self.notes.push(format!(
@@ -2930,11 +2951,20 @@ impl Agent {
         &self,
         force_refresh: bool,
     ) -> Result<(Option<String>, &'static str), AuthError> {
-        if self.provider == Provider::Copilot {
+        Self::credentials_for(&self.cfg, self.provider, force_refresh).await
+    }
+
+    /// `credentials` on a config snapshot, so a cache keepalive refresh can
+    /// run owned beside the bash wait loop (upstream 31462c9 worker thread).
+    pub async fn credentials_for(
+        cfg: &Map<String, Value>,
+        provider: Provider,
+        force_refresh: bool,
+    ) -> Result<(Option<String>, &'static str), AuthError> {
+        if provider == Provider::Copilot {
             return Ok((None, "copilot"));
         }
-        let mode = self
-            .cfg
+        let mode = cfg
             .get("auth")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
@@ -2942,14 +2972,14 @@ impl Agent {
         if mode == "google" {
             return Ok((Some(auth::google_token(force_refresh).await?), "google"));
         }
-        if plan_signs(&self.cfg) {
+        if plan_signs(cfg) {
             return Ok((
                 Some(auth::Store::new(None).access_token(force_refresh).await?),
                 "chatgpt",
             ));
         }
         if mode == "auto" || mode == "api_key" {
-            let env = providers::key_env(&self.cfg, self.provider);
+            let env = providers::key_env(cfg, provider);
             if let Some(key) = providers::request_key(env.as_deref())? {
                 return Ok((Some(key), "api_key"));
             }
@@ -3704,7 +3734,40 @@ impl Agent {
         }))
     }
 
+    /// The per-token rates for this model at *inp* input tokens (agent.py
+    /// `_rates`, upstream 31462c9): configured pricing, else the built-in
+    /// table, else models.json; the long-context tier when it applies.
+    /// Returns (input, cached_input, cache_write, output).
+    pub fn rates(&self, inp: i64) -> Option<(f64, f64, Option<f64>, f64)> {
+        let priced = py_str_always(self.cfg.get("model"));
+        let pr = match self
+            .cfg
+            .get("pricing_per_token")
+            .filter(|v| truthy(Some(v)))
+        {
+            Some(v) => Some(rates_from_value(v)),
+            None => pricing(&base_model(Some(&json!(priced))))
+                .or_else(|| cached_pricing(&priced).map(|v| rates_from_value(&v))),
+        }?;
+        Some(match pr.long {
+            Some(long) if inp > pr.long_above.unwrap_or(LONG_CONTEXT_ABOVE) => {
+                (long.0, long.1, Some(long.2), long.3)
+            }
+            _ => (pr.input, pr.cached_input, pr.cache_write, pr.output),
+        })
+    }
+
     pub fn account(&mut self, resp: &Value) {
+        self.account_inner(resp, false);
+    }
+
+    /// Account one cache keepalive refresh: usage counts toward the totals
+    /// but it is not a model call (upstream 31462c9).
+    pub fn account_keepalive(&mut self, usage: &Value) {
+        self.account_inner(&json!({"usage": usage}), true);
+    }
+
+    fn account_inner(&mut self, resp: &Value, keepalive: bool) {
         let u = resp.get("usage").cloned().unwrap_or_else(|| json!({}));
         let inp = py_int(u.get("input_tokens"), 0);
         let cached = py_int(
@@ -3724,38 +3787,23 @@ impl Agent {
             0,
         );
         let priced = py_str_always(self.cfg.get("model"));
-        let rates = match self
-            .cfg
-            .get("pricing_per_token")
-            .filter(|v| truthy(Some(v)))
-        {
-            Some(v) => Some(rates_from_value(v)),
-            None => pricing(&base_model(Some(&json!(priced))))
-                .or_else(|| cached_pricing(&priced).map(|v| rates_from_value(&v))),
-        };
         let reported_cost = u.get("cost_usd").and_then(Value::as_f64);
-        let (cost, has_cost) = if let Some(pr) = rates {
-            let (input, cached_rate, write_rate, output) = match pr.long {
-                Some(long) if inp > pr.long_above.unwrap_or(LONG_CONTEXT_ABOVE) => {
-                    (long.0, long.1, Some(long.2), long.3)
-                }
-                _ => (pr.input, pr.cached_input, pr.cache_write, pr.output),
+        let (cost, has_cost) =
+            if let Some((input, cached_rate, write_rate, output)) = self.rates(inp) {
+                let plain = (inp - cached - written).max(0);
+                (
+                    plain as f64 * input
+                        + cached as f64 * cached_rate
+                        + written as f64 * write_rate.unwrap_or(input)
+                        + out as f64 * output,
+                    true,
+                )
+            } else if let Some(reported) = reported_cost {
+                (reported, true)
+            } else {
+                self.meta.insert("cost_known".into(), json!(false));
+                (0.0, false)
             };
-            let plain = (inp - cached - written).max(0);
-            (
-                plain as f64 * input
-                    + cached as f64 * cached_rate
-                    + written as f64 * write_rate.unwrap_or(input)
-                    + out as f64 * output,
-                true,
-            )
-        } else if let Some(reported) = reported_cost {
-            (reported, true)
-        } else {
-            self.meta.insert("cost_known".into(), json!(false));
-            (0.0, false)
-        };
-        self.meta_inc("model_calls", 1);
         self.meta_inc("input_tokens", inp);
         self.meta_inc("cached_tokens", cached);
         self.meta_inc("cache_write_tokens", written);
@@ -3763,6 +3811,26 @@ impl Agent {
         self.meta_inc("reasoning_tokens", reasoning);
         let total_cost = ((self.meta_f64("cost_usd") + cost) * 1e6).round() / 1e6;
         self.meta.insert("cost_usd".into(), json!(total_cost));
+        if keepalive {
+            // Even a partial rewrite can cost more than many reads. Don't pay for another one.
+            let hit = cached >= self.last_cache_tokens && written == 0 && out == 0;
+            if !hit {
+                self.last_wire = None;
+            }
+            self.meta_inc("cache_keepalives", 1);
+            let ka_cost = ((self.meta_f64("cache_keepalive_cost_usd") + cost) * 1e6).round() / 1e6;
+            self.meta
+                .insert("cache_keepalive_cost_usd".into(), json!(ka_cost));
+            self.journal(
+                "cache_keepalive",
+                obj(json!({"ok": true, "hit": hit, "input_tokens": inp,
+                           "cached_tokens": cached, "cache_write_tokens": written,
+                           "output_tokens": out,
+                           "cost_usd": if has_cost { json!((cost * 1e6).round() / 1e6) } else { Value::Null }})),
+            );
+            return;
+        }
+        self.meta_inc("model_calls", 1);
         // Copilot reports the imported context size separately from the
         // disposable session's billed input (upstream 25f2c75).
         let context = if self.provider == Provider::Copilot
@@ -5563,6 +5631,38 @@ impl Agent {
             .join(format!("t{:03}_c{k}.txt", self.meta_i64("turn")))
     }
 
+    /// The cache keepalive guards for one command (agent.py `_wait_command`,
+    /// upstream 31462c9): (interval_s, cached_read_rate, stop_at_cost,
+    /// max_cost_usd, per-command cap), or None when refreshing cannot pay.
+    fn cache_keepalive_plan(&self) -> Option<(f64, f64, f64, Option<f64>, usize)> {
+        self.last_wire.as_ref()?;
+        self.cache_t0?;
+        let interval = match self.cfg.get("cache_keepalive_s") {
+            Some(Value::Number(n)) => n.as_f64()?,
+            _ => return None,
+        };
+        if !(0.0 < interval && interval < 300.0) {
+            return None;
+        }
+        let (input, read, write, _output) = self.rates(self.meta_i64("last_context_tokens"))?;
+        let write = write.unwrap_or(input);
+        if !(0.0 < read && read < write) {
+            return None;
+        }
+        let cap = match self.cfg.get("cache_keepalive_max") {
+            Some(v) => v.as_i64().map(|c| c.max(0) as usize).unwrap_or(200),
+            None => 200,
+        };
+        // A refresh is only useful while its cost is less than the write it can save.
+        let stop_at = self.meta_f64("cost_usd") + self.last_cache_tokens as f64 * (write - read);
+        let budget = self
+            .cfg
+            .get("max_cost_usd")
+            .filter(|v| truthy(Some(v)))
+            .map(|v| py_float(Some(v), f64::NAN));
+        Some((interval, read, stop_at, budget, cap))
+    }
+
     pub async fn tool_bash(&mut self, args: &Map<String, Value>, k: usize) -> AgentResult<String> {
         if let Some(gate) = self.tools_gate.clone() {
             while !gate.load(Ordering::SeqCst) {
@@ -5673,21 +5773,108 @@ impl Agent {
         }
         let deadline = Instant::now() + Duration::from_secs(timeout as u64);
         let mut killed = false;
+        // Anthropic prompt-cache keepalive while the command runs (upstream
+        // 31462c9): refreshes run beside this wait loop, owned, so ending,
+        // cancelling or timing out the command abandons one immediately
+        // (dropping the future cuts its socket) instead of delaying the kill.
+        let mut ka_plan = self.cache_keepalive_plan();
+        let mut ka_sent = 0usize;
+        let mut refresh: Option<
+            Pin<Box<dyn Future<Output = std::result::Result<Value, Option<u16>>> + Send>>,
+        > = None;
         let rc = loop {
             match child.try_wait()? {
-                Some(status) => break status.code().unwrap_or(-signal_of(&status)),
+                Some(status) => {
+                    if refresh.is_some() {
+                        refresh = None;
+                        self.last_wire = None;
+                    }
+                    break status.code().unwrap_or(-signal_of(&status));
+                }
                 None => {
-                    if Instant::now() >= deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        if refresh.is_some() {
+                            refresh = None;
+                            self.last_wire = None;
+                        }
                         killed = true;
                         kill_group(pid);
                         let status = child.wait()?;
                         break status.code().unwrap_or(-signal_of(&status));
                     }
                     if self.shared.is_cancelled() && !cancel_killed {
+                        if refresh.is_some() {
+                            refresh = None;
+                            self.last_wire = None;
+                        }
                         kill_group(pid);
                         cancel_killed = true;
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    if refresh.is_none() && !cancel_killed {
+                        if let Some((interval, read, stop_at, budget, cap)) = ka_plan {
+                            let due = self
+                                .cache_t0
+                                .map(|t0| t0 + Duration::from_secs_f64(interval));
+                            if ka_sent >= cap || self.last_wire.is_none() || due.is_none() {
+                                ka_plan = None;
+                            } else if now >= due.unwrap() {
+                                let after = self.meta_f64("cost_usd")
+                                    + self.last_cache_tokens as f64 * read;
+                                let age = self
+                                    .cache_t0
+                                    .map(|t0| now.duration_since(t0).as_secs_f64())
+                                    .unwrap_or(0.0);
+                                if after >= stop_at
+                                    || budget.is_some_and(|b| after > b)
+                                    || age >= 300.0
+                                {
+                                    // Already expired, or another read would
+                                    // cost more than the write it can save.
+                                    ka_plan = None;
+                                } else {
+                                    let cfg = self.cfg.clone();
+                                    let provider = self.provider;
+                                    let user_agent = self.user_agent();
+                                    let wire = self.last_wire.clone().unwrap_or(Value::Null);
+                                    self.cache_t0 = Some(Instant::now());
+                                    ka_sent += 1;
+                                    refresh = Some(Box::pin(async move {
+                                        let (token, _kind) =
+                                            Self::credentials_for(&cfg, provider, false)
+                                                .await
+                                                .map_err(|_| None)?;
+                                        let token = token.filter(|t| !t.is_empty()).ok_or(None)?;
+                                        Anthropic::keepalive(&cfg, &token, &wire, &user_agent).await
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(fut) = refresh.as_mut() {
+                        match tokio::time::timeout(Duration::from_millis(10), fut.as_mut()).await {
+                            Ok(Ok(usage)) => {
+                                refresh = None;
+                                self.account_keepalive(&usage);
+                                if self.last_wire.is_none() {
+                                    ka_plan = None;
+                                }
+                            }
+                            Ok(Err(status)) => {
+                                refresh = None;
+                                self.last_wire = None;
+                                self.keepalive_off = matches!(status, Some(400 | 404 | 422));
+                                self.journal(
+                                    "cache_keepalive",
+                                    obj(json!({"ok": false, "status": status})),
+                                );
+                                ka_plan = None;
+                            }
+                            Err(_) => {}
+                        }
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
                 }
             }
         };

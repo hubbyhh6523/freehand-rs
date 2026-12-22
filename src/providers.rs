@@ -2788,10 +2788,6 @@ impl Anthropic {
                 "the stream ended before message_stop (no stop_reason)".into(),
             ));
         }
-        let u = get(data, "usage").cloned().unwrap_or_else(|| json!({}));
-        let int_or_0 = |v: Option<&Value>| py_int(v.filter(|x| truthy(Some(x))), 0);
-        let read = int_or_0(get(&u, "cache_read_input_tokens"));
-        let written = int_or_0(get(&u, "cache_creation_input_tokens"));
         let stop = get(data, "stop_reason").cloned().unwrap_or(Value::Null);
         let mut details = Map::new();
         details.insert("reason".into(), stop.clone());
@@ -2829,13 +2825,22 @@ impl Anthropic {
             "input_transformations": get(data, "input_transformations")
                 .cloned()
                 .unwrap_or(Value::Null),
-            "usage": {
-                "input_tokens": int_or_0(get(&u, "input_tokens")) + read + written,
-                "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
-                "output_tokens": int_or_0(get(&u, "output_tokens")),
-                "output_tokens_details": {"reasoning_tokens": 0},
-            },
+            "usage": Self::usage(data),
         }))
+    }
+
+    /// Anthropic usage in the common shape (`Anthropic.usage`, upstream 31462c9).
+    pub fn usage(data: &Value) -> Value {
+        let u = get(data, "usage").cloned().unwrap_or_else(|| json!({}));
+        let int_or_0 = |v: Option<&Value>| py_int(v.filter(|x| truthy(Some(x))), 0);
+        let read = int_or_0(get(&u, "cache_read_input_tokens"));
+        let written = int_or_0(get(&u, "cache_creation_input_tokens"));
+        json!({
+            "input_tokens": int_or_0(get(&u, "input_tokens")) + read + written,
+            "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
+            "output_tokens": int_or_0(get(&u, "output_tokens")),
+            "output_tokens_details": {"reasoning_tokens": 0},
+        })
     }
 
     /// Pass streamed events on in the Responses event names the display understands. *event* is the SDK event as
@@ -5142,6 +5147,7 @@ impl Anthropic {
             no_proxy: plan.loopback_no_proxy,
         };
         let mut sink = AnthropicStream::new();
+        let started = Instant::now(); // generation time counts against the cache lifetime
         let out = match post_with(agent, ctx, &url, &headers, &wire, &mut sink, &options).await {
             Ok(out) => out,
             Err(e) => {
@@ -5164,7 +5170,91 @@ impl Anthropic {
         agent.request_ends.push(messages.len() as i64);
         let keep_from = agent.request_ends.len().saturating_sub(3);
         agent.request_ends.drain(..keep_from);
+        // Keep the exact cached prefix for a zero-output refresh while the
+        // tool runs (upstream 31462c9); the transcript can change after the
+        // call, and a different prefix would pay for a new write.
+        agent.last_wire = None;
+        if get_str(&out, "stop_reason") == Some("tool_use")
+            && truthy(cfg_get(&agent.cfg, "cache_keepalive_s"))
+            && !agent.keepalive_off
+        {
+            let details = get(&out, "usage")
+                .and_then(|u| get(u, "input_tokens_details"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            agent.last_cache_tokens = py_int(get(&details, "cached_tokens"), 0)
+                + py_int(get(&details, "cache_write_tokens"), 0);
+            if agent.last_cache_tokens > 0 {
+                agent.last_wire = Some(wire.clone());
+                agent.cache_t0 = Some(started);
+            }
+        }
         Ok(out)
+    }
+
+    /// One zero-output, non-streaming resend of the cached wire
+    /// (`Anthropic.keepalive`, upstream 31462c9). Never falls back to
+    /// generating a reply. Err carries the HTTP status when there was one.
+    pub async fn keepalive(
+        cfg: &Map<String, Value>,
+        token: &str,
+        wire: &Value,
+        user_agent: &str,
+    ) -> std::result::Result<Value, Option<u16>> {
+        let base_url = match cfg_get(cfg, "api_base").filter(|v| truthy(Some(v))) {
+            Some(value) => py_str(Some(value)),
+            None => Self::API_BASE.to_string(),
+        };
+        let google = cfg_get(cfg, "auth").and_then(Value::as_str) == Some("google");
+        let plan = anthropic_client_plan(&base_url, google).map_err(|_| None)?;
+        let mut body = wire.clone();
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("max_tokens".into(), json!(0));
+            obj.remove("stream");
+        }
+        let (url, headers): (String, Vec<(String, String)>) = match &plan.vertex {
+            Some((project, location)) => {
+                let model = deployment(cfg_get(cfg, "model"), cfg_get(cfg, "accounts"));
+                (
+                    format!(
+                        "{}/projects/{project}/locations/{location}/publishers/anthropic/models/{model}:rawPredict",
+                        plan.base_url.trim_end_matches('/')
+                    ),
+                    vec![("Authorization".into(), format!("Bearer {token}"))],
+                )
+            }
+            None => (
+                format!("{}/v1/messages", plan.base_url.trim_end_matches('/')),
+                vec![
+                    ("x-api-key".into(), token.to_string()),
+                    ("anthropic-version".into(), "2023-06-01".into()),
+                ],
+            ),
+        };
+        let timeout = Duration::from_secs_f64(response_timeout(cfg).min(30.0));
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none());
+        if plan.loopback_no_proxy {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().map_err(|_| None)?;
+        let mut request = client
+            .post(&url)
+            .timeout(timeout)
+            .header("Content-Type", "application/json")
+            .header("User-Agent", user_agent)
+            .body(py_json_dumps(&body));
+        for (name, value) in &headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        let response = request.send().await.map_err(|_| None)?;
+        let status = response.status().as_u16();
+        if status >= 300 {
+            return Err(Some(status));
+        }
+        let data: Value = response.json().await.map_err(|_| None)?;
+        Ok(Self::usage(&data))
     }
 }
 
@@ -7799,6 +7889,144 @@ mod tests {
             "{err:?}"
         );
         assert!(agent.request_ends.is_empty());
+    }
+
+    #[tokio::test]
+    async fn anthropic_cache_keepalive_refreshes_during_a_long_command() {
+        // Upstream 31462c9: a tool_use reply with cache tokens keeps its wire;
+        // while bash runs, zero-output non-streaming resends refresh it and
+        // are accounted without counting as model calls. A 400 refusal then
+        // disables refreshing for the session.
+        let usage = json!({"input_tokens": 5, "cache_creation_input_tokens": 0,
+                           "cache_read_input_tokens": 995, "output_tokens": 0});
+        let ok = json!({"id": "msg_ka", "type": "message", "role": "assistant",
+                        "model": "claude-opus-5-5", "content": [],
+                        "stop_reason": "max_tokens", "usage": usage})
+        .to_string();
+        let (url, requests) =
+            serve(static_handler(vec![reply(200, "application/json", &ok); 16])).await;
+        let dir =
+            std::env::temp_dir().join(format!("freehand-rs-keepalive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("log/outputs")).unwrap();
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        std::env::set_var("FH_KEEPALIVE_KEY_TEST", "sk-ant-test");
+        let mut agent = anthropic_send_agent(&url);
+        agent.h = dir.clone();
+        agent.log_dir = dir.join("log");
+        agent.out_dir = dir.join("log/outputs");
+        agent.state_dir = dir.join(".state");
+        agent.provider = Provider::Anthropic;
+        for (k, v) in [
+            ("provider", json!(ANTHROPIC)),
+            ("auth", json!("api_key")),
+            ("api_key_env", json!("FH_KEEPALIVE_KEY_TEST")),
+            ("workdir", json!(dir.to_string_lossy())),
+            ("cache_keepalive_s", json!(0.15)),
+            (
+                "pricing_per_token",
+                json!({"input": 1e-5, "cached_input": 1e-6,
+                       "cache_write": 1.25e-5, "output": 5e-5}),
+            ),
+        ] {
+            agent.cfg.insert(k.into(), v);
+        }
+        agent.meta.insert("model_calls".into(), json!(0));
+        agent.meta.insert("last_context_tokens".into(), json!(1000));
+        agent.meta.insert("cost_usd".into(), json!(0.0));
+        agent.last_wire = Some(json!({
+            "model": "claude-opus-5-5", "max_tokens": 64000, "stream": true,
+            "system": "sys",
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi",
+                "cache_control": {"type": "ephemeral"}}]}],
+            "cache_control": {"type": "ephemeral"},
+        }));
+        agent.last_cache_tokens = 900;
+        agent.cache_t0 = Some(Instant::now());
+        let args = json!({"command": "sleep 1.1; echo ready", "timeout_s": 10})
+            .as_object()
+            .unwrap()
+            .clone();
+        let out = agent.tool_bash(&args, 1).await.unwrap();
+        assert!(out.contains("ready"), "{out}");
+        let sent = requests.lock().unwrap().len();
+        assert!(sent >= 2, "only {sent} keepalives");
+        for req in requests.lock().unwrap().iter() {
+            let body = req.json();
+            assert_eq!(body["max_tokens"], json!(0));
+            assert!(body.get("stream").is_none());
+            assert_eq!(body["messages"][0]["content"][0]["text"], json!("hi"));
+            assert_eq!(req.header("x-api-key"), Some("sk-ant-test"));
+        }
+        assert_eq!(agent.meta["cache_keepalives"], json!(sent as i64));
+        assert_eq!(agent.meta["model_calls"], json!(0));
+        assert_eq!(agent.meta["cached_tokens"], json!(995 * sent as i64));
+        let each = 5.0 * 1e-5 + 995.0 * 1e-6;
+        let ka_cost = agent.meta["cache_keepalive_cost_usd"].as_f64().unwrap();
+        assert!((ka_cost - sent as f64 * each).abs() < 1e-6, "{ka_cost}");
+        let journal = std::fs::read_to_string(dir.join("log/journal.jsonl")).unwrap();
+        assert!(
+            journal.contains("\"kind\": \"cache_keepalive\"")
+                || journal.contains("cache_keepalive"),
+            "{journal}"
+        );
+        assert!(
+            journal.contains("\"hit\": true") || journal.contains("\"hit\":true"),
+            "{journal}"
+        );
+        drop(requests);
+
+        // Refusal: one attempt, then disabled; the command still completes.
+        let (url, requests) = serve(static_handler(vec![reply(
+            400,
+            "application/json",
+            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"no\"}}",
+        )]))
+        .await;
+        agent.cfg.insert("api_base".into(), json!(url));
+        agent.cache_t0 = Some(Instant::now());
+        let args = json!({"command": "sleep 0.7; echo fine", "timeout_s": 10})
+            .as_object()
+            .unwrap()
+            .clone();
+        let out = agent.tool_bash(&args, 2).await.unwrap();
+        assert!(out.contains("fine"), "{out}");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert!(agent.keepalive_off);
+        assert!(agent.last_wire.is_none());
+        let journal = std::fs::read_to_string(dir.join("log/journal.jsonl")).unwrap();
+        assert!(journal.contains("400"), "{journal}");
+
+        // Defaults and user settings (upstream 31462c9).
+        let cfg = crate::agent::default_config();
+        assert_eq!(cfg["cache_keepalive_s"], json!(240));
+        assert_eq!(cfg["cache_keepalive_max"], Value::Null);
+        assert!(crate::session::USER_SETTINGS.contains(&"cache_keepalive_s"));
+        assert!(crate::session::USER_SETTINGS.contains(&"cache_keepalive_max"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn anthropic_send_keeps_the_cached_wire_for_tool_use() {
+        // The wire capture itself is covered end-to-end above; here the
+        // account() side: a miss stops refreshing, totals still count.
+        let mut agent = anthropic_agent("claude-opus-5-5", vec![]);
+        agent.cfg.insert(
+            "pricing_per_token".into(),
+            json!({"input": 1e-5, "cached_input": 1e-6,
+                   "cache_write": 1.25e-5, "output": 5e-5}),
+        );
+        agent.last_wire = Some(json!({"model": "claude-opus-5-5"}));
+        agent.last_cache_tokens = 900;
+        agent.account_keepalive(&json!({
+            "input_tokens": 1000, "output_tokens": 0,
+            "input_tokens_details": {"cached_tokens": 510, "cache_write_tokens": 490},
+            "output_tokens_details": {"reasoning_tokens": 0},
+        }));
+        assert!(agent.last_wire.is_none(), "partial rewrite is a miss");
+        assert_eq!(agent.meta["cache_keepalives"], json!(1));
+        assert_eq!(agent.meta["model_calls"], json!(0));
+        assert_eq!(agent.meta["cached_tokens"], json!(510));
     }
 
     // ---- WebSocket mode ------------------------------------------------------------------------ //
