@@ -6439,7 +6439,14 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("freehand-rs-mat-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.png"), b"\x89PNG\r\n\x1a\nABC").unwrap();
+        use base64::Engine as _;
+        std::fs::write(
+            dir.join("a.png"),
+            base64::engine::general_purpose::STANDARD
+                .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0u0AAAAASUVORK5CYII=")
+                .unwrap(),
+        )
+        .unwrap();
         std::fs::write(dir.join("b.txt"), b"not an image").unwrap();
         let items = vec![json!({"role": "user", "content": [
             {"type": "image", "path": "a.png", "cache_control": {"type": "ephemeral"}},
@@ -6455,7 +6462,7 @@ mod tests {
         assert_eq!(content[0]["source"]["media_type"], json!("image/png"));
         assert_eq!(
             content[0]["source"]["data"],
-            json!("iVBORw0KGgpBQkM=") // base64 of the PNG magic + ABC
+            json!("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0u0AAAAASUVORK5CYII=")
         );
         assert_eq!(content[0]["cache_control"], json!({"type": "ephemeral"}));
         assert!(content[1]["text"]

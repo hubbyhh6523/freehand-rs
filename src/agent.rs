@@ -1370,6 +1370,17 @@ fn transcript_path_in(message: &str) -> bool {
 }
 
 pub fn image_input_error(body: &str) -> bool {
+    // A generic processing failure can also be transient. Only treat an explicit input rejection as permanent.
+    if auth::error_code(body).as_deref() == Some("invalid_request_error") {
+        let detail = error_detail(body).to_lowercase();
+        let detail = detail
+            .strip_suffix('.')
+            .or_else(|| detail.strip_suffix('!'))
+            .unwrap_or(&detail);
+        if detail == "could not process image" || detail == "could not process the image" {
+            return true;
+        }
+    }
     if contains_ci(body, "input_image image_url normalization error")
         || word_ci(body, "invalid image")
     {
@@ -8552,6 +8563,20 @@ mod tests {
             "502 Bad Gateway"
         );
         assert!(image_input_error("invalid_image: bad data"));
+        // An explicit streamed rejection is permanent; the same words under a
+        // generic code keep the normal retry budget.
+        assert!(image_input_error(
+            "{\"error\": {\"type\": \"invalid_request_error\", \"message\": \"Could not process image\"}}"
+        ));
+        assert!(image_input_error(
+            "{\"error\": {\"type\": \"invalid_request_error\", \"message\": \"could not process the image.\"}}"
+        ));
+        assert!(!image_input_error(
+            "{\"error\": {\"type\": \"unknown_error\", \"message\": \"Could not process image\"}}"
+        ));
+        assert!(!image_input_error(
+            "{\"error\": {\"type\": \"invalid_request_error\", \"message\": \"Could not process image right now\"}}"
+        ));
         assert!(unpaired_in("No tool output found for function call call_1"));
     }
 

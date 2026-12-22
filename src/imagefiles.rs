@@ -13,11 +13,7 @@ pub const PREFIX: &str = "freehand-image:";
 pub const DIRECTORY: &str = "image-blobs";
 pub const MAX_BYTES: usize = 20_000_000;
 
-/// Supported image MIME sniffed from the leading bytes, or "" when the payload is not one.
-///
-/// The extension is not evidence: a .png that is an HTML error page, a truncated download or a placeholder will be
-/// rejected by the API for the whole request, and because the part stays in the transcript every later turn (and every
-/// crash resume) fails the same way. Sniffing keeps a bad file a tool error the model can see and work around.
+/// Identify the format by its signature, not whether the file finished writing.
 pub fn image_mime(data: &[u8]) -> &'static str {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         "image/png"
@@ -29,6 +25,95 @@ pub fn image_mime(data: &[u8]) -> &'static str {
         "image/webp"
     } else {
         ""
+    }
+}
+
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 {
+                0xedb88320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in data {
+        crc = CRC_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xffff_ffff
+}
+
+fn complete_png(data: &[u8]) -> bool {
+    // Check chunk boundaries and checksums without decompressing untrusted pixel data.
+    if data.len() < 16 || &data[8..16] != b"\x00\x00\x00\x0dIHDR" {
+        return false;
+    }
+    let mut pos = 8usize;
+    let mut has_pixels = false;
+    while pos + 12 <= data.len() {
+        let size = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind = &data[pos + 4..pos + 8];
+        let end = pos + 8 + size;
+        if end + 4 > data.len()
+            || crc32(&data[pos + 4..end])
+                != u32::from_be_bytes(data[end..end + 4].try_into().unwrap())
+        {
+            return false;
+        }
+        if kind == b"IDAT" && size > 0 {
+            has_pixels = true;
+        }
+        if kind == b"IEND" {
+            return has_pixels && size == 0;
+        }
+        pos = end + 4;
+    }
+    false
+}
+
+fn find_from(data: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if from >= data.len() {
+        return None;
+    }
+    data[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|i| from + i)
+}
+
+/// A screenshot can have a valid signature while still being written. Check framing, not pixel decoding.
+fn looks_complete(data: &[u8]) -> bool {
+    match image_mime(data) {
+        "image/png" => complete_png(data),
+        "image/jpeg" => match find_from(data, b"\xff\xda", 0) {
+            Some(scan) => find_from(data, b"\xff\xd9", scan + 8).is_some(),
+            None => false,
+        },
+        "image/gif" => match find_from(data, b"\x2c", 13) {
+            Some(frame) => find_from(data, b"\x00;", frame + 11).is_some(),
+            None => false,
+        },
+        "image/webp" => {
+            if data.len() < 16 {
+                return false;
+            }
+            let end = 8 + u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+            20 < end && end <= data.len() && matches!(&data[12..16], b"VP8 " | b"VP8L" | b"VP8X")
+        }
+        _ => false,
     }
 }
 
@@ -58,7 +143,7 @@ fn read_image(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     if data.len() > limit {
         return Err("image is too large.".to_string());
     }
-    if image_mime(&data).is_empty() {
+    if !looks_complete(&data) {
         return Err("not a supported PNG, JPEG, GIF or WEBP image.".to_string());
     }
     Ok(data)
@@ -815,5 +900,92 @@ mod tests {
             wire[0]["content"][1]["content"][0]["source"]["type"],
             json!("base64")
         );
+    }
+
+    fn jpeg() -> Vec<u8> {
+        b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\xfb\xd2\xff\xd9"
+            .to_vec()
+    }
+
+    fn gif() -> Vec<u8> {
+        b"GIF89a\x01\x00\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00;"
+            .to_vec()
+    }
+
+    fn webp() -> Vec<u8> {
+        base64::engine::general_purpose::STANDARD
+            .decode("UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoEAAQAAUAmJaACdLoB+AADsAD+8ut//NgVzXPv9//S4P0uD9Lg/9KQAAA=")
+            .unwrap()
+    }
+
+    #[test]
+    fn damaged_local_image_is_not_frozen_or_sent_beside_a_valid_image() {
+        let full = png();
+        let mut crc = full.clone();
+        let at = crc.len() - 13;
+        crc[at] ^= 1;
+        let damaged: Vec<Vec<u8>> = vec![
+            full[..8].to_vec(),
+            full[..full.len() - 1].to_vec(),
+            crc,
+            jpeg()[..jpeg().len() - 2].to_vec(),
+            gif()[..gif().len() - 1].to_vec(),
+            webp()[..webp().len() - 1].to_vec(),
+        ];
+        for (i, bytes) in damaged.iter().enumerate() {
+            assert!(!looks_complete(bytes), "case {i}");
+            let (home, work) = dirs("damaged");
+            std::fs::write(work.join("good.png"), png()).unwrap();
+            std::fs::write(work.join("partial"), bytes).unwrap();
+            let items = user(vec![picture("partial"), picture("good.png")]);
+            let frozen = capture(&items, "openai-chat", &cfg(&work), &home).unwrap();
+            for _ in 0..2 {
+                let wire = outgoing(&frozen, "openai-chat", &home);
+                let sent: Vec<&Value> = wire[0]["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| p["type"] == "image_url")
+                    .collect();
+                assert_eq!(sent.len(), 1, "case {i}");
+                assert!(wire[0]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("image not sent"));
+            }
+            let blobs: Vec<Vec<u8>> = std::fs::read_dir(home.join(DIRECTORY))
+                .unwrap()
+                .map(|e| std::fs::read(e.unwrap().path()).unwrap())
+                .collect();
+            assert_eq!(blobs, vec![png()], "case {i}");
+        }
+        // The complete forms all pass framing.
+        for bytes in [png(), jpeg(), gif(), webp()] {
+            assert!(looks_complete(&bytes));
+        }
+    }
+
+    #[test]
+    fn old_snapshot_of_an_incomplete_png_is_skipped_on_resume() {
+        let (home, work) = dirs("old-snapshot");
+        // A previous version froze the incomplete image, so its digest still matches the file.
+        let damaged = png()[..8].to_vec();
+        let digest = format!("{:x}", Sha256::digest(&damaged));
+        std::fs::create_dir_all(home.join(DIRECTORY)).unwrap();
+        std::fs::write(home.join(DIRECTORY).join(&digest), &damaged).unwrap();
+        let items = user(vec![picture(&format!("{PREFIX}{digest}"))]);
+        assert!(capture(&items, "openai-chat", &cfg(&work), &home).is_none());
+        for _ in 0..2 {
+            let wire = outgoing(&items, "openai-chat", &home);
+            assert!(wire[0]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p["type"] != "image_url"));
+            assert!(wire[0]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("image not sent"));
+        }
     }
 }
