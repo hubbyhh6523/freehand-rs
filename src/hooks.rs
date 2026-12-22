@@ -314,6 +314,7 @@ fn run_shell_json(
         }
     };
     let mut cmd = shell_command(command);
+    crate::osutil::no_window(&mut cmd);
     cmd.stdin(Stdio::from(stdin))
         .stdout(Stdio::from(out_clone))
         .stderr(Stdio::from(err_clone));

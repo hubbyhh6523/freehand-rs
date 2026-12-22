@@ -428,28 +428,25 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
-/// $VISUAL or $EDITOR (else nano or vi) on *path*, told to put the cursor at the end of *text*
-/// where its command line takes a place to start at: going on from where the input left off.
+/// $VISUAL or $EDITOR (else nano or vi; Notepad on Windows) on *path*, told to put the
+/// cursor at the end of *text* where its command line takes a place to start at: going
+/// on from where the input left off.
 pub fn editor_command(path: &str, text: &str) -> Vec<String> {
     let raw = std::env::var("VISUAL")
         .ok()
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var("EDITOR").ok().filter(|v| !v.is_empty()))
-        .unwrap_or_else(|| {
-            if which("nano").is_some() {
-                "nano"
-            } else {
-                "vi"
-            }
-            .to_string()
-        });
-    let mut argv = shlex_split(&raw);
+        .unwrap_or_else(|| crate::osutil::default_editor().to_string());
+    let mut argv = crate::osutil::split_command(&raw).unwrap_or_default();
     if argv.is_empty() {
-        argv.push("vi".to_string());
+        argv.push(crate::osutil::default_editor().to_string());
     }
     let lines: Vec<&str> = text.split('\n').collect();
     let (line, col) = (lines.len(), char_len(lines[lines.len() - 1]) + 1);
-    let found = which(&argv[0]);
+    // On Windows the editor may be a .cmd file (code.cmd): PATHEXT resolution.
+    let found = which(&argv[0]).or_else(|| {
+        crate::osutil::which(&argv[0]).map(|p| p.to_string_lossy().into_owned())
+    });
     // by what it is: macOS's nano is pico under another name, and takes a line but no column
     let resolved = found
         .as_deref()
@@ -495,59 +492,6 @@ fn which(program: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// `shlex.split` (POSIX): quotes and backslash escapes, no comments.
-fn shlex_split(raw: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut cur: Option<String> = None;
-    let mut chars = raw.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            c if c.is_whitespace() => {
-                if let Some(done) = cur.take() {
-                    out.push(done);
-                }
-            }
-            '\'' => {
-                let token = cur.get_or_insert_with(String::new);
-                for c in chars.by_ref() {
-                    if c == '\'' {
-                        break;
-                    }
-                    token.push(c);
-                }
-            }
-            '"' => {
-                let token = cur.get_or_insert_with(String::new);
-                while let Some(c) = chars.next() {
-                    match c {
-                        '"' => break,
-                        '\\' => match chars.next() {
-                            Some(esc @ ('"' | '\\' | '$' | '`')) => token.push(esc),
-                            Some(other) => {
-                                token.push('\\');
-                                token.push(other);
-                            }
-                            None => token.push('\\'),
-                        },
-                        _ => token.push(c),
-                    }
-                }
-            }
-            '\\' => {
-                let token = cur.get_or_insert_with(String::new);
-                if let Some(c) = chars.next() {
-                    token.push(c);
-                }
-            }
-            c => cur.get_or_insert_with(String::new).push(c),
-        }
-    }
-    if let Some(done) = cur.take() {
-        out.push(done);
-    }
-    out
 }
 
 // ---- the screen log ----------------------------------------------------------------------------------------------- #

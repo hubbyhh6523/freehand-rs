@@ -134,12 +134,107 @@ pub fn require_status(condition: bool, message: &str, status: i64) -> Result<()>
     }
 }
 
+/// How an editor is started: an argv, or on Windows a command line for cmd.exe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorCommand {
+    Argv(Vec<String>),
+    Line(String),
+}
+
+/// How to start an editor's command on Windows, where it is a .cmd file (code.cmd)
+/// that cmd.exe runs. cmd.exe reads & | < > ^ in an unquoted argument as its own
+/// syntax, so the path is always quoted; a quote cannot occur in a Windows file name,
+/// and % (which is expanded even inside quotes) is refused.
+pub fn windows_editor_command(
+    editor: &str,
+    path: &Path,
+    line: Option<i64>,
+) -> Result<EditorCommand> {
+    let program = crate::osutil::which(editor).map(|p| p.to_string_lossy().into_owned());
+    windows_editor_command_with(editor, program, path, line)
+}
+
+fn windows_editor_command_with(
+    editor: &str,
+    program: Option<String>,
+    path: &Path,
+    line: Option<i64>,
+) -> Result<EditorCommand> {
+    let Some(program) = program else {
+        return Err(WorkbenchError::with_status(
+            format!("The {editor} command was not found. Add it to PATH and restart Freehand."),
+            409,
+        ));
+    };
+    let goto = line.is_some() && editor != "zed";
+    let target = if goto {
+        format!("{}:{}", path.display(), line.unwrap_or(1).max(1))
+    } else {
+        path.to_string_lossy().into_owned()
+    };
+    let lower = program.to_lowercase();
+    if !lower.ends_with(".cmd") && !lower.ends_with(".bat") {
+        return Ok(EditorCommand::Argv(if goto {
+            vec![program, "--goto".to_string(), target]
+        } else {
+            vec![program, target]
+        }));
+    }
+    if path.to_string_lossy().contains('%') || path.to_string_lossy().contains('"') {
+        return Err(WorkbenchError::with_status(
+            "This name cannot be passed to the editor on Windows. Use Copy path instead.",
+            415,
+        ));
+    }
+    let flag = if goto { " --goto" } else { "" };
+    Ok(EditorCommand::Line(format!(
+        "\"{program}\"{flag} \"{target}\""
+    )))
+}
+
+/// The process for an [`EditorCommand`]: a command line runs through cmd.exe, whose
+/// /S strips the outer quotes we add around the whole line.
+pub fn editor_command_process(command: &EditorCommand) -> Command {
+    match command {
+        EditorCommand::Argv(args) => {
+            let mut cmd = Command::new(&args[0]);
+            cmd.args(&args[1..]);
+            cmd
+        }
+        EditorCommand::Line(line) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt as _;
+                let shell = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
+                let mut cmd = Command::new(shell);
+                cmd.arg("/S").arg("/C").raw_arg(format!("\"{line}\""));
+                cmd
+            }
+            #[cfg(not(windows))]
+            {
+                let mut cmd = Command::new("cmd.exe");
+                cmd.arg("/S").arg("/C").arg(line);
+                cmd
+            }
+        }
+    }
+}
+
 /// workbench.run(cwd, args, timeout=20): captured output, GIT_* scrubbed from the environment,
 /// literal pathspecs, no terminal prompts. A non-zero exit raises with the last 4000 characters
 /// of stderr (or stdout); stdout is capped at 1,000,000 characters.
 pub fn run(cwd: &Path, args: &[String], timeout_s: u64) -> Result<String> {
-    let mut cmd = Command::new(&args[0]);
-    cmd.args(&args[1..])
+    run_editor(cwd, &EditorCommand::Argv(args.to_vec()), timeout_s)
+}
+
+pub fn run_editor(cwd: &Path, command: &EditorCommand, timeout_s: u64) -> Result<String> {
+    let name = match command {
+        EditorCommand::Argv(args) => args.first().cloned().unwrap_or_default(),
+        EditorCommand::Line(_) => "the editor".to_string(),
+    };
+    let mut cmd = editor_command_process(command);
+    crate::osutil::no_window(&mut cmd);
+    cmd
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -150,7 +245,7 @@ pub fn run(cwd: &Path, args: &[String], timeout_s: u64) -> Result<String> {
         .env("GIT_TERMINAL_PROMPT", "0");
     let mut child = cmd.spawn().map_err(|_| {
         WorkbenchError::with_status(
-            format!("Could not start {}. Is it installed?", args[0]),
+            format!("Could not start {name}. Is it installed?"),
             409,
         )
     })?;
@@ -186,7 +281,7 @@ pub fn run(cwd: &Path, args: &[String], timeout_s: u64) -> Result<String> {
             }
             Err(_) => {
                 return Err(WorkbenchError::with_status(
-                    format!("Could not start {}. Is it installed?", args[0]),
+                    format!("Could not start {name}. Is it installed?"),
                     409,
                 ))
             }
@@ -656,7 +751,7 @@ impl From<ControlError> for Failure {
 pub type WResult<T> = std::result::Result<T, Failure>;
 
 fn read_json(path: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(path)
+    crate::osutil::read_text(path)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|v| v.as_object().cloned())
@@ -688,7 +783,7 @@ fn inventory(root: &Path) -> (u64, u64, bool) {
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
-            if kind.is_symlink() {
+            if crate::osutil::is_link(&path) {
                 continue;
             }
             if kind.is_dir() {
@@ -713,7 +808,7 @@ pub fn all_records(trash: bool) -> Vec<Map<String, Value>> {
     if let Ok(entries) = std::fs::read_dir(&root) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() && !path.is_symlink() && path.join("session.json").is_file() {
+            if path.is_dir() && !crate::osutil::is_link(&path) && path.join("session.json").is_file() {
                 let mut record = session::info(&path);
                 record.insert(
                     "id".into(),
@@ -853,9 +948,19 @@ pub fn status_rows(root: &Path, names: &[String]) -> Result<Vec<Map<String, Valu
             .map(|r| r["path"].as_str().unwrap_or_default().to_string())
             .collect();
         let mut filtered: Vec<String> = Vec::new();
-        for chunk in paths.chunks(200) {
-            let mut args: Vec<&str> = vec!["check-attr", "-z", "filter", "--"];
-            args.extend(chunk.iter().map(String::as_str));
+        let command: Vec<String> = ["check-attr", "-z", "filter", "--"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut prefix: Vec<String> = GIT.iter().map(|s| s.to_string()).collect();
+        prefix.extend(read_only_args());
+        prefix.extend(no_filters(names));
+        prefix.extend(command.iter().cloned());
+        let groups = crate::osutil::git_batches(&prefix, &paths)
+            .map_err(|exc| WorkbenchError::with_status(exc, 409))?;
+        for group in &groups {
+            let mut args: Vec<&str> = command.iter().map(String::as_str).collect();
+            args.extend(group.iter().map(String::as_str));
             let out = read_git(root, &args, Some(names))?;
             let parts: Vec<&str> = out.split('\0').collect();
             let mut k = 0;
@@ -1003,61 +1108,11 @@ pub fn git_status(cwd: &Path) -> Result<Map<String, Value>> {
     Ok(out)
 }
 
-/// POSIX `shlex.split`: quotes and backslash escapes; an unterminated quote is the
+/// `shlex.split`: POSIX rules, except on Windows where a backslash is literal (a
+/// Windows path in an MCP command keeps its separators); an unterminated quote is the
 /// ValueError the original reports.
 pub fn shlex_split(text: &str) -> std::result::Result<Vec<String>, String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut current: Option<String> = None;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            c if c.is_whitespace() => {
-                if let Some(done) = current.take() {
-                    out.push(done);
-                }
-            }
-            '\\' => {
-                let token = current.get_or_insert_with(String::new);
-                match chars.next() {
-                    Some(next) => token.push(next),
-                    None => return Err("No escaped character".to_string()),
-                }
-            }
-            '\'' => {
-                let token = current.get_or_insert_with(String::new);
-                loop {
-                    match chars.next() {
-                        Some('\'') => break,
-                        Some(next) => token.push(next),
-                        None => return Err("No closing quotation".to_string()),
-                    }
-                }
-            }
-            '"' => {
-                let token = current.get_or_insert_with(String::new);
-                loop {
-                    match chars.next() {
-                        Some('"') => break,
-                        Some('\\') => match chars.next() {
-                            Some(next @ ('"' | '\\' | '$' | '`')) => token.push(next),
-                            Some(next) => {
-                                token.push('\\');
-                                token.push(next);
-                            }
-                            None => return Err("No closing quotation".to_string()),
-                        },
-                        Some(next) => token.push(next),
-                        None => return Err("No closing quotation".to_string()),
-                    }
-                }
-            }
-            other => current.get_or_insert_with(String::new).push(other),
-        }
-    }
-    if let Some(done) = current.take() {
-        out.push(done);
-    }
-    Ok(out)
+    crate::osutil::split_command(text)
 }
 
 pub fn parse_mcp(command: &str, pairs: &str) -> Result<(Vec<String>, Map<String, Value>)> {
@@ -1165,18 +1220,15 @@ pub const ADVANCED: [&str; 24] = [
 ];
 
 fn locked(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd as _;
-        if let Ok(file) = std::fs::File::open(path.join(".state").join("session.lock")) {
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
-                return true;
-            }
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+    if let Ok(file) = std::fs::File::open(session::session_lock_path(path)) {
+        if matches!(
+            crate::osutil::lock_file(&file, false, false),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock
+        ) {
+            return true;
         }
+        crate::osutil::unlock_file(&file);
     }
-    #[cfg(not(unix))]
-    let _ = path;
     false
 }
 
@@ -1438,7 +1490,7 @@ impl Workbench {
                     .unwrap_or_default();
                 paths.sort();
                 for path in paths {
-                    if !path.is_dir() || path.is_symlink() {
+                    if !path.is_dir() || crate::osutil::is_link(&path) {
                         continue;
                     }
                     let (size, count, cut) = inventory(&path);
@@ -1673,8 +1725,8 @@ impl Workbench {
                 let mut rows: Vec<Value> = Vec::new();
                 for path in paths {
                     if !path.is_file()
-                        || path.is_symlink()
-                        || path.parent().is_some_and(|p| p.is_symlink())
+                        || crate::osutil::is_link(&path)
+                        || path.parent().is_some_and(crate::osutil::is_link)
                         || std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1_000_000
                     {
                         continue;
@@ -1757,7 +1809,7 @@ impl Workbench {
                             "modified": meta.modified().ok()
                                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                                 .map(|d| d.as_secs_f64()).unwrap_or(0.0),
-                            "symlink": path.is_symlink(),
+                            "symlink": crate::osutil::is_link(&path),
                         }));
                     }
                 }
@@ -2063,7 +2115,7 @@ impl Workbench {
                 let path = inside(&auth::home().join("trash"), name, true)?;
                 require(path.join("session.json").is_file(), "Not a session.")?;
                 let trash = auth::home().join("trash");
-                require(!trash.join(name).is_symlink(), "Not a session.")?;
+                require(!crate::osutil::is_link(&trash.join(name)), "Not a session.")?;
                 safepath::remove(&trash, &trash.join(name))
                     .map_err(|e| WorkbenchError::new(e.to_string()))?;
                 return Ok(obj(json!({"ok": true})));
@@ -2127,12 +2179,12 @@ impl Workbench {
                 let root = auth::home().join("skills");
                 let path = inside(&root, name, false)?;
                 require(
-                    path.parent() == Some(resolve(&root).as_path()) && !path.is_symlink(),
+                    path.parent() == Some(resolve(&root).as_path()) && !crate::osutil::is_link(&path),
                     "Invalid skill folder.",
                 )?;
                 let target = path.join("SKILL.md");
                 require(
-                    !target.is_symlink(),
+                    !crate::osutil::is_link(&target),
                     "A linked skill cannot be edited here.",
                 )?;
                 if truthy(data.get("remove")) {
@@ -2275,18 +2327,32 @@ impl Workbench {
                 Ok(obj(json!({"ok": true})))
             }
             "open-folder" => {
-                run(
-                    &cwd,
-                    &[
-                        if cfg!(target_os = "macos") {
-                            "/usr/bin/open".to_string()
-                        } else {
-                            "xdg-open".to_string()
-                        },
-                        cwd.to_string_lossy().into_owned(),
-                    ],
-                    20,
-                )?;
+                if crate::osutil::WINDOWS {
+                    // os.startfile in the original: Explorer opens the folder and
+                    // the call returns at once (its exit code says nothing).
+                    let mut command = Command::new("explorer.exe");
+                    command.arg(&cwd);
+                    if command.spawn().is_err() {
+                        return Err(WorkbenchError::with_status(
+                            "Windows could not open this folder. Use Copy path instead.",
+                            409,
+                        )
+                        .into());
+                    }
+                } else {
+                    run(
+                        &cwd,
+                        &[
+                            if cfg!(target_os = "macos") {
+                                "/usr/bin/open".to_string()
+                            } else {
+                                "xdg-open".to_string()
+                            },
+                            cwd.to_string_lossy().into_owned(),
+                        ],
+                        20,
+                    )?;
+                }
                 Ok(obj(json!({"ok": true})))
             }
             "editor" => {
@@ -2305,16 +2371,25 @@ impl Workbench {
                     true,
                 )?;
                 let line = py_float(data.get("line")).max(1.0) as i64;
-                let args = if target.is_file() && editor != "zed" {
-                    vec![
-                        editor.to_string(),
-                        "--goto".to_string(),
-                        format!("{}:{line}", target.to_string_lossy()),
-                    ]
+                if crate::osutil::WINDOWS {
+                    let command = windows_editor_command(
+                        editor,
+                        &target,
+                        target.is_file().then_some(line),
+                    )?;
+                    run_editor(&cwd, &command, 20)?;
                 } else {
-                    vec![editor.to_string(), target.to_string_lossy().into_owned()]
-                };
-                run(&cwd, &args, 20)?;
+                    let args = if target.is_file() && editor != "zed" {
+                        vec![
+                            editor.to_string(),
+                            "--goto".to_string(),
+                            format!("{}:{line}", target.to_string_lossy()),
+                        ]
+                    } else {
+                        vec![editor.to_string(), target.to_string_lossy().into_owned()]
+                    };
+                    run(&cwd, &args, 20)?;
+                }
                 Ok(obj(json!({"ok": true})))
             }
             "save-as" | "promote" => {
@@ -2329,7 +2404,7 @@ impl Workbench {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 require(
-                    raw.starts_with('/') || raw.starts_with('~'),
+                    raw.starts_with('~') || Path::new(raw).is_absolute(),
                     "Choose an absolute destination path.",
                 )?;
                 let target = resolve(&expand_user(Path::new(raw)));
@@ -2806,7 +2881,7 @@ fn copy_tree(source: &Path, target: &Path) -> Result<()> {
         let kind = entry
             .file_type()
             .map_err(|e| WorkbenchError::new(e.to_string()))?;
-        if kind.is_symlink() {
+        if crate::osutil::is_link(&from) {
             #[cfg(unix)]
             {
                 let link =
@@ -2829,6 +2904,7 @@ fn copy_tree(source: &Path, target: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod git_entry_tests {
+    #[allow(unused_imports)]
     use super::*;
 
     #[cfg(unix)]
@@ -2857,5 +2933,50 @@ mod git_entry_tests {
         assert_eq!(git_entry(&root, "a/../../outside").unwrap_err().status, 403);
         assert!(git_entry(&root, "bad\npath").is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod windows_editor_tests {
+    use super::*;
+
+    #[test]
+    fn windows_editor_command_quotes_cmd_paths() {
+        let path = Path::new(r"C:\work\some & notes.py");
+        assert_eq!(
+            windows_editor_command_with(
+                "code",
+                Some(r"C:\Tools\code.cmd".to_string()),
+                path,
+                Some(4)
+            )
+            .unwrap(),
+            EditorCommand::Line(
+                r#""C:\Tools\code.cmd" --goto "C:\work\some & notes.py:4""#.to_string()
+            )
+        );
+        assert_eq!(
+            windows_editor_command_with(
+                "zed",
+                Some(r"C:\Tools\zed.exe".to_string()),
+                path,
+                Some(4)
+            )
+            .unwrap(),
+            EditorCommand::Argv(vec![
+                r"C:\Tools\zed.exe".to_string(),
+                r"C:\work\some & notes.py".to_string()
+            ])
+        );
+        let err = windows_editor_command_with(
+            "code",
+            Some(r"C:\Tools\code.cmd".to_string()),
+            Path::new(r"C:\work\100%.py"),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, 415);
+        let err = windows_editor_command_with("code", None, path, None).unwrap_err();
+        assert_eq!(err.status, 409);
     }
 }

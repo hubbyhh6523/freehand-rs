@@ -547,6 +547,11 @@ impl Drop for LockedGuard {
     }
 }
 
+/// A filesystem root (`/`, `C:\\`): undo is off there, as in the home directory.
+fn at_root(folder: &Path) -> bool {
+    folder.is_absolute() && folder.parent().is_none()
+}
+
 impl Snapshots {
     pub fn new(session_dir: &Path, workdir: &Path) -> Self {
         let own = session_dir.join("snapshots.git"); // a session from before the shared store
@@ -567,7 +572,7 @@ impl Snapshots {
             fail_next_add: false,
         };
         let home = resolve(&home_dir());
-        if resolve(workdir) == home || resolve(workdir) == Path::new("/") {
+        if resolve(workdir) == home || at_root(&resolve(workdir)) {
             state.disabled = Some(format!(
                 "undo is off when working directly in {}",
                 workdir.display()
@@ -681,13 +686,9 @@ impl Snapshots {
             .flocked
     }
 
-    fn git(&self, args: &[&str], check: bool) -> Result<String> {
-        let env = clean_env();
-        // The repository sits on FREEHAND_HOME's file system. Where the work tree's ignores case
-        // and that one does not (a Windows drive in WSL), git must compare names as the work tree
-        // does: otherwise a case-only rename looks like a new file beside the old one, and undo
-        // deletes the only copy. Given on every call, so repositories made before this are
-        // covered too.
+    /// The full git argv for *args*: snapshot blobs must keep the original bytes, not
+    /// Git for Windows' global checkout preferences (`core.autocrlf=false`).
+    fn git_command(&self, args: &[String]) -> Vec<String> {
         let ignore_case = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.ignore_case.is_none() {
@@ -695,20 +696,72 @@ impl Snapshots {
             }
             state.ignore_case.unwrap_or(false)
         };
-        let timeout_s = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .timeout_s;
         let mut argv: Vec<String> = GIT.iter().map(|s| s.to_string()).collect();
         if ignore_case {
             argv.push("-c".into());
             argv.push("core.ignorecase=true".into());
         }
+        argv.push("-c".into());
+        argv.push("core.autocrlf=false".into());
         argv.push(format!("--git-dir={}", self.git_dir.display()));
         argv.push(format!("--work-tree={}", self.workdir.display()));
         argv.extend(IDENTITY.iter().map(|s| s.to_string()));
-        argv.extend(args.iter().map(|s| s.to_string()));
+        argv.extend(args.iter().cloned());
+        argv
+    }
+
+    /// *command* with each batch of *paths* appended: at most 200 paths, and on
+    /// Windows short enough for CreateProcessW beside the full prefix.
+    fn batches(&self, command: &[String], paths: &[String]) -> Result<Vec<Vec<String>>> {
+        let groups = crate::osutil::git_batches(&self.git_command(command), paths)
+            .map_err(SnapshotError::Error)?;
+        Ok(groups
+            .into_iter()
+            .map(|group| {
+                let mut args = command.to_vec();
+                args.extend(group);
+                args
+            })
+            .collect())
+    }
+
+    /// Validate every checkout batch before the first deletion, including the longer
+    /// `:(literal)` form. Returns (git args, plain paths) per batch.
+    fn checkout_plan(
+        &self,
+        sources: &[(String, Vec<String>)],
+    ) -> Result<Vec<(Vec<String>, Vec<String>)>> {
+        let mut plan = Vec::new();
+        for (source, paths) in sources {
+            let literal: Vec<String> = paths.iter().map(|p| format!(":(literal){p}")).collect();
+            let command = vec!["checkout".to_string(), source.clone(), "--".to_string()];
+            let groups = crate::osutil::git_batches(&self.git_command(&command), &literal)
+                .map_err(SnapshotError::Error)?;
+            let mut at = 0;
+            for group in groups {
+                let plain = paths[at..at + group.len()].to_vec();
+                at += group.len();
+                let mut args = command.clone();
+                args.extend(group);
+                plan.push((args, plain));
+            }
+        }
+        Ok(plan)
+    }
+
+    fn git(&self, args: &[&str], check: bool) -> Result<String> {
+        let env = clean_env();
+        // The repository sits on FREEHAND_HOME's file system. Where the work tree's ignores case
+        // and that one does not (a Windows drive in WSL), git must compare names as the work tree
+        // does: otherwise a case-only rename looks like a new file beside the old one, and undo
+        // deletes the only copy. Given on every call, so repositories made before this are
+        // covered too.
+        let timeout_s = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .timeout_s;
+        let argv = self.git_command(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         let out = {
             let _guard = self.locked();
             // Test hook: one `add` that times out (and leaves a stale index.lock), as the
@@ -760,7 +813,7 @@ impl Snapshots {
     }
 
     pub fn entries(&self) -> Vec<Map<String, Value>> {
-        let Ok(text) = std::fs::read_to_string(&self.index) else {
+        let Ok(text) = crate::osutil::read_text(&self.index) else {
             return Vec::new();
         };
         match serde_json::from_str::<Value>(&text) {
@@ -833,7 +886,7 @@ impl Snapshots {
             let mut file = std::fs::File::create(&tmp)?;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
-            std::fs::rename(&tmp, &self.index)
+            crate::osutil::replace(&tmp, &self.index)
         })();
         if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -1142,10 +1195,10 @@ impl Snapshots {
                     if index == self.index || !index.is_file() {
                         continue;
                     }
-                    let Ok(others_text) = std::fs::read_to_string(&index) else {
+                    let Ok(others_text) = crate::osutil::read_text(&index) else {
                         continue;
                     };
-                    let Ok(cfg_text) = std::fs::read_to_string(item.path().join("config.json"))
+                    let Ok(cfg_text) = crate::osutil::read_text(&item.path().join("config.json"))
                     else {
                         continue;
                     };
@@ -1275,10 +1328,15 @@ impl Snapshots {
     fn tree(&self, commit: &str, paths: &[String]) -> Result<HashMap<String, (String, String)>> {
         let wanted: HashSet<&str> = paths.iter().map(|p| p.as_str()).collect();
         let mut found = HashMap::new();
-        for chunk in paths.chunks(200) {
-            let mut args: Vec<&str> = vec!["ls-tree", "-r", "-z", "--full-tree", commit, "--"];
-            args.extend(chunk.iter().map(|p| p.as_str()));
-            for row in self.git(&args, true)?.split('\0') {
+        let command: Vec<String> = ["ls-tree", "-r", "-z", "--full-tree", commit, "--"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        for args in self.batches(&command, paths)? {
+            for row in self
+                .git(&args.iter().map(|s| s.as_str()).collect::<Vec<_>>(), true)?
+                .split('\0')
+            {
                 let Some((meta, path)) = row.split_once('\t') else {
                     continue;
                 };
@@ -1666,6 +1724,15 @@ impl Snapshots {
         self.check_restore(&changes)?;
         let mut by_source: Vec<(String, Vec<String>)> = Vec::new();
         for (path, _, result, source) in steps {
+            if matches!(result, PlanResult::Version(_, _)) {
+                match by_source.iter_mut().find(|(s, _)| s == source) {
+                    Some((_, paths)) => paths.push(path.clone()),
+                    None => by_source.push((source.clone(), vec![path.clone()])),
+                }
+            }
+        }
+        let plan = self.checkout_plan(&by_source)?;
+        for (path, _, result, source) in steps {
             // Per-path re-check right before touching it (TOCTOU, as in
             // restore_inner).
             self.check_restore(&[("M".to_string(), path.clone())])?;
@@ -1678,23 +1745,16 @@ impl Snapshots {
                         .map_err(|e| SnapshotError::Error(e.to_string()))?;
                 }
                 PlanResult::Version(_, _) => {
+                    let _ = source;
                     self.clear_dir(path);
-                    match by_source.iter_mut().find(|(s, _)| s == source) {
-                        Some((_, paths)) => paths.push(path.clone()),
-                        None => by_source.push((source.clone(), vec![path.clone()])),
-                    }
                 }
             }
         }
-        for (source, paths) in &by_source {
-            for chunk in paths.chunks(200) {
-                let chunk_changes: Vec<(String, String)> =
-                    chunk.iter().map(|p| ("M".to_string(), p.clone())).collect();
-                self.check_restore(&chunk_changes)?;
-                let mut args: Vec<String> = vec!["checkout".into(), source.clone(), "--".into()];
-                args.extend(chunk.iter().map(|p| format!(":(literal){p}")));
-                self.git(&args.iter().map(|s| s.as_str()).collect::<Vec<_>>(), true)?;
-            }
+        for (args, plain) in &plan {
+            let chunk_changes: Vec<(String, String)> =
+                plain.iter().map(|p| ("M".to_string(), p.clone())).collect();
+            self.check_restore(&chunk_changes)?;
+            self.git(&args.iter().map(|s| s.as_str()).collect::<Vec<_>>(), true)?;
         }
         // The files as they were, should the person want back what the overwrite replaced.
         self.state
@@ -1754,10 +1814,7 @@ impl Snapshots {
                     break; // the file itself, not an ancestor
                 }
                 ancestor.push(component.as_os_str());
-                if std::fs::symlink_metadata(&ancestor)
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false)
-                {
+                if crate::osutil::is_link(&ancestor) {
                     let shown = ancestor
                         .strip_prefix(&self.workdir)
                         .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -1784,7 +1841,7 @@ impl Snapshots {
             let is_dir = std::fs::symlink_metadata(&target)
                 .map(|m| m.is_dir())
                 .unwrap_or(false);
-            if is_dir {
+            if is_dir && !crate::osutil::is_link(&target) {
                 // Do not follow links: removing a link does not remove the repository it
                 // points to.
                 walk_dirs(&target, &mut |directory| check(directory))?;
@@ -1801,7 +1858,7 @@ impl Snapshots {
             // Empty-parent cleanup never follows a link: neither the folder itself nor
             // any folder between it and the workdir may be one.
             if dir == self.workdir
-                || dir.is_symlink()
+                || crate::osutil::is_link(&dir)
                 || !dir.is_dir()
                 || safepath::check_within(&self.workdir, &dir).is_err()
             {
@@ -1837,6 +1894,14 @@ impl Snapshots {
             None => self.changes_since(commit)?,
         };
         self.check_restore(&changes)?;
+        let plan = self.checkout_plan(&[(
+            commit.to_string(),
+            changes
+                .iter()
+                .filter(|(status, _)| status != "A")
+                .map(|(_, path)| path.clone())
+                .collect(),
+        )])?;
         let mut to_checkout: Vec<String> = Vec::new();
         for (status, path) in &changes {
             // Re-check each path right before touching it: an ancestor
@@ -1850,12 +1915,11 @@ impl Snapshots {
                 to_checkout.push(path.clone());
             }
         }
-        for chunk in to_checkout.chunks(200) {
+        let _ = to_checkout;
+        for (args, plain) in &plan {
             let chunk_changes: Vec<(String, String)> =
-                chunk.iter().map(|p| ("M".to_string(), p.clone())).collect();
+                plain.iter().map(|p| ("M".to_string(), p.clone())).collect();
             self.check_restore(&chunk_changes)?;
-            let mut args: Vec<String> = vec!["checkout".into(), commit.to_string(), "--".into()];
-            args.extend(chunk.iter().map(|p| format!(":(literal){p}")));
             self.git(&args.iter().map(|s| s.as_str()).collect::<Vec<_>>(), true)?;
         }
         Ok(changes)
@@ -1920,7 +1984,8 @@ fn walk_dirs<F: FnMut(&Path) -> Result<()>>(top: &Path, visit: &mut F) -> Result
             let is_dir = std::fs::symlink_metadata(&path)
                 .map(|m| m.is_dir())
                 .unwrap_or(false);
-            if is_dir {
+            // Junctions are not descended into, as os.walk does not follow them.
+            if is_dir && !crate::osutil::is_link(&path) {
                 stack.push(path);
             }
         }
@@ -1928,25 +1993,15 @@ fn walk_dirs<F: FnMut(&Path) -> Result<()>>(top: &Path, visit: &mut F) -> Result
     Ok(())
 }
 
-#[cfg(unix)]
 fn flock_exclusive(file: &std::fs::File) -> bool {
-    use std::os::unix::io::AsRawFd as _;
-    // SAFETY: flock on a live fd; LOCK_EX blocks until held, as fcntl.flock does.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) == 0 }
-}
-#[cfg(not(unix))]
-fn flock_exclusive(_file: &std::fs::File) -> bool {
-    false // no flock: the thread lock still holds
+    // Blocking exclusive (flock on Unix, LockFileEx on Windows); where neither exists
+    // the thread lock still holds, and `can_lock` says so.
+    crate::osutil::can_lock() && crate::osutil::lock_file(file, true, true).is_ok()
 }
 
-#[cfg(unix)]
 fn flock_unlock(file: &std::fs::File) {
-    use std::os::unix::io::AsRawFd as _;
-    // SAFETY: flock on a live fd.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+    crate::osutil::unlock_file(file);
 }
-#[cfg(not(unix))]
-fn flock_unlock(_file: &std::fs::File) {}
 
 /// As changes_since() says it: A (the file is there now, and goes), D (it is not, and comes back), M.
 fn status_of(now: &PlanResult, result: &PlanResult) -> &'static str {

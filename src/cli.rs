@@ -2842,12 +2842,12 @@ fn cmd_check(ns: &Namespace) -> i32 {
         })));
     }
     let rc = block_on(check_agent.run()).unwrap_or(1);
-    let meta: Map<String, Value> = std::fs::read_to_string(sdir.join(".state").join("meta.json"))
+    let meta: Map<String, Value> = crate::osutil::read_text(&sdir.join(".state").join("meta.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    let items: Vec<Value> = std::fs::read_to_string(sdir.join("transcript.json"))
+    let items: Vec<Value> = crate::osutil::read_text(&sdir.join("transcript.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
@@ -3049,7 +3049,7 @@ fn run_headless(
     let mut agent = Agent::new(session_dir.to_path_buf());
     agent.log_to_stderr = false;
     // Agent.__init__ keeps DEFAULT_CONFIG["workdir"] ("/app") until start()/run() reads config.json.
-    let saved_cfg: Map<String, Value> = std::fs::read_to_string(session_dir.join("config.json"))
+    let saved_cfg: Map<String, Value> = crate::osutil::read_text(&session_dir.join("config.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.as_object().cloned())
@@ -4816,14 +4816,14 @@ fn cmd_gc(ns: &Namespace) -> i32 {
     }
     // 4. Stale snapshot repos (workdir gone) + git gc --auto on active ones
     let snaps = home.join("snapshots");
-    if snaps.is_dir() && !snaps.is_symlink() {
+    if snaps.is_dir() && !crate::osutil::is_link(&snaps) {
         for repo in sorted_entries(&snaps) {
-            if repo.is_symlink() || !repo.is_dir() {
+            if crate::osutil::is_link(&repo) || !repo.is_dir() {
                 // a snapshot repository is a real folder Freehand made
                 continue;
             }
             let wf = repo.join("workdir");
-            if wf.is_file() && !wf.is_symlink() {
+            if wf.is_file() && !crate::osutil::is_link(&wf) {
                 let target = std::fs::read_to_string(&wf)
                     .map(|t| PathBuf::from(t.trim()))
                     .unwrap_or_default();

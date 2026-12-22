@@ -433,7 +433,10 @@ impl Stdio {
         if let Some(args) = spec.get("args").and_then(Value::as_array) {
             argv.extend(args.iter().map(|a| py_str(Some(a))));
         }
+        // Windows starts only .exe files by bare name; npx/codex are .cmd files.
+        let argv = crate::osutil::resolve_command(&argv);
         let mut command = Command::new(&argv[0]);
+        crate::osutil::no_window(&mut command);
         command
             .args(&argv[1..])
             .stdin(ProcStdio::piped())
@@ -649,7 +652,7 @@ impl Transport for Stdio {
             }
             if Instant::now() >= deadline {
                 let mut proc = self.proc.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = proc.kill();
+                crate::osutil::kill_tree(&mut proc, false);
                 let _ = proc.wait();
                 return;
             }
@@ -1467,7 +1470,7 @@ impl PersistentClient {
                 });
             }
         }
-        let _ = command.spawn();
+        let _ = crate::osutil::spawn_detached(&mut command);
         let deadline = Instant::now() + Duration::from_secs_f64(15.0f64.min(self.timeout));
         let ping: Map<String, Value> = json!({"op": "ping"}).as_object().unwrap().clone();
         while Instant::now() < deadline {

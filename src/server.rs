@@ -814,7 +814,16 @@ fn linked_file_action(
         path.to_string_lossy().into_owned()
     };
     let args: Vec<String> = if action == "editor" {
-        if cfg!(target_os = "macos") {
+        if cfg!(windows) {
+            // The editor is a .cmd file on Windows; see workbench::windows_editor_command.
+            match workbench::windows_editor_command(editor, path, None) {
+                Ok(command) => {
+                    let mut cmd = workbench::editor_command_process(&command);
+                    return run_linked_file_command(&mut cmd, action);
+                }
+                Err(exc) => return Err(ApiError::new(exc.status as u16, exc.message)),
+            }
+        } else if cfg!(target_os = "macos") {
             let app = match editor {
                 "code" => "Visual Studio Code",
                 "cursor" => "Cursor",
@@ -850,10 +859,11 @@ fn linked_file_action(
                 target.clone(),
             ]
         } else {
+            // One argument, as Explorer reads it: after "/select, " with a space it
+            // opens the Documents folder instead.
             vec![
                 "explorer.exe".into(),
-                "/select,".into(),
-                path.to_string_lossy().into_owned(),
+                format!("/select,\"{}\"", path.to_string_lossy()),
             ]
         }
     } else {
@@ -870,8 +880,17 @@ fn linked_file_action(
     };
     // Paths are absolute, separate argv entries: spaces, quotes and shell syntax are
     // just filename characters.
-    let spawned = std::process::Command::new(&args[0])
-        .args(&args[1..])
+    let mut command = std::process::Command::new(&args[0]);
+    command.args(&args[1..]);
+    run_linked_file_command(&mut command, action)
+}
+
+fn run_linked_file_command(
+    command: &mut std::process::Command,
+    action: &str,
+) -> Result<(), ApiError> {
+    crate::osutil::no_window(command);
+    let spawned = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -889,7 +908,9 @@ fn linked_file_action(
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                if !status.success() {
+                // Explorer hands the request to the running shell and exits with 1
+                // whether or not the window opened.
+                if !status.success() && !(cfg!(windows) && action == "reveal") {
                     return Err(ApiError::new(
                         409,
                         "The system could not open this file. Check that a suitable application is installed.",
@@ -1350,7 +1371,7 @@ impl Hub {
     fn flag(&self, sid: &str, name: &str, on: bool) -> RouteResult<()> {
         let controller = self.controller(sid)?;
         let path = controller.dir().join("session.json");
-        let mut data: Map<String, Value> = std::fs::read_to_string(&path)
+        let mut data: Map<String, Value> = crate::osutil::read_text(&path)
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .and_then(|v| v.as_object().cloned())

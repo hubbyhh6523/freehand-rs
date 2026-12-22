@@ -27,6 +27,26 @@ pub const CORE_ENV: &[&str] = &[
     "FREEHAND_HOME",
     "FREEHAND_SESSION",
 ];
+/// What programs on Windows need to start at all (find their libraries, the profile, a
+/// temporary folder). Names there are not case sensitive: PATH is usually spelled Path.
+pub const WINDOWS_CORE_ENV: &[&str] = &[
+    "APPDATA",
+    "COMSPEC",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "PATHEXT",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "USERNAME",
+    "USERPROFILE",
+    "WINDIR",
+];
 pub const DEFAULT_ENV_EXCLUDES: &[&str] = &["*KEY*", "*SECRET*", "*TOKEN*"];
 
 /// Subprocess environment filtering according to `shell_environment_policy`.
@@ -50,7 +70,15 @@ pub fn filter_env(env: Vec<(String, String)>, policy: Option<&Value>) -> Vec<(St
         "none" => Vec::new(),
         "core" => env
             .into_iter()
-            .filter(|(key, _)| CORE_ENV.contains(&key.as_str()))
+            .filter(|(key, _)| {
+                if crate::osutil::WINDOWS {
+                    let upper = key.to_uppercase();
+                    CORE_ENV.contains(&upper.as_str())
+                        || WINDOWS_CORE_ENV.contains(&upper.as_str())
+                } else {
+                    CORE_ENV.contains(&key.as_str())
+                }
+            })
             .collect(),
         _ => env,
     };
@@ -323,6 +351,22 @@ mod tests {
 
     fn keys(out: &[(String, String)]) -> Vec<&str> {
         out.iter().map(|(k, _)| k.as_str()).collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn core_env_keeps_windows_variables_case_insensitively() {
+        let env: Vec<(String, String)> = [
+            ("Path", "C:\\Windows"),
+            ("AppData", "C:\\Users\\u\\AppData\\Roaming"),
+            ("SystemRoot", "C:\\Windows"),
+            ("OPENAI_API_KEY", "sk-x"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let out = filter_env(env, Some(&json!({"inherit": "core"})));
+        assert_eq!(keys(&out), ["Path", "AppData", "SystemRoot"]);
     }
 
     #[test]

@@ -44,7 +44,7 @@ function findFreehand() {
   const dirs = [...(process.env.PATH || "").split(path.delimiter), path.join(os.homedir(), ".local", "bin"),
                 "/opt/homebrew/bin", "/usr/local/bin"];
   for (const dir of dirs) {
-    const candidate = path.join(dir, "freehand");
+    const candidate = path.join(dir, process.platform === "win32" ? "freehand.exe" : "freehand");
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
       return candidate;
@@ -94,7 +94,9 @@ const rememberFolder = (folder) => { if (folder === null || isFolder(folder)) re
 function startServer(bin) {
   return new Promise((resolve, reject) => {
     let out = "", err = "";
-    const run = spawn(bin, ["web", "--background"], { cwd: lastFolder(), stdio: ["ignore", "pipe", "pipe"] });
+    // windowsHide: the CLI is a console program, and Windows would otherwise open a console window for it.
+    const run = spawn(bin, ["web", "--background"],
+      { cwd: lastFolder(), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     const timer = setTimeout(() => { run.kill();
       reject(new Error("Local service startup timed out (45 seconds).")); }, 45000);
     run.on("error", (error) => { clearTimeout(timer); reject(error); });
