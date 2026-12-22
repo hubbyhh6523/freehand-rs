@@ -652,6 +652,67 @@ mod tests {
     }
 
     #[test]
+    fn status_payload_has_the_twelve_keys() {
+        let cfg = cfg(json!({
+            "model": "gpt-6.1-sol", "provider": "openai-responses",
+            "reasoning_effort": "high", "context_window": 400000,
+        }));
+        let meta = cfg(json!({
+            "t0": 1000.0, "last_context_tokens": 1234, "input_tokens": 2000,
+            "output_tokens": 300, "cost_usd": 0.25, "status": "idle",
+        }));
+        let payload = status_payload(
+            Path::new("/sessions/abc123"),
+            Path::new("/work/project"),
+            &cfg,
+            &meta,
+            1061.26,
+        );
+        let keys: Vec<&str> = payload.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "session",
+                "cwd",
+                "model",
+                "provider",
+                "effort",
+                "last_context_tokens",
+                "context_window",
+                "input_tokens",
+                "output_tokens",
+                "cost_usd",
+                "elapsed_s",
+                "status",
+            ]
+        );
+        assert_eq!(payload["session"], json!("abc123"));
+        assert_eq!(payload["cwd"], json!("/work/project"));
+        assert_eq!(payload["model"], json!("gpt-6.1-sol"));
+        assert_eq!(payload["provider"], json!("openai-responses"));
+        assert_eq!(payload["effort"], json!("high"));
+        assert_eq!(payload["last_context_tokens"], json!(1234));
+        assert_eq!(payload["context_window"], json!(400000));
+        assert_eq!(payload["elapsed_s"], json!(61.3));
+        assert_eq!(payload["status"], json!("idle"));
+        // Nothing known yet: counts and cost default, the rest is null, elapsed unknown.
+        let payload = status_payload(
+            Path::new("/s/x"),
+            Path::new("/w"),
+            &Map::new(),
+            &Map::new(),
+            5.0,
+        );
+        assert_eq!(payload["last_context_tokens"], json!(0));
+        assert_eq!(payload["input_tokens"], json!(0));
+        assert_eq!(payload["output_tokens"], json!(0));
+        assert_eq!(payload["cost_usd"], json!(0.0));
+        assert_eq!(payload["model"], Value::Null);
+        assert_eq!(payload["elapsed_s"], Value::Null);
+        assert_eq!(payload["status"], Value::Null);
+    }
+
+    #[test]
     fn efforts_and_scope() {
         assert_eq!(efforts_text(&["low".into(), "high".into()]), "low or high");
         assert_eq!(efforts_text(&["none".into(), "high".into()]), "off or on");
@@ -948,6 +1009,71 @@ pub fn footer_parts(cfg: &Map<String, Value>, meta: &Map<String, Value>) -> (Str
         ),
         after.join(" · "),
     )
+}
+
+/// What the status-line command gets on stdin: what the session already knows about itself.
+/// Close to the status-line input of Claude Code and Copilot CLI, so their status-line
+/// commands work with a small adapter. *now* is seconds since the epoch, for `elapsed_s`
+/// since the session's `t0`.
+fn status_payload(
+    dir: &Path,
+    cwd: &Path,
+    cfg: &Map<String, Value>,
+    meta: &Map<String, Value>,
+    now: f64,
+) -> Map<String, Value> {
+    let elapsed = match meta.get("t0").and_then(Value::as_f64) {
+        // round(max(0.0, now - t0), 1), half-even as Python
+        Some(t0) => json!(((now - t0).max(0.0) * 10.0).round_ties_even() / 10.0),
+        None => Value::Null,
+    };
+    let mut payload = Map::new();
+    payload.insert(
+        "session".into(),
+        json!(dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()),
+    );
+    payload.insert("cwd".into(), json!(cwd.to_string_lossy()));
+    payload.insert(
+        "model".into(),
+        cfg.get("model").cloned().unwrap_or(Value::Null),
+    );
+    payload.insert(
+        "provider".into(),
+        cfg.get("provider").cloned().unwrap_or(Value::Null),
+    );
+    payload.insert(
+        "effort".into(),
+        cfg.get("reasoning_effort").cloned().unwrap_or(Value::Null),
+    );
+    payload.insert(
+        "last_context_tokens".into(),
+        meta.get("last_context_tokens").cloned().unwrap_or(json!(0)),
+    );
+    payload.insert(
+        "context_window".into(),
+        cfg.get("context_window").cloned().unwrap_or(Value::Null),
+    );
+    payload.insert(
+        "input_tokens".into(),
+        meta.get("input_tokens").cloned().unwrap_or(json!(0)),
+    );
+    payload.insert(
+        "output_tokens".into(),
+        meta.get("output_tokens").cloned().unwrap_or(json!(0)),
+    );
+    payload.insert(
+        "cost_usd".into(),
+        meta.get("cost_usd").cloned().unwrap_or(json!(0.0)),
+    );
+    payload.insert("elapsed_s".into(), elapsed);
+    payload.insert(
+        "status".into(),
+        meta.get("status").cloned().unwrap_or(Value::Null),
+    );
+    payload
 }
 
 pub fn short_path(p: &Path) -> String {
@@ -4512,6 +4638,9 @@ pub struct Interactive {
     input_rx: Option<Arc<Mutex<std::sync::mpsc::Receiver<UiEvent>>>>,
     last_size: (u16, u16),
     asking: Option<String>,
+    status_cmd: hooks::StatusLineCommand,
+    // (session dir, cwd) as the status-line payload names them; open() and a move update it
+    status_where: Arc<Mutex<(PathBuf, PathBuf)>>,
 }
 
 pub enum UiEvent {
@@ -4553,6 +4682,30 @@ impl Interactive {
         };
         let renderer = Arc::new(Mutex::new(Renderer::new(console.clone(), true, &thinking)));
         let ui_shared = Arc::new(SharedUi::new());
+        let status_where = Arc::new(Mutex::new((session_dir.to_path_buf(), cwd.to_path_buf())));
+        let status_cmd = {
+            let shared = ui_shared.clone();
+            let where_ = status_where.clone();
+            let busy = ui_shared.clone();
+            hooks::StatusLineCommand::new(
+                move || {
+                    let (dir, cwd) = where_.lock().unwrap().clone();
+                    let (cfg, meta) = {
+                        let snap = shared.snap.lock().unwrap();
+                        (snap.0.clone(), snap.1.clone())
+                    };
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0);
+                    status_payload(&dir, &cwd, &cfg, &meta, now)
+                },
+                Some(cwd.to_path_buf()),
+                // The input redraws every tick of its loop; a changed line shows then.
+                || {},
+                move || !busy.busy.load(Ordering::Relaxed),
+            )
+        };
         let mut app = Interactive {
             dir: session_dir.to_path_buf(),
             cwd: cwd.to_path_buf(),
@@ -4600,6 +4753,8 @@ impl Interactive {
             input_rx: None,
             last_size: (0, 0),
             asking: None,
+            status_cmd,
+            status_where,
         };
         let kind = py_str(settings.get("context_bar"));
         app.state.bar_kind = if meter::KINDS.contains(&kind.as_str()) {
@@ -4625,6 +4780,7 @@ impl Interactive {
 
     pub fn open(&mut self, session_dir: &Path) -> Result<(), String> {
         self.dir = session_dir.to_path_buf();
+        *self.status_where.lock().unwrap() = (self.dir.clone(), self.cwd.clone());
         let mut agent = Agent::new(session_dir.to_path_buf());
         agent.log_to_stderr = false;
         agent.login_hint = "/login".to_string();
@@ -4654,7 +4810,13 @@ impl Interactive {
         })));
         self.agent = Arc::new(Mutex::new(agent));
         self.sync_snap();
+        self.status_cmd.trigger();
         Ok(())
+    }
+
+    /// The latest line the user's status-line command printed, shown above the footer.
+    pub fn status_line_text(&self) -> Option<String> {
+        self.status_cmd.line()
     }
 
     fn sync_snap(&self) {
@@ -5683,6 +5845,7 @@ struct TurnApp {
     trusted: bool,
     snap_warned: Arc<AtomicBool>,
     titling: Arc<AtomicBool>,
+    status_cmd: hooks::StatusLineCommand,
 }
 
 impl TurnApp {
@@ -5700,6 +5863,7 @@ impl TurnApp {
             trusted: app.trusted(),
             snap_warned: Arc::new(AtomicBool::new(app.snap_warned)),
             titling: Arc::new(AtomicBool::new(app.titling)),
+            status_cmd: app.status_cmd.clone(),
         }
     }
 
@@ -5937,6 +6101,7 @@ impl TurnApp {
             json!((elapsed * 10.0).round() / 10.0),
         );
         hooks::run_event("post_turn", &payload, Some(&self.cwd), false);
+        self.status_cmd.trigger();
         let palette = self
             .renderer
             .lock()
@@ -6827,6 +6992,7 @@ impl Interactive {
             }
         }
         self.say(&format!("Model: {}", py_str(self.cfg().get("model"))), "");
+        self.status_cmd.trigger();
     }
 
     fn command_effort(&mut self, arg: &str) {
@@ -6886,6 +7052,7 @@ impl Interactive {
             &format!("Reasoning effort: {}", effort_label(&current, &offered)),
             "",
         );
+        self.status_cmd.trigger();
     }
 
     fn context_editor(&mut self) {
@@ -7122,6 +7289,7 @@ impl Interactive {
                     let moved = where_ != self.cwd && where_.is_dir();
                     if moved {
                         self.cwd = where_.clone();
+                        self.status_where.lock().unwrap().1 = where_.clone();
                         self.files = inputs::FileIndex::new(where_.clone());
                         self.history.cwd = where_.to_string_lossy().into_owned();
                     }
@@ -8897,7 +9065,10 @@ impl Interactive {
         self.hist.reverse(); // oldest first, as prompt_toolkit's history
         let mut guard = match term::TermGuard::enter(self.mouse) {
             Ok(guard) => guard,
-            Err(_) => return 2,
+            Err(_) => {
+                self.status_cmd.close();
+                return 2;
+            }
         };
         guard.set_mouse(self.mouse);
         self.term = Some(guard);
@@ -8922,6 +9093,7 @@ impl Interactive {
         }
         self.ui_shared.prompt_ready.store(true, Ordering::Relaxed);
         let code = self.loop_();
+        self.status_cmd.close();
         self.ui_shared.prompt_ready.store(false, Ordering::Relaxed);
         for line in self.terminal_theme.close() {
             term::write_raw(&line);
@@ -10021,6 +10193,10 @@ impl Interactive {
                 self.busy(),
             )));
         } else {
+            // The user's status line, one row above the footer; the menu and help hide both.
+            if let Some(line) = self.status_cmd.line().filter(|line| !line.is_empty()) {
+                lines.push(tui::status_row_fragments(&line, width));
+            }
             let (head, tail) = footer_parts(&self.cfg(), &self.meta());
             let level = self.context_level();
             let footer =

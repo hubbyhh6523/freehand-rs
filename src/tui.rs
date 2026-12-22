@@ -128,6 +128,63 @@ pub fn fit(text: &str, width: usize) -> String {
     out
 }
 
+/// Cut styled *frags* to at most *width* terminal cells, stripping control characters and
+/// keeping ANSI styles.
+fn clip_fragments(frags: &Fragments, width: usize) -> Fragments {
+    if width == 0 {
+        return Vec::new();
+    }
+    let mut out: Fragments = Vec::new();
+    let mut used = 0usize;
+    for (style, text) in frags {
+        for ch in text.chars() {
+            if (ch as u32) < 32 || ch as u32 == 127 {
+                continue;
+            }
+            let w = cwidth(&ch.to_string());
+            if used + w > width {
+                return out;
+            }
+            out.push((style.clone(), ch.to_string()));
+            used += w;
+        }
+    }
+    out
+}
+
+/// Python's `str.expandtabs(4)`: a tab pads to the next multiple of four columns, counting
+/// characters; a newline or carriage return starts the column over.
+fn py_expand_tabs(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut column = 0usize;
+    for ch in text.chars() {
+        match ch {
+            '\t' => {
+                let pad = 4 - column % 4;
+                out.extend(std::iter::repeat_n(' ', pad));
+                column += pad;
+            }
+            '\n' | '\r' => {
+                out.push(ch);
+                column = 0;
+            }
+            ch => {
+                out.push(ch);
+                column += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The user's status line as one row above the footer: OSC sequences out, what follows the
+/// last carriage return, tabs expanded, ANSI colours kept, clipped to *width* cells.
+pub fn status_row_fragments(line: &str, width: usize) -> Fragments {
+    let tail = line.rsplit('\r').next().unwrap_or(line);
+    let text = py_expand_tabs(&strip_osc(tail));
+    clip_fragments(&ansi_fragments(&text), width)
+}
+
 /// The characters of *text* that sit in terminal cells `start..end` (end not included). A wide
 /// character starting inside the range is taken whole, even past `end`, as in Python.
 pub fn cells(text: &str, start: usize, end: usize) -> String {
@@ -3454,6 +3511,28 @@ mod tests {
             Some(MenuEnter::Completed)
         );
         assert_eq!(state.buffer.text(), "/rename ");
+    }
+
+    #[test]
+    fn status_row_preserves_ansi_and_truncates_to_width() {
+        let row = "\x1b]8;;https://example.com\x07link\x1b]8;;\x07\x07 \
+                   \x1b[1;34m中文测试row\x1b[0m extra";
+        let rendered = status_row_fragments(row, 20);
+        assert!(!plain(&rendered).contains('\n'));
+        assert!(cwidth(&plain(&rendered)) <= 20);
+        assert_eq!(plain(&rendered), "link 中文测试row ext");
+        assert!(!plain(&rendered).contains('\x07'));
+        // ANSI colours are preserved in the fragments.
+        assert!(
+            rendered
+                .iter()
+                .any(|(st, t)| st.contains("bold") && st.contains("fg:") && t == "中"),
+            "{rendered:?}"
+        );
+        // Tabs expand to four, control characters go, only what follows the last \r shows.
+        assert_eq!(plain(&status_row_fragments("a\tb\x01c", 20)), "a   bc");
+        assert_eq!(plain(&status_row_fragments("old\rnew", 20)), "new");
+        assert_eq!(status_row_fragments("anything", 0), Vec::new());
     }
 
     #[test]
