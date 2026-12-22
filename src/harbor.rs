@@ -137,7 +137,8 @@ pub struct AgentContext {
     pub n_input_tokens: i64,
     pub n_cache_tokens: i64,
     pub n_output_tokens: i64,
-    pub cost_usd: f64,
+    /// None when the model is unpriced (upstream 2ea0c03): unknown, not zero.
+    pub cost_usd: Option<f64>,
     pub metadata: Map<String, Value>,
 }
 
@@ -259,9 +260,10 @@ impl FreehandAgent {
         self.context.as_ref()
     }
 
-    /// `_config`: `DEFAULT_CONFIG` with the benchmark transport/pricing pinned, the model, and `--ak` overrides
-    /// coerced to each default's type. Unknown keys warn and are ignored.
-    pub fn config(&mut self) -> Result<Map<String, Value>, serde_json::Error> {
+    /// `_config`: `DEFAULT_CONFIG` with the benchmark transport pinned, the model, and `--ak` overrides
+    /// coerced to each default's type. Pricing is the model's own rates unless `pricing_per_token`
+    /// overrides them (upstream 2ea0c03). Unknown keys warn and are ignored.
+    pub fn config(&mut self) -> Result<Map<String, Value>, String> {
         // Python execs runtime/agent.py afresh to read DEFAULT_CONFIG without importing the package; the Rust
         // default_config() is the same table.
         let mut cfg = agent::default_config();
@@ -270,11 +272,6 @@ impl FreehandAgent {
         cfg.insert("stream".into(), Value::Bool(false));
         cfg.insert("prompt_cache_key".into(), Value::Bool(false));
         cfg.insert("auth".into(), Value::String("api_key".into()));
-        // ...and flat prices, so the cost in the model's status line matches the benchmark records.
-        cfg.insert(
-            "pricing_per_token".into(),
-            serde_json::json!({"input": 1e-5, "cached_input": 1e-6, "output": 5e-5}),
-        );
         if let Some(model) = &self.model_name {
             if !model.is_empty() {
                 cfg.insert(
@@ -289,9 +286,21 @@ impl FreehandAgent {
             }
         }
         for (key, raw) in self.overrides.clone() {
-            if key != "_doc" && cfg.contains_key(&key) {
+            if key == "pricing_per_token" {
+                // The runtime default is None, so coerce cannot infer a JSON object for this override.
+                let prices = match &raw {
+                    Value::String(text) => {
+                        serde_json::from_str::<Value>(text).map_err(|e| e.to_string())?
+                    }
+                    other => other.clone(),
+                };
+                if !prices.is_null() && !prices.is_object() {
+                    return Err("pricing_per_token must be a JSON object or null".to_string());
+                }
+                cfg.insert(key, prices);
+            } else if key != "_doc" && cfg.contains_key(&key) {
                 let like = cfg[&key].clone();
-                cfg.insert(key, coerce(&raw, &like)?);
+                cfg.insert(key, coerce(&raw, &like).map_err(|e| e.to_string())?);
             } else {
                 let warning = format!("freehand: ignoring unknown agent kwarg {key}");
                 tracing::warn!("{warning}");
@@ -599,7 +608,18 @@ impl PollShadow {
         ctx.n_input_tokens = py_int(&get("input_tokens"));
         ctx.n_cache_tokens = py_int(&get("cached_tokens"));
         ctx.n_output_tokens = py_int(&get("output_tokens"));
-        ctx.cost_usd = py_float(&get("cost_usd"));
+        // An unpriced call leaves the runtime's running total at zero or a partial sum.
+        let mut meta = meta;
+        let cost_known = match meta.get("cost_known") {
+            None => true,
+            Some(v) => crate::mcp::truthy(Some(v)),
+        };
+        if !cost_known {
+            if let Value::Object(map) = &mut meta {
+                map.insert("cost_usd".into(), Value::Null);
+            }
+        }
+        ctx.cost_usd = meta.get("cost_usd").and_then(Value::as_f64);
         let mut metadata = Map::new();
         metadata.insert("harness".into(), Value::String("freehand".into()));
         metadata.insert("version".into(), Value::String(agent::VERSION.to_string()));
@@ -632,16 +652,6 @@ fn py_int(value: &Value) -> i64 {
         Value::Bool(b) => i64::from(*b),
         Value::String(s) => s.trim().parse().unwrap_or(0),
         _ => 0,
-    }
-}
-
-/// Python `float(meta.get(k) or 0.0)`.
-fn py_float(value: &Value) -> f64 {
-    match value {
-        Value::Number(n) => n.as_f64().unwrap_or(0.0),
-        Value::Bool(b) => f64::from(*b),
-        Value::String(s) => s.trim().parse().unwrap_or(0.0),
-        _ => 0.0,
     }
 }
 
@@ -837,7 +847,7 @@ mod tests {
         let cfg = agent.config().unwrap();
         assert_eq!(cfg["model"], "gpt-6-astra");
         assert_eq!(cfg["stream"], false);
-        assert_eq!(cfg["pricing_per_token"]["output"], 5e-5);
+        assert_eq!(cfg["pricing_per_token"], Value::Null); // the model's own rates
         assert!(agent.warnings.is_empty());
     }
 
@@ -1069,11 +1079,70 @@ mod tests {
         assert_eq!(ctx.n_input_tokens, 10);
         assert_eq!(ctx.n_cache_tokens, 4);
         assert_eq!(ctx.n_output_tokens, 2);
-        assert_eq!(ctx.cost_usd, 0.25);
+        assert_eq!(ctx.cost_usd, Some(0.25));
+        assert_eq!(ctx.metadata["cost_usd"], 0.25);
         assert_eq!(ctx.metadata["harness"], "freehand");
         assert_eq!(ctx.metadata["model"], "m");
         assert!(!ctx.metadata.contains_key("t0"));
         assert!(ctx.metadata.contains_key("run_elapsed_s"));
+    }
+
+    #[test]
+    fn pricing_override_must_be_a_json_object_or_null() {
+        for (raw, ok) in [
+            (s(r#"{"input": 1e-5}"#), true),
+            (s("null"), true),
+            (serde_json::json!({"input": 1e-5}), true),
+            (Value::Null, true),
+            (s("[1]"), false),
+            (s("5"), false),
+            (serde_json::json!([1]), false),
+        ] {
+            let mut overrides = Map::new();
+            overrides.insert("pricing_per_token".into(), raw);
+            let mut agent = FreehandAgent::new(PathBuf::from("/logs"), None, overrides);
+            match agent.config() {
+                Ok(cfg) => {
+                    assert!(ok);
+                    assert!(
+                        cfg["pricing_per_token"].is_object() || cfg["pricing_per_token"].is_null()
+                    );
+                }
+                Err(e) => {
+                    assert!(!ok);
+                    assert_eq!(e, "pricing_per_token must be a JSON object or null");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_reports_unknown_cost_as_none_not_zero() {
+        for (meta, expected) in [
+            (
+                r#"{"input_tokens": 1000, "cost_usd": 0.42, "cost_known": false}"#,
+                None,
+            ),
+            (
+                r#"{"input_tokens": 1000, "cost_usd": 0.0, "cost_known": true}"#,
+                Some(0.0),
+            ),
+            (r#"{"input_tokens": 1000}"#, None),
+        ] {
+            let env = FakeEnv::new();
+            *env.meta.lock().unwrap() = Some(meta.into());
+            let mut agent = FreehandAgent::new(PathBuf::from("/logs"), None, Map::new());
+            agent.context = Some(AgentContext::default());
+            agent.refresh(&env).await.unwrap();
+            let ctx = agent.context().unwrap();
+            assert_eq!(ctx.cost_usd, expected, "{meta}");
+            assert_eq!(
+                ctx.metadata["cost_usd"],
+                expected.map_or(Value::Null, |c| serde_json::json!(c)),
+                "{meta}"
+            );
+            assert_eq!(ctx.n_input_tokens, 1000);
+        }
     }
 
     #[tokio::test]
