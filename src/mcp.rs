@@ -750,12 +750,15 @@ impl Transport for Http {
         // breaks out of its read loop.
         enum Gathered {
             Reply(Option<String>, Vec<String>),
+            Redirect(u16, Option<String>),
             HttpError(u16, String),
             Failed(String),
         }
         let gathered = self.runtime.block_on(async {
+            // Redirects are not followed: the configured headers are for this address only.
             let mut builder = reqwest::Client::builder()
                 .user_agent(crate::auth::USER_AGENT)
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs_f64(timeout.max(0.001)));
             if is_loopback_url(&url) {
                 // A local server never goes through a proxy (urllib honours NO_PROXY
@@ -779,6 +782,15 @@ impl Transport for Http {
                 .get("Mcp-Session-Id")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
+            if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                let code = resp.status().as_u16();
+                let location = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                return Gathered::Redirect(code, location);
+            }
             if resp.status().is_client_error() || resp.status().is_server_error() {
                 let code = resp.status().as_u16();
                 let detail = resp.text().await.unwrap_or_default();
@@ -853,6 +865,12 @@ impl Transport for Http {
                 }
                 Ok(())
             }
+            Gathered::Redirect(code, location) => err(format!(
+                "the server redirected (HTTP {code}) to {}; redirects are not followed, \
+                 because the configured headers are for this address only. Check the complete \
+                 endpoint with the service provider before changing the server's url",
+                location.as_deref().unwrap_or("another address")
+            )),
             Gathered::HttpError(code, detail) => {
                 let detail: String = detail.chars().take(500).collect();
                 let detail = detail.trim();
@@ -2066,6 +2084,46 @@ for line in sys.stdin:
             "{}",
             error.0
         );
+    }
+
+    #[test]
+    fn http_redirects_are_not_followed() {
+        for code in [301u16, 302, 303, 307, 308] {
+            let server = fake_http(move |_, _| {
+                (
+                    code,
+                    vec![("Location".into(), "/elsewhere".into())],
+                    Vec::new(),
+                )
+            });
+            let spec = obj(json!({"url": server.url}));
+            let mut client = Client::new("docs", &spec, 5.0).unwrap();
+            let error = client.enter().unwrap_err();
+            assert_eq!(
+                error.0,
+                format!(
+                    "the server redirected (HTTP {code}) to /elsewhere; redirects are not \
+                     followed, because the configured headers are for this address only. Check \
+                     the complete endpoint with the service provider before changing the \
+                     server's url"
+                )
+            );
+            assert_eq!(
+                server.seen.lock().unwrap().len(),
+                1,
+                "second hop for {code}"
+            );
+        }
+        // No Location header: the fallback wording.
+        let server = fake_http(|_, _| (302, Vec::new(), Vec::new()));
+        let spec = obj(json!({"url": server.url}));
+        let mut client = Client::new("docs", &spec, 5.0).unwrap();
+        assert!(client
+            .enter()
+            .unwrap_err()
+            .0
+            .contains("redirected (HTTP 302) to another address;"));
+        assert_eq!(server.seen.lock().unwrap().len(), 1);
     }
 
     #[test]
