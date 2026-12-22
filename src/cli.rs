@@ -1379,6 +1379,19 @@ fn build_parser() -> Parser {
             vec![],
         ),
         sub(
+            "hooks",
+            "hook profile, built-in hook registry and external script hooks",
+            vec![],
+            vec![Pos {
+                dest: "action",
+                metavar: "action",
+                help: "'list' (the default) shows the profile and every hook",
+                choices: &[],
+                nargs: Nargs::Optional,
+                default: Value::Null,
+            }],
+        ),
+        sub(
             "doctor",
             "offline environment and security self-check (no API calls)",
             vec![],
@@ -1523,7 +1536,7 @@ fn build_parser() -> Parser {
 
 const COMMANDS: &[&str] = &[
     "login", "logout", "status", "models", "sessions", "trace", "skills", "mcp", "acp", "web",
-    "stats", "judge", "scan", "doctor", "gc", "update", "check",
+    "stats", "judge", "scan", "hooks", "doctor", "gc", "update", "check",
 ];
 
 const VALUE_OPTIONS: &[&str] = &[
@@ -4540,6 +4553,23 @@ fn cmd_scan(ns: &Namespace) -> i32 {
     scan::exit_code(&findings)
 }
 
+/// `freehand hooks list`: the hook profile, the built-in registry with enabled
+/// state, and the external script hooks (which run under every profile).
+fn cmd_hooks(ns: &Namespace) -> i32 {
+    match ns_str(ns, "action") {
+        None | Some("list") => {
+            for line in hooks::list_lines(&session::load_settings()) {
+                println!("{line}");
+            }
+            0
+        }
+        Some(other) => {
+            eprintln!("freehand hooks: unknown action {other:?} (only 'list')");
+            2
+        }
+    }
+}
+
 /// Offline environment and security self-check: zero API calls, zero cost.
 /// `freehand judge lessons [--json]`: the stored memory lessons with their Instincts
 /// fields (confidence, scope, project), read-only.
@@ -5102,6 +5132,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         Some("stats") => return cmd_stats(&ns),
         Some("judge") => return cmd_judge(&ns),
         Some("scan") => return cmd_scan(&ns),
+        Some("hooks") => return cmd_hooks(&ns),
         Some("doctor") => return cmd_doctor(&ns),
         Some("gc") => return cmd_gc(&ns),
         Some("update") => return cmd_update(&ns),
@@ -5317,7 +5348,7 @@ mod tests {
             "usage: freehand [-h] [--version] [-p TASK] [--json] [-c] [--resume [SESSION]]\n"
         ));
         assert!(help.contains(
-            "                {login,logout,status,models,sessions,trace,skills,mcp,acp,web,stats,judge,scan,doctor,gc,update,check}\n"
+            "                {login,logout,status,models,sessions,trace,skills,mcp,acp,web,stats,judge,scan,hooks,doctor,gc,update,check}\n"
         ));
         assert!(help.contains("  -h, --help            show this help message and exit\n"));
         assert!(help.contains("  --fork, --fork-session\n"));
