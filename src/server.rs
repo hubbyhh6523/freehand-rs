@@ -939,6 +939,24 @@ pub struct Hub {
     on_shutdown: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
+/// Case-insensitive substring check without lowercasing the whole
+/// haystack (a session journal can be megabytes, searched per query).
+/// *needle* is already lowercased; ASCII needles scan bytes, others fall
+/// back to a lowercased copy for exact Unicode semantics.
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if !needle.is_ascii() {
+        return haystack.to_lowercase().contains(needle);
+    }
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 impl Hub {
     pub fn new(cwd: &Path) -> Arc<Hub> {
         let hub = Arc::new(Hub {
@@ -1356,7 +1374,7 @@ impl Hub {
                 let Ok(raw) = std::fs::read_to_string(dir.join("log").join("journal.jsonl")) else {
                     continue;
                 };
-                if !raw.to_lowercase().contains(&needle) {
+                if !contains_ci(&raw, &needle) {
                     continue; // most sessions are passed over without parsing
                 }
                 let mut found_line = String::new();
@@ -4122,6 +4140,25 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn contains_ci_matches_lowercase_contains() {
+        for (hay, needle) in [
+            ("Hello World", "hello"),
+            ("Hello World", "world"),
+            ("Hello", "hello!"),
+            ("héllo", "héllo"),
+            ("HÉLLO", "héllo"),
+            ("abc", ""),
+            ("", "a"),
+        ] {
+            assert_eq!(
+                contains_ci(hay, needle),
+                hay.to_lowercase().contains(needle),
+                "{hay:?} {needle:?}"
+            );
+        }
+    }
 
     #[test]
     fn history_json_matches_history_bytes() {
