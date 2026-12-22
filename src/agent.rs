@@ -1168,6 +1168,44 @@ pub fn truncate_middle(text: &str, limit: i64, full_path: Option<&str>) -> Strin
 /// the bytes actually read, never by a size stat'ed before the read: a
 /// background process may truncate the file in between, and slicing by the
 /// stale size would panic / underflow.
+/// Read a bash output file capped at 4 MB (head+tail) without loading a
+/// huge output whole: a runaway command can write gigabytes before the
+/// timeout kills it, and the old read-then-cap held all of it in RAM.
+fn read_bash_output_capped(outfile: &Path) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    const LIMIT: u64 = 4_000_000;
+    const HALF: u64 = LIMIT / 2;
+    let Ok(mut file) = std::fs::File::open(outfile) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len <= LIMIT {
+        let mut all = Vec::new();
+        let _ = file.read_to_end(&mut all);
+        return cap_bash_output(all, outfile);
+    }
+    let mut raw = vec![0u8; HALF as usize];
+    if file.read_exact(&mut raw).is_err() {
+        return cap_bash_output(std::fs::read(outfile).unwrap_or_default(), outfile);
+    }
+    raw.extend_from_slice(
+        format!(
+            "\n\u{2026}[{} bytes omitted here; full output: {}]\u{2026}\n",
+            len - LIMIT,
+            outfile.display()
+        )
+        .as_bytes(),
+    );
+    if file.seek(SeekFrom::Start(len - HALF)).is_err() {
+        return raw;
+    }
+    let mut tail = vec![0u8; HALF as usize];
+    if file.read_exact(&mut tail).is_ok() {
+        raw.extend_from_slice(&tail);
+    }
+    raw
+}
+
 fn cap_bash_output(all: Vec<u8>, outfile: &Path) -> Vec<u8> {
     const LIMIT: usize = 4_000_000;
     const HALF: usize = LIMIT / 2;
@@ -5393,7 +5431,7 @@ impl Agent {
         if let Some(hook) = self.post_bash_hook.as_mut() {
             hook(&cmd, rc, dur);
         }
-        let raw = cap_bash_output(std::fs::read(&outfile).unwrap_or_default(), &outfile);
+        let raw = read_bash_output_capped(&outfile);
         let full_text = String::from_utf8_lossy(&raw).into_owned();
         let prefix = format!("$ {cmd}\n");
         let text = full_text
@@ -8233,6 +8271,23 @@ mod tests {
         assert!(journal.contains("\"compaction_failed\""), "{journal}");
         assert!(journal.contains("could not archive"), "{journal}");
         assert!(!journal.contains("\"kind\": \"compaction\""), "{journal}");
+    }
+
+    #[test]
+    fn read_bash_output_capped_matches_read_then_cap() {
+        let dir = std::env::temp_dir().join(format!("freehand-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.txt");
+        let all: Vec<u8> = (0..5_000_001u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &all).unwrap();
+        assert_eq!(read_bash_output_capped(&path), cap_bash_output(all, &path));
+        std::fs::write(&path, b"short").unwrap();
+        assert_eq!(read_bash_output_capped(&path), b"short".to_vec());
+        assert_eq!(
+            read_bash_output_capped(&dir.join("missing")),
+            Vec::<u8>::new()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
