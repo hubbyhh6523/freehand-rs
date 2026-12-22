@@ -775,6 +775,28 @@ impl Snapshots {
         }
     }
 
+    /// Whether *commit* is still one of this session's checkpoints (an undo drops it).
+    pub fn has_checkpoint(&self, commit: &str) -> bool {
+        self.entries()
+            .iter()
+            .any(|entry| entry.get("commit").and_then(Value::as_str) == Some(commit))
+    }
+
+    // The message record can outlive the checkpoint after an undo. Treating an unknown
+    // commit as "restore everything since it" would bypass the conflict check and
+    // overwrite later edits.
+    fn checkpoint_index(&self, commit: &str, entries: &[Map<String, Value>]) -> Result<usize> {
+        entries
+            .iter()
+            .position(|entry| entry.get("commit").and_then(Value::as_str) == Some(commit))
+            .ok_or_else(|| {
+                SnapshotError::Error(
+                    "That file checkpoint is no longer in this session; only the conversation can go back."
+                        .to_string(),
+                )
+            })
+    }
+
     /// ui.py's `snaps._save`: the index as given (undo drops a checkpoint with no changes).
     pub fn save_entries(&self, entries: &[Map<String, Value>]) {
         self.save(entries);
@@ -1502,10 +1524,7 @@ impl Snapshots {
     pub fn preview_restore_to(&self, commit: &str) -> Result<Vec<Map<String, Value>>> {
         let _guard = self.locked();
         let entries = self.entries();
-        let at = entries
-            .iter()
-            .position(|e| e.get("commit").and_then(Value::as_str) == Some(commit))
-            .unwrap_or(entries.len());
+        let at = self.checkpoint_index(commit, &entries)?;
         let Some((now_commit, steps)) = self.plan(&entries[at..])? else {
             return err(
                 "These checkpoints have no recorded turn end. Use Git to restore reviewed files.",
@@ -1589,10 +1608,7 @@ impl Snapshots {
     ) -> Result<Vec<(String, String)>> {
         let _guard = self.locked();
         let entries = self.entries();
-        let at = entries
-            .iter()
-            .position(|e| e.get("commit").and_then(Value::as_str) == Some(commit))
-            .unwrap_or(entries.len());
+        let at = self.checkpoint_index(commit, &entries)?;
         let planned = self.plan(&entries[at..])?;
         if require_end && planned.is_none() {
             return err(

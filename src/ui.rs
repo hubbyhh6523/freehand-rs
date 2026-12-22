@@ -8179,7 +8179,10 @@ impl Interactive {
         let cut = self.cut_point(record.as_ref(), &text, nth);
         let mut changes: Vec<(String, String)> = Vec::new();
         if let Some(record) = &record {
-            if truthy(record.get("commit")) && self.snaps.disabled().is_none() {
+            if truthy(record.get("commit"))
+                && self.snaps.disabled().is_none()
+                && self.snaps.has_checkpoint(&py_str(record.get("commit")))
+            {
                 changes = self
                     .snaps
                     .changes_since(&py_str(record.get("commit")))
@@ -8249,13 +8252,13 @@ impl Interactive {
         if what.contains("code") {
             if let Some(record) = &record {
                 let commit = py_str(record.get("commit"));
-                match self.snaps.restore_to(&commit, false, false) {
+                match self.snaps.restore_to(&commit, true, false) {
                     Ok(_) => {}
                     Err(exc) if exc.is_conflict() => {
                         if !self.overwrite_ok(&exc) {
                             return;
                         }
-                        if let Err(exc) = self.snaps.restore_to(&commit, false, true) {
+                        if let Err(exc) = self.snaps.restore_to(&commit, true, true) {
                             self.say(&format!("The files could not be restored: {exc}"), "err");
                             return;
                         }

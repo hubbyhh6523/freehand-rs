@@ -2405,7 +2405,7 @@ impl Controller {
             .as_ref()
             .and_then(|r| r.get("commit"))
             .and_then(Value::as_str)
-            .filter(|c| !c.is_empty());
+            .filter(|c| !c.is_empty() && inner.snaps.has_checkpoint(c));
         if inner.snaps.disabled().is_some() || commit.is_none() {
             return Ok(obj(json!({
                 "files": [],
@@ -2471,7 +2471,7 @@ impl Controller {
             .and_then(Value::as_str)
             .filter(|c| !c.is_empty())
         {
-            if inner.snaps.disabled().is_none() {
+            if inner.snaps.disabled().is_none() && inner.snaps.has_checkpoint(commit) {
                 changes = inner.snaps.changes_since(commit).unwrap_or_default();
             }
         }
