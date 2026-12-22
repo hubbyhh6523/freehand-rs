@@ -17,9 +17,28 @@ fn now_s() -> f64 {
 
 fn uuid_hex() -> String {
     let mut bytes = [0u8; 16];
+    #[cfg(unix)]
     if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
         use std::io::Read as _;
         let _ = file.read_exact(&mut bytes);
+    }
+    if bytes == [0u8; 16] {
+        // Windows has no /dev/urandom: time, pid and a counter are unique enough for an id.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ (u64::from(std::process::id()) << 32)
+            ^ COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+        let mut state = seed;
+        for byte in &mut bytes {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = state as u8;
+        }
     }
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
@@ -31,12 +50,58 @@ struct Buffer {
     offset: usize,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct Pty {
     master: Mutex<Box<dyn portable_pty::MasterPty + Send>>,
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
     exit: Mutex<Option<i32>>,
+    #[cfg(unix)]
     fd: i32,
+    #[cfg(windows)]
+    writer: Mutex<Box<dyn std::io::Write + Send>>,
+}
+
+/// The shell of a terminal the person opens on Windows: $SHELL when it names a program
+/// (Git Bash sets it for what is started from it), else PowerShell as the system's own
+/// terminal starts it, else cmd.
+#[cfg(any(windows, test))]
+fn windows_shell() -> Vec<String> {
+    let named = std::env::var("SHELL").ok().filter(|s| !s.is_empty());
+    let named_is_file = named.as_deref().is_some_and(|s| Path::new(s).is_file());
+    windows_shell_choice(
+        named.as_deref(),
+        named_is_file,
+        crate::osutil::which("pwsh").map(|p| p.to_string_lossy().into_owned()),
+        crate::osutil::which("powershell").map(|p| p.to_string_lossy().into_owned()),
+        std::env::var("COMSPEC").ok().filter(|s| !s.is_empty()),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn windows_shell_choice(
+    named: Option<&str>,
+    named_is_file: bool,
+    pwsh: Option<String>,
+    powershell: Option<String>,
+    comspec: Option<String>,
+) -> Vec<String> {
+    if let (Some(named), true) = (named, named_is_file) {
+        let base = named.rsplit(['/', '\\']).next().unwrap_or(named);
+        let stem = base
+            .rsplit_once('.')
+            .map(|(stem, _)| stem)
+            .unwrap_or(base)
+            .to_lowercase();
+        return if ["bash", "zsh", "sh"].contains(&stem.as_str()) {
+            vec![named.to_string(), "--login".into(), "-i".into()]
+        } else {
+            vec![named.to_string()]
+        };
+    }
+    if let Some(found) = pwsh.or(powershell) {
+        return vec![found, "-NoLogo".into()];
+    }
+    vec![comspec.unwrap_or_else(|| "cmd.exe".to_string())]
 }
 
 pub struct Terminal {
@@ -49,18 +114,18 @@ pub struct Terminal {
     /// Serializes whole writes: a large paste can write partially and then wait
     /// for the PTY to drain, and a concurrent write must not interleave into it.
     write_lock: Mutex<()>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pty: Pty,
 }
 
 impl Terminal {
     pub fn new(cwd: &Path, owner: &str) -> Result<Self, String> {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (cwd, owner);
-            Err("Integrated terminals currently require macOS or Linux.".to_string())
+            Err("Integrated terminals require macOS, Linux or Windows.".to_string())
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem as _};
             let pair = NativePtySystem::default()
@@ -71,35 +136,56 @@ impl Terminal {
                     pixel_height: 0,
                 })
                 .map_err(|e| e.to_string())?;
-            let shell = std::env::var("SHELL")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "/bin/bash".to_string());
-            let mut cmd = CommandBuilder::new(&shell);
-            cmd.arg("-i");
+            #[cfg(unix)]
+            let argv: Vec<String> = vec![
+                std::env::var("SHELL")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "/bin/bash".to_string()),
+                "-i".to_string(),
+            ];
+            #[cfg(windows)]
+            let argv: Vec<String> = windows_shell();
+            let mut cmd = CommandBuilder::new(&argv[0]);
+            cmd.args(&argv[1..]);
             cmd.cwd(cwd);
             cmd.env("TERM", "xterm-256color");
             cmd.env("COLORTERM", "truecolor");
+            #[cfg(windows)]
+            // Git Bash's login profile otherwise changes directory to the user's home.
+            cmd.env("CHERE_INVOKING", "1");
             let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
             drop(pair.slave);
+            #[cfg(unix)]
             let fd = pair.master.as_raw_fd().unwrap_or(-1);
             // The master is non-blocking, as in the original: writes are deadline-bound
             // and the reader selects before reading.
+            #[cfg(unix)]
             if fd >= 0 {
                 unsafe {
                     let flags = libc::fcntl(fd, libc::F_GETFL);
                     libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
                 }
             }
+            #[cfg(windows)]
+            let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+            #[cfg(windows)]
+            let reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
             let buffer = std::sync::Arc::new(Mutex::new(Buffer {
                 output: String::new(),
                 offset: 0,
             }));
             {
                 let buffer = std::sync::Arc::clone(&buffer);
+                #[cfg(unix)]
                 std::thread::Builder::new()
                     .name("freehand-terminal".into())
                     .spawn(move || read_loop(fd, buffer))
+                    .ok();
+                #[cfg(windows)]
+                std::thread::Builder::new()
+                    .name("freehand-terminal".into())
+                    .spawn(move || read_loop_windows(reader, buffer))
                     .ok();
             }
             Ok(Terminal {
@@ -114,7 +200,10 @@ impl Terminal {
                     master: Mutex::new(pair.master),
                     child: Mutex::new(child),
                     exit: Mutex::new(None),
+                    #[cfg(unix)]
                     fd,
+                    #[cfg(windows)]
+                    writer: Mutex::new(writer),
                 },
             })
         }
@@ -122,11 +211,11 @@ impl Terminal {
 
     /// `process.poll()`: the exit code (negative for a signal), or None while running.
     pub fn poll(&self) -> Option<i32> {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             None
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             if let Some(code) = *self.pty.exit.lock().unwrap_or_else(|e| e.into_inner()) {
                 return Some(code);
@@ -144,11 +233,11 @@ impl Terminal {
     }
 
     fn pid(&self) -> Option<u32> {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             None
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.pty
                 .child
@@ -200,10 +289,32 @@ impl Terminal {
         if data.len() > 65536 {
             return Err("Terminal input is limited to 64 KB.".to_string());
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = data;
             Err("This terminal has closed.".to_string())
+        }
+        #[cfg(windows)]
+        {
+            use std::io::Write as _;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut writer = self.pty.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let mut rest = data;
+            while !rest.is_empty() {
+                if std::time::Instant::now() >= deadline {
+                    return Err(
+                        "Terminal input is blocked; only part of the paste may have been accepted."
+                            .to_string(),
+                    );
+                }
+                match writer.write(rest) {
+                    Ok(0) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                    Ok(written) => rest = &rest[written..],
+                    Err(_) => return Err("This terminal has closed.".to_string()),
+                }
+            }
+            let _ = writer.flush();
+            Ok(())
         }
         #[cfg(unix)]
         {
@@ -253,7 +364,7 @@ impl Terminal {
     }
 
     pub fn resize(&self, rows: i64, cols: i64) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             if self.poll().is_none() {
                 let _ = self
@@ -267,6 +378,7 @@ impl Terminal {
                         pixel_width: 0,
                         pixel_height: 0,
                     });
+                #[cfg(unix)]
                 if let Some(pid) = self.pid() {
                     unsafe {
                         libc::killpg(pid as libc::pid_t, libc::SIGWINCH);
@@ -274,13 +386,27 @@ impl Terminal {
                 }
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (rows, cols);
         }
     }
 
     pub fn close(&self) {
+        #[cfg(windows)]
+        {
+            if self.poll().is_some() {
+                return;
+            }
+            // Closing the pseudo console ends the shell; kill is the backstop.
+            let _ = self
+                .pty
+                .child
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .kill();
+            self.wait_for(std::time::Duration::from_secs(2));
+        }
         #[cfg(unix)]
         {
             if self.poll().is_some() {
@@ -299,7 +425,7 @@ impl Terminal {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn wait_for(&self, timeout: std::time::Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -314,12 +440,15 @@ impl Terminal {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn exit_code(status: &portable_pty::ExitStatus) -> i32 {
     // Python's poll() is -signal for a signalled process; portable-pty keeps the name.
     match status.signal() {
         None => status.exit_code() as i32,
+        #[cfg(unix)]
         Some(name) => -signal_number(name),
+        #[cfg(not(unix))]
+        Some(_) => 1,
     }
 }
 
@@ -345,6 +474,56 @@ fn signal_number(name: &str) -> i32 {
         .find(|(label, _)| *label == name)
         .map(|(_, number)| *number)
         .unwrap_or(1)
+}
+
+/// Append one chunk to the buffer, decoding UTF-8 incrementally (a split sequence
+/// waits in `carry`; a genuinely invalid byte becomes U+FFFD).
+fn append_chunk(buffer: &Mutex<Buffer>, carry: &mut Vec<u8>, chunk: &[u8]) {
+    carry.extend_from_slice(chunk);
+    let valid = match std::str::from_utf8(carry) {
+        Ok(_) => carry.len(),
+        Err(e) => e.valid_up_to(),
+    };
+    let text = match std::str::from_utf8(carry) {
+        Ok(text) => text.to_string(),
+        Err(e) if e.error_len().is_none() => {
+            String::from_utf8_lossy(&carry[..valid]).into_owned()
+        }
+        Err(_) => String::from_utf8_lossy(carry).into_owned(),
+    };
+    let consumed = if std::str::from_utf8(carry)
+        .err()
+        .is_some_and(|e| e.error_len().is_none())
+    {
+        valid
+    } else {
+        carry.len()
+    };
+    carry.drain(..consumed);
+    let mut buffer = buffer.lock().unwrap_or_else(|e| e.into_inner());
+    buffer.output.push_str(&text);
+    let count = buffer.output.chars().count();
+    let cut = count.saturating_sub(1_000_000);
+    if cut > 0 {
+        buffer.output = buffer.output.chars().skip(cut).collect();
+        buffer.offset += cut;
+    }
+}
+
+#[cfg(windows)]
+fn read_loop_windows(
+    mut reader: Box<dyn std::io::Read + Send>,
+    buffer: std::sync::Arc<Mutex<Buffer>>,
+) {
+    use std::io::Read as _;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 16384];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => append_chunk(&buffer, &mut carry, &chunk[..read]),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -377,37 +556,7 @@ fn read_loop(fd: i32, buffer: std::sync::Arc<Mutex<Buffer>>) {
         if read == 0 {
             break;
         }
-        carry.extend_from_slice(&chunk[..read as usize]);
-        let valid = match std::str::from_utf8(&carry) {
-            Ok(_) => carry.len(),
-            Err(e) => e.valid_up_to(),
-        };
-        // A genuinely invalid byte becomes U+FFFD, as the incremental decoder does; a
-        // merely split sequence (error_len None) waits for its rest.
-        let text = match std::str::from_utf8(&carry) {
-            Ok(text) => text.to_string(),
-            Err(e) if e.error_len().is_none() => {
-                String::from_utf8_lossy(&carry[..valid]).into_owned()
-            }
-            Err(_) => String::from_utf8_lossy(&carry).into_owned(),
-        };
-        let consumed = if std::str::from_utf8(&carry)
-            .err()
-            .is_some_and(|e| e.error_len().is_none())
-        {
-            valid
-        } else {
-            carry.len()
-        };
-        carry.drain(..consumed);
-        let mut buffer = buffer.lock().unwrap_or_else(|e| e.into_inner());
-        buffer.output.push_str(&text);
-        let count = buffer.output.chars().count();
-        let cut = count.saturating_sub(1_000_000);
-        if cut > 0 {
-            buffer.output = buffer.output.chars().skip(cut).collect();
-            buffer.offset += cut;
-        }
+        append_chunk(&buffer, &mut carry, &chunk[..read as usize]);
     }
 }
 
@@ -510,5 +659,41 @@ mod tests {
             "writes interleaved"
         );
         term.close();
+    }
+}
+
+#[cfg(test)]
+mod windows_shell_tests {
+    use super::*;
+
+    #[test]
+    fn windows_shell_choice_order() {
+        assert_eq!(
+            windows_shell_choice(
+                Some(r"C:\Program Files\Git\bin\bash.exe"),
+                true,
+                Some("pwsh.exe".into()),
+                None,
+                None
+            ),
+            [r"C:\Program Files\Git\bin\bash.exe", "--login", "-i"]
+        );
+        assert_eq!(
+            windows_shell_choice(Some("nu.exe"), true, None, None, None),
+            ["nu.exe"]
+        );
+        assert_eq!(
+            windows_shell_choice(Some("bash.exe"), false, Some("pwsh.exe".into()), None, None),
+            ["pwsh.exe", "-NoLogo"]
+        );
+        assert_eq!(
+            windows_shell_choice(None, false, None, Some("powershell.exe".into()), None),
+            ["powershell.exe", "-NoLogo"]
+        );
+        assert_eq!(
+            windows_shell_choice(None, false, None, None, Some(r"C:\Windows\cmd.exe".into())),
+            [r"C:\Windows\cmd.exe"]
+        );
+        assert_eq!(windows_shell_choice(None, false, None, None, None), ["cmd.exe"]);
     }
 }

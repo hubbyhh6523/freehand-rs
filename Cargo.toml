@@ -32,15 +32,12 @@ rusqlite = { version = "0.32", default-features = false, features = ["bundled"] 
 ratatui = "0.30.2"
 crossterm = "0.29.0"
 unicode-width = "0.2.3"
+portable-pty = "0.9"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-portable-pty = "0.9"
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = true
-
-[target.'cfg(unix)'.dev-dependencies]
-portable-pty = "0.9"
