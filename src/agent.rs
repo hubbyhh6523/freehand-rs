@@ -4687,17 +4687,64 @@ impl Agent {
             let mut applied = false;
             let mut reason = "rules-backend";
             let mut fallback_error: Option<String> = None;
+            // Instincts shadow fields: the would-be lesson's identity, plus promotion
+            // candidacy when the same trigger was captured under another project.
+            let project_id = memory::project_id_for_cwd(&cwd);
+            let (trigger_text, _) = memory::lesson_text(&user_text);
+            let duplicate = memory::duplicate_of(&lessons, &user_text)
+                .or_else(|| memory::same_trigger(&lessons, &trigger_text))
+                .cloned();
+            let promote_projects = memory::trigger_projects(&lessons, &trigger_text, &project_id);
+            rec.insert("project_id".into(), json!(project_id));
+            rec.insert(
+                "scope".into(),
+                json!(if project_id.is_empty() {
+                    "global"
+                } else {
+                    "project"
+                }),
+            );
+            if promote_projects.len() >= 2 {
+                rec.insert("would_promote".into(), json!(true));
+                rec.insert("promote_projects".into(), json!(promote_projects));
+            }
+            let evolve = memory::evolve_candidates(&lessons);
+            if !evolve.is_empty() {
+                rec.insert("would_evolve".into(), json!(true));
+                rec.insert(
+                    "evolve_domains".into(),
+                    json!(evolve.iter().map(|(d, _)| d.clone()).collect::<Vec<_>>()),
+                );
+            }
             if memory::explicit_standing_rule(&user_text) {
                 // The user explicitly said to remember a standing rule; capture it
                 // deterministically instead of asking the model arm, which scored an
                 // explicit "记住：以后…" preference at p=0.05 in shadow trial.
                 rec.insert("kind".into(), json!("preference"));
                 rec.insert("preference".into(), json!(true));
-                if memory::duplicate_of(&lessons, &user_text).is_some() {
+                rec.insert("source".into(), json!("explicit-rule"));
+                if let Some(existing) = &duplicate {
                     outcome = "duplicate";
                     reason = "already-stored";
+                    rec.insert("lesson_id".into(), json!(existing.id));
+                    rec.insert("confidence_before".into(), json!(existing.confidence));
+                    rec.insert(
+                        "confidence_after".into(),
+                        json!(memory::clamp_confidence(
+                            existing.confidence + memory::CONFIDENCE_STEP_UP
+                        )),
+                    );
+                    rec.insert("would_reinforce".into(), json!(true));
+                    if capture_mode == judge::Mode::Active {
+                        let mut updated = existing.clone();
+                        updated.reinforce();
+                        if store.append(&updated).is_ok() {
+                            rec.insert("reinforced".into(), json!(true));
+                        }
+                    }
                 } else if capture_mode == judge::Mode::Active {
-                    let lesson = memory::new_lesson(&user_text, &cwd);
+                    let lesson = memory::new_lesson_with_source(&user_text, &cwd, "explicit-rule");
+                    rec.insert("confidence".into(), json!(lesson.confidence));
                     match store.append(&lesson) {
                         Ok(()) => {
                             outcome = "applied";
@@ -4715,6 +4762,7 @@ impl Agent {
                 } else {
                     outcome = "would-capture";
                     reason = "explicit-standing-rule";
+                    rec.insert("confidence".into(), json!(memory::CONFIDENCE_DEFAULT));
                 }
             } else if model_arm {
                 let state = json!({
@@ -4756,11 +4804,30 @@ impl Agent {
                         };
                         if let Some(kind) = kind {
                             rec.insert("kind".into(), json!(kind));
-                            if memory::duplicate_of(&lessons, &user_text).is_some() {
+                            rec.insert("source".into(), json!("judge"));
+                            if let Some(existing) = &duplicate {
                                 outcome = "duplicate";
                                 reason = "already-stored";
+                                rec.insert("lesson_id".into(), json!(existing.id));
+                                rec.insert("confidence_before".into(), json!(existing.confidence));
+                                rec.insert(
+                                    "confidence_after".into(),
+                                    json!(memory::clamp_confidence(
+                                        existing.confidence + memory::CONFIDENCE_STEP_UP
+                                    )),
+                                );
+                                rec.insert("would_reinforce".into(), json!(true));
+                                if capture_mode == judge::Mode::Active {
+                                    let mut updated = existing.clone();
+                                    updated.reinforce();
+                                    if store.append(&updated).is_ok() {
+                                        rec.insert("reinforced".into(), json!(true));
+                                    }
+                                }
                             } else if capture_mode == judge::Mode::Active {
-                                let lesson = memory::new_lesson(&user_text, &cwd);
+                                let lesson =
+                                    memory::new_lesson_with_source(&user_text, &cwd, "judge");
+                                rec.insert("confidence".into(), json!(lesson.confidence));
                                 match store.append(&lesson) {
                                     Ok(()) => {
                                         outcome = "applied";
@@ -4778,6 +4845,7 @@ impl Agent {
                             } else {
                                 outcome = "would-capture";
                                 reason = "model-judge";
+                                rec.insert("confidence".into(), json!(memory::CONFIDENCE_DEFAULT));
                             }
                         } else {
                             reason = if v_corr == judge::Verdict::Unsure
@@ -4877,6 +4945,22 @@ impl Agent {
                             .collect();
                         rec.insert("candidates".into(), json!(candidates.len()));
                         rec.insert("selected".into(), json!(selected_ids));
+                        let low_confidence: Vec<String> = selected
+                            .iter()
+                            .filter(|l| l.confidence < memory::CONFIDENCE_INJECT_THRESHOLD)
+                            .map(|l| l.id.clone())
+                            .collect();
+                        if !low_confidence.is_empty() {
+                            // Shadow threshold: ledger only, injection unchanged.
+                            rec.insert("would_skip_low_confidence".into(), json!(low_confidence));
+                        }
+                        rec.insert(
+                            "selected_confidence".into(),
+                            json!(selected
+                                .iter()
+                                .map(|l| (l.id.clone(), json!(l.confidence)))
+                                .collect::<Map<String, Value>>()),
+                        );
                         rec.insert("probability".into(), Value::Object(probs));
                         rec.insert("verdict".into(), Value::Object(verdicts));
                         rec.insert("lessons".into(), Value::Array(selected_lessons));
@@ -4892,6 +4976,7 @@ impl Agent {
                                 let mut updated = lesson.clone();
                                 updated.recalled += 1;
                                 updated.updated = memory::now();
+                                updated.last_seen = updated.updated;
                                 let _ = store.append(&updated);
                             }
                             let lines: Vec<String> = selected
@@ -5007,6 +5092,22 @@ impl Agent {
                 }
                 rec.insert("applied_ids".into(), json!(applied_ids));
                 rec.insert("not_applied_ids".into(), json!(not_applied_ids));
+                if !not_applied_ids.is_empty() {
+                    rec.insert("would_penalize".into(), json!(not_applied_ids));
+                    rec.insert(
+                        "confidence_after".into(),
+                        json!(recalled
+                            .iter()
+                            .filter(|l| not_applied_ids.contains(&l.id))
+                            .map(|l| (
+                                l.id.clone(),
+                                json!(memory::clamp_confidence(
+                                    l.confidence - memory::CONFIDENCE_STEP_DOWN
+                                ))
+                            ))
+                            .collect::<Map<String, Value>>()),
+                    );
+                }
                 rec.insert("probability".into(), Value::Object(probs));
                 rec.insert("verdict".into(), Value::Object(verdicts));
                 if mode == judge::Mode::Active {
@@ -5018,6 +5119,9 @@ impl Agent {
                         let mut updated = snapshot.clone();
                         if applied_ids.contains(&original.id) {
                             updated.applied += 1;
+                        }
+                        if not_applied_ids.contains(&original.id) {
+                            updated.penalize();
                         }
                         if settings.retire_after > 0
                             && updated.status == "active"

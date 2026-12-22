@@ -25,8 +25,8 @@ use serde_json::{json, Map, Value};
 
 use crate::agent::{self, Agent};
 use crate::{
-    acp, acp_mcp, auth, connections, copilot, export, hooks, judge, mcp, providers, safepath, scan,
-    session, stats, style, ui, usercommands,
+    acp, acp_mcp, auth, connections, copilot, export, hooks, judge, mcp, memory, providers,
+    safepath, scan, session, stats, style, ui, usercommands,
 };
 
 pub const DIST: &str = "freehand-ai"; // the distribution name; the command and the package are called freehand
@@ -1362,7 +1362,7 @@ fn build_parser() -> Parser {
             vec![Pos {
                 dest: "id",
                 metavar: "id",
-                help: "session ID (a unique prefix; default: every session)",
+                help: "session ID (a unique prefix; default: every session), or 'lessons' to list stored memory lessons",
                 choices: &[],
                 nargs: Nargs::Optional,
                 default: Value::Null,
@@ -4411,6 +4411,9 @@ fn which_names(name: &str) -> Vec<String> {
 /// ledgers (`<session>/log/judge.jsonl`) so shadow data can be reviewed before
 /// a decision is switched to active.
 fn cmd_judge(ns: &Namespace) -> i32 {
+    if ns_str(ns, "id") == Some("lessons") {
+        return cmd_judge_lessons(ns);
+    }
     let days = ns_f64(ns, "days");
     let cutoff = if days > 0.0 {
         SystemTime::now()
@@ -4538,6 +4541,51 @@ fn cmd_scan(ns: &Namespace) -> i32 {
 }
 
 /// Offline environment and security self-check: zero API calls, zero cost.
+/// `freehand judge lessons [--json]`: the stored memory lessons with their Instincts
+/// fields (confidence, scope, project), read-only.
+fn cmd_judge_lessons(ns: &Namespace) -> i32 {
+    let settings = memory::settings(session::load_settings().get("memory"));
+    let path = settings.path.clone().unwrap_or_else(memory::default_path);
+    let lessons = memory::Store::new(path.clone()).read();
+    if ns_bool(ns, "json") {
+        println!(
+            "{}",
+            json!({
+                "path": path.to_string_lossy(),
+                "lessons": lessons.iter().map(|l| l.to_value()).collect::<Vec<_>>(),
+            })
+        );
+        return 0;
+    }
+    if lessons.is_empty() {
+        println!(
+            "No memory lessons stored yet ({} does not exist or is empty; capture is shadow or off).",
+            path.display()
+        );
+        return 0;
+    }
+    println!("Memory lessons: {} ({})", lessons.len(), path.display());
+    for lesson in &lessons {
+        let project = if lesson.project_id.is_empty() {
+            "-".to_string()
+        } else {
+            lesson.project_id.chars().take(8).collect()
+        };
+        println!(
+            "{}  conf {:.2}  {}/{}  recalled {} applied {}  {}  {}",
+            lesson.id,
+            lesson.confidence,
+            lesson.scope,
+            project,
+            lesson.recalled,
+            lesson.applied,
+            lesson.status,
+            memory::flatten(&lesson.trigger, 80),
+        );
+    }
+    0
+}
+
 fn cmd_doctor(_ns: &Namespace) -> i32 {
     let mut ok = true;
     let row = |passed: Option<bool>, label: &str, detail: &str, ok: &mut bool| {
