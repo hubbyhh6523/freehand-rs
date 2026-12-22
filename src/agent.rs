@@ -845,7 +845,7 @@ fn write_json_string_py(s: &str, ensure_ascii: bool, out: &mut String) {
 }
 
 pub fn read_json(path: &Path, default: Value) -> Value {
-    match std::fs::read_to_string(path) {
+    match crate::osutil::read_text(path) {
         Ok(text) => serde_json::from_str(&text).unwrap_or(default),
         Err(_) => default,
     }
@@ -860,7 +860,7 @@ pub fn write_json(path: &Path, data: &Value) -> std::io::Result<Vec<u8>> {
             .unwrap_or_default()
     ));
     std::fs::write(&tmp, &raw)?;
-    std::fs::rename(&tmp, path)?;
+    crate::osutil::replace(&tmp, path)?;
     Ok(raw)
 }
 
@@ -879,7 +879,7 @@ pub fn write_transcript_json(path: &Path, items: &[Value]) -> std::io::Result<Ve
             .unwrap_or_default()
     ));
     std::fs::write(&tmp, &raw)?;
-    std::fs::rename(&tmp, path)?;
+    crate::osutil::replace(&tmp, path)?;
     Ok(raw)
 }
 
@@ -2254,24 +2254,12 @@ fn on_stream_shared(shared: &Shared, kind: &str, data: &Value) {
 }
 
 fn kill_group(pid: i32) {
-    #[cfg(unix)]
-    unsafe {
-        libc::killpg(pid, libc::SIGKILL);
+    if pid <= 0 {
+        return;
     }
-    #[cfg(windows)]
-    {
-        use std::process::{Command, Stdio};
-        // `/T` kills the child and every process it spawned; killing only cmd.exe can
-        // leave the actual command running with the output file held open.
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(any(unix, windows)))]
-    let _ = pid;
+    // `/T` on Windows kills the child and every process it spawned; killing only
+    // cmd.exe can leave the actual command running with the output file held open.
+    crate::osutil::kill_tree_pid(pid as u32, false);
 }
 
 /// Choose the shell used by the bash tool. Unix keeps `bash -lc`; Windows defaults
@@ -2765,7 +2753,7 @@ impl Agent {
         let Some(theirs) = theirs.filter(|t| !t.is_empty() && *t != self.transcript_sha) else {
             return false;
         };
-        let raw = match std::fs::read(self.h.join("transcript.json")) {
+        let raw = match crate::osutil::read_bytes(&self.h.join("transcript.json")) {
             Ok(raw) if sha_hex(&raw) == theirs => raw,
             _ => return false,
         };
@@ -2880,7 +2868,7 @@ impl Agent {
             self.transcript_load_error = None;
             return Ok(!meta.is_empty());
         }
-        let raw = std::fs::read(&p).map_err(|e| {
+        let raw = crate::osutil::read_bytes(&p).map_err(|e| {
             let error = format!("could not read {}: {e}", p.display());
             self.transcript_load_error = Some(error.clone());
             error
@@ -2907,7 +2895,7 @@ impl Agent {
             }
             Err(exc) => {
                 let good_path = self.state_dir.join("transcript.last_good.json");
-                let recovered = std::fs::read(&good_path)
+                let recovered = crate::osutil::read_bytes(&good_path)
                     .map_err(|e| e.to_string())
                     .and_then(|good| transcript_items(&good));
                 match recovered {
@@ -5741,6 +5729,7 @@ impl Agent {
         let stdout = file.try_clone()?;
         let stderr = file.try_clone()?;
         let mut command = std::process::Command::new(&shell);
+        crate::osutil::no_window(&mut command);
         command
             .args(&shell_args)
             .arg(&cmd)
@@ -6119,7 +6108,14 @@ impl Agent {
 
     fn session_lock(&self) -> AgentResult<SessionLock> {
         let _ = std::fs::create_dir_all(&self.state_dir);
-        SessionLock::acquire(&self.state_dir.join("session.lock"), &self.h)
+        // On Windows the lock lives under home/locks (the session folder is moved to
+        // the trash under its lock, and Windows cannot move a folder with an open file
+        // in it); elsewhere it is .state/session.lock, as it has always been.
+        let path = crate::osutil::session_lock_path(&self.h, &auth::home());
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        SessionLock::acquire(&path, &self.h)
     }
 
     // ---- loop ---------------------------------------------------------------------------------------------------- //
@@ -7315,35 +7311,30 @@ impl SessionLock {
             .create(true)
             .append(true)
             .open(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc != 0 {
-                let name = root
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                return Err(AgentError::SessionBusy(format!(
-                    "session {name} is already running in another Freehand process"
-                )));
+        if crate::osutil::can_lock() {
+            match crate::osutil::lock_file(&file, true, false) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    let name = root
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    return Err(AgentError::SessionBusy(format!(
+                        "session {name} is already running in another Freehand process"
+                    )));
+                }
+                Err(err) => return Err(err.into()),
             }
         }
-        #[cfg(not(unix))]
-        let _ = root;
         Ok(Self { file })
     }
 }
 
 impl Drop for SessionLock {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            unsafe {
-                libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-            }
-        }
+        // Explicitly, not just by closing: a duplicate fd (a forked child) would
+        // otherwise keep a flock held.
+        crate::osutil::unlock_file(&self.file);
     }
 }
 

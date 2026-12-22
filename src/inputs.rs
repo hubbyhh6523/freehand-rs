@@ -364,7 +364,7 @@ impl FileIndex {
             } else {
                 format!("{rel}/{name}")
             };
-            let is_symlink = entry.file_type().map(|t| t.is_symlink()).unwrap_or(false);
+            let is_symlink = crate::osutil::is_link(&entry.path());
             if entry.path().is_dir() {
                 if !is_symlink && !SKIP_DIRS.contains(&name.as_str()) && !name.starts_with('.') {
                     subdirs.push(path);
@@ -777,7 +777,7 @@ pub fn find_images(
 }
 
 /// The image on the clipboard as PNG bytes, or None. macOS reads it with osascript (PNG, or TIFF
-/// converted with sips); Linux with wl-paste on Wayland or xclip on X11.
+/// converted with sips); Linux with wl-paste on Wayland or xclip on X11; Windows with PowerShell.
 #[cfg(target_os = "macos")]
 pub fn clipboard_image() -> Option<Vec<u8>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -824,7 +824,35 @@ fn clipboard_image_macos(tmp: &Path) -> Option<Vec<u8>> {
     None
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn clipboard_image() -> Option<Vec<u8>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let tmp = std::env::temp_dir().join(format!(
+        "freehand-clipboard-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&tmp).ok()?;
+    let path = tmp.join("clip.png");
+    // The path goes in by the environment: no quoting of a profile folder's name inside the script.
+    let script = "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; \
+                  $image = [System.Windows.Forms.Clipboard]::GetImage(); \
+                  if ($image) { $image.Save($env:FREEHAND_CLIP_PNG, \
+                  [System.Drawing.Imaging.ImageFormat]::Png) }";
+    let mut command = Command::new("powershell");
+    command
+        .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+        .env("FREEHAND_CLIP_PNG", &path);
+    crate::osutil::no_window(&mut command);
+    let result = run_capture(&mut command, Duration::from_secs(15))
+        .and_then(|_| std::fs::read(&path).ok())
+        .filter(|data| !data.is_empty());
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn clipboard_image() -> Option<Vec<u8>> {
     if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
         && which("wl-paste").is_some()
@@ -898,6 +926,7 @@ pub struct ShellProcess {
     pid: u32,
     child: Arc<Mutex<Option<Child>>>,
     code: Arc<Mutex<Option<i32>>>,
+    stopped_by_person: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ShellProcess {
@@ -955,6 +984,7 @@ pub fn run_shell(
     cmd.args(["-lc", command])
         .current_dir(cwd)
         .stdin(Stdio::null());
+    crate::osutil::no_window(&mut cmd);
 
     #[cfg(unix)]
     let (child, mut reader, stderr_thread) = {
@@ -1010,6 +1040,7 @@ pub fn run_shell(
         pid: child.id(),
         child: Arc::new(Mutex::new(Some(child))),
         code: Arc::new(Mutex::new(None)),
+        stopped_by_person: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     if let Some(started) = started {
         started(proc.clone());
@@ -1061,33 +1092,39 @@ pub fn shown_so_far(chunks: &[Vec<u8>], limit: usize) -> String {
 }
 
 pub fn stop_shell(proc: &ShellProcess) {
-    #[cfg(unix)]
-    {
-        let pid = proc.pid as libc::pid_t;
-        // os.killpg(proc.pid, signal.SIGTERM); proc.wait(2)
-        if unsafe { libc::killpg(pid, libc::SIGTERM) } == 0 {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                if proc.try_code().is_some() {
-                    return;
-                }
-                if Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-        // OSError or TimeoutExpired: SIGKILL the group, then wait either way.
-        unsafe { libc::killpg(pid, libc::SIGKILL) };
-        proc.wait_code();
+    if proc.try_code().is_some() {
+        return;
     }
-    #[cfg(not(unix))]
-    {
-        if let Some(child) = proc.child.lock().unwrap().as_mut() {
+    // Windows ends it with exit code 1, which says nothing: see stopped().
+    proc.stopped_by_person
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // SIGTERM the group (taskkill /T /F on Windows); proc.wait(2)
+    crate::osutil::kill_tree_pid(proc.pid, true);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if proc.try_code().is_some() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // TimeoutExpired: SIGKILL the group, then wait either way.
+    crate::osutil::kill_tree_pid(proc.pid, false);
+    if let Ok(mut child) = proc.child.try_lock() {
+        if let Some(child) = child.as_mut() {
             let _ = child.kill();
         }
-        proc.wait_code();
     }
+    proc.wait_code();
+}
+
+/// Whether the person's command ended because it was stopped: a signal on POSIX,
+/// stop_shell() on Windows (where the exit code is 1 either way).
+pub fn stopped(proc: &ShellProcess) -> bool {
+    proc.stopped_by_person
+        .load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[cfg(test)]

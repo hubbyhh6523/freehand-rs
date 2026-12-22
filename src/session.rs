@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 
 use crate::agent::{base_model, default_config, Agent};
-use crate::{auth, connections, mcp, modelmetadata, providers, safepath, ui};
+use crate::{auth, connections, mcp, modelmetadata, osutil, providers, safepath, ui};
 
 pub const DEFAULT_MODEL: &str = "gpt-6.1-sol";
 pub const DEFAULT_CATALOG_URL: &str = "https://models.dev/api.json";
@@ -859,7 +859,7 @@ pub fn settings_path() -> PathBuf {
 pub fn read_settings() -> Result<Map<String, Value>, SettingsError> {
     let path = settings_path();
     let text =
-        match std::fs::read(&path) {
+        match crate::osutil::read_bytes(&path) {
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(text) => text,
                 Err(exc) => {
@@ -1051,21 +1051,9 @@ fn settings_lock() -> std::io::Result<SettingsLock> {
         .create(true)
         .append(true)
         .open(home.join("config.lock"))?;
-    flock_exclusive(&file);
+    let _ = osutil::lock_file(&file, true, true);
     Ok(SettingsLock { _file: file })
 }
-
-#[cfg(unix)]
-fn flock_exclusive(file: &std::fs::File) {
-    use std::os::unix::io::AsRawFd as _;
-    // SAFETY: flock on a live fd; LOCK_EX blocks until held, as fcntl.flock does. Closing the
-    // file (dropping the guard) releases it, as leaving the Python `with` does.
-    unsafe {
-        libc::flock(file.as_raw_fd(), libc::LOCK_EX);
-    }
-}
-#[cfg(not(unix))]
-fn flock_exclusive(_file: &std::fs::File) {}
 
 pub fn _atomic_write_json(path: &Path, data: &Value) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -1081,7 +1069,7 @@ pub fn _atomic_write_json(path: &Path, data: &Value) -> std::io::Result<()> {
         &uuid_hex()[..6]
     ));
     std::fs::write(&tmp, format!("{}\n", json_dumps(data, true, false)))?;
-    std::fs::rename(&tmp, path)
+    osutil::replace(&tmp, path)
 }
 
 /// `with session._settings_lock(): settings = read_settings(); ...; write_settings(settings)`
@@ -1631,7 +1619,7 @@ pub fn models_cache() -> Map<String, Value> {
             }
         }
     }
-    let map = match std::fs::read_to_string(&path)
+    let map = match crate::osutil::read_text(&path)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
     {
@@ -2432,14 +2420,14 @@ pub fn info(d: &Path) -> Map<String, Value> {
 }
 
 fn info_uncached(d: &Path) -> Map<String, Value> {
-    let mut data = match std::fs::read_to_string(d.join("session.json"))
+    let mut data = match crate::osutil::read_text(&d.join("session.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
     {
         Some(Value::Object(map)) => map,
         _ => return Map::new(),
     };
-    let meta = match std::fs::read_to_string(d.join(".state").join("meta.json"))
+    let meta = match crate::osutil::read_text(&d.join(".state").join("meta.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
     {
@@ -2754,7 +2742,7 @@ pub(crate) fn ensure_items(agent: &mut Agent) {
 
 /// Read transcript.json whether wrapped in {"items": [...]} or edited as a bare list.
 fn transcript_items(d: &Path) -> Vec<Map<String, Value>> {
-    let Ok(text) = std::fs::read_to_string(d.join("transcript.json")) else {
+    let Ok(text) = crate::osutil::read_text(&d.join("transcript.json")) else {
         return Vec::new();
     };
     let Ok(data) = serde_json::from_str::<Value>(&text) else {
@@ -3059,7 +3047,7 @@ pub fn fork(
         )
         .map_err(|e| e.to_string())?;
     }
-    let mut meta = match std::fs::read_to_string(d.join(".state").join("meta.json"))
+    let mut meta = match crate::osutil::read_text(&d.join(".state").join("meta.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
     {
@@ -3086,7 +3074,7 @@ pub fn fork(
             .map_err(|e| e.to_string())?;
     }
     let messages = messages.unwrap_or_else(|| {
-        std::fs::read_to_string(d.join("messages.json"))
+        crate::osutil::read_text(&d.join("messages.json"))
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .unwrap_or_else(|| json!([]))
@@ -3131,9 +3119,9 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
         let item = item?;
         let (src, dst) = (item.path(), to.join(item.file_name()));
         let kind = item.file_type()?;
-        if kind.is_dir() {
+        if kind.is_dir() && !osutil::is_link(&src) {
             copy_tree(&src, &dst)?;
-        } else if kind.is_symlink() {
+        } else if kind.is_symlink() || osutil::is_link(&src) {
             #[cfg(unix)]
             {
                 // Propagated, not ignored: move_path removes the source once the copy
@@ -3156,11 +3144,26 @@ pub struct SessionLock {
     _files: Vec<std::fs::File>,
 }
 
+/// The file a turn in session *d* holds locked while it runs (see osutil::session_lock_path).
+pub fn session_lock_path(d: &Path) -> PathBuf {
+    osutil::session_lock_path(d, &auth::home())
+}
+
 fn file_lock(d: &Path, name: &str, shared: bool) -> Result<std::fs::File, String> {
-    // A session that never ran has no locks yet. Create them only inside the managed
-    // session folder.
-    let lock = safepath::check_within(&sessions_dir(), &d.join(".state").join(name))
+    // Validate the session itself even when Windows keeps the locks outside the
+    // directory being moved. A session that never ran has no locks yet.
+    let mut lock = safepath::check_within(&sessions_dir(), &d.join(".state").join(name))
         .map_err(|e| e.to_string())?;
+    if osutil::WINDOWS {
+        lock = session_lock_path(d);
+        if name == "checkpoint.lock" {
+            lock = lock.with_extension("checkpoint.lock");
+        }
+        lock = safepath::check_within(&auth::home(), &lock).map_err(|e| e.to_string())?;
+        if osutil::is_link(&lock) {
+            return Err(format!("{} is a link", lock.display()));
+        }
+    }
     if let Some(parent) = lock.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -3172,7 +3175,7 @@ fn file_lock(d: &Path, name: &str, shared: bool) -> Result<std::fs::File, String
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let file = options.open(&lock).map_err(|e| e.to_string())?;
-    if !flock_try(&file, shared) {
+    if osutil::lock_file(&file, !shared, false).is_err() {
         return Err(if name == "checkpoint.lock" {
             "A file checkpoint or deletion is in progress. Try again shortly.".to_string()
         } else {
@@ -3207,18 +3210,6 @@ pub fn locked(d: &Path) -> Result<SessionLock, String> {
 pub fn trash(d: &Path) -> Result<PathBuf, String> {
     let _guard = locked(d)?;
     move_to_trash(d)
-}
-
-#[cfg(unix)]
-fn flock_try(file: &std::fs::File, shared: bool) -> bool {
-    use std::os::unix::io::AsRawFd as _;
-    // SAFETY: flock on a live fd; LOCK_NB makes a held lock an error, as BlockingIOError was.
-    let operation = if shared { libc::LOCK_SH } else { libc::LOCK_EX };
-    unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) == 0 }
-}
-#[cfg(not(unix))]
-fn flock_try(_file: &std::fs::File, _shared: bool) -> bool {
-    true
 }
 
 fn move_to_trash(d: &Path) -> Result<PathBuf, String> {
@@ -3257,7 +3248,7 @@ fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
 
 pub fn set_title(d: &Path, title: &str) -> Result<(), String> {
     let path = d.join("session.json");
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let text = crate::osutil::read_text(&path).map_err(|e| e.to_string())?;
     let mut data: Map<String, Value> = match serde_json::from_str::<Value>(&text) {
         Ok(Value::Object(map)) => map,
         Ok(_) => return Err("session.json is not a JSON object".to_string()),
@@ -3285,7 +3276,7 @@ pub fn auto_titles() -> bool {
 /// are not in the session's cost. (Async: the model call.)
 pub async fn auto_title(d: &Path) -> Option<String> {
     let titled = |d: &Path| -> bool {
-        std::fs::read_to_string(d.join("session.json"))
+        crate::osutil::read_text(&d.join("session.json"))
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .is_some_and(|data| truthy(data.get("title")))
@@ -3310,7 +3301,7 @@ pub async fn auto_title(d: &Path) -> Option<String> {
     if asked.is_empty() {
         return None;
     }
-    let mut cfg = match std::fs::read_to_string(d.join("config.json"))
+    let mut cfg = match crate::osutil::read_text(&d.join("config.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
     {
@@ -3454,7 +3445,7 @@ pub fn export_markdown(d: &Path, max_output_lines: usize) -> String {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let cfg = match std::fs::read_to_string(d.join("config.json"))
+    let cfg = match crate::osutil::read_text(&d.join("config.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
     {

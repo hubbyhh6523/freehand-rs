@@ -809,15 +809,8 @@ fn settings_lock() -> std::io::Result<SettingsLock> {
         .create(true)
         .append(true)
         .open(home.join("config.lock"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd as _;
-        // SAFETY: flock on a live fd; LOCK_EX blocks until held, as fcntl.flock does. Closing the
-        // file (dropping the guard) releases it, as leaving the Python `with` does.
-        unsafe {
-            libc::flock(file.as_raw_fd(), libc::LOCK_EX);
-        }
-    }
+    // Closing the file (dropping the guard) releases it, as leaving the Python `with` does.
+    let _ = crate::osutil::lock_file(&file, true, true);
     Ok(SettingsLock { _file: file })
 }
 

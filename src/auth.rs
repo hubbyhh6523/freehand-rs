@@ -26,8 +26,8 @@
 //!   `ValueError`/`OSError`; malformed field types are treated as absent rather than raising
 //!   `TypeError`/`KeyError`. I/O failures Python raised as `OSError` surface as
 //!   [`AuthError::Other`] (or `io::Result` where the signature says so).
-//! - The refresh lock is `flock` on Unix, as in Python; on Windows Python does not serialize
-//!   across processes and neither does this port.
+//! - The refresh lock is `flock` on Unix and LockFileEx on Windows (upstream e0e19cf),
+//!   serializing refreshes across processes on both.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -566,30 +566,23 @@ fn write_json_string(text: &str, out: &mut String) {
     out.push('"');
 }
 
-/// The cross-process refresh lock (`auth.lock`, flocked on Unix): refresh tokens rotate, and
-/// a race invalidates one of them. Dropping releases it.
+/// The cross-process refresh lock (`auth.lock`, flocked on Unix, LockFileEx'd on
+/// Windows): refresh tokens rotate, and a race invalidates one of them. Dropping
+/// releases it.
 struct FileLock {
     #[allow(dead_code)]
     file: std::fs::File,
 }
 
-#[cfg(unix)]
 fn flock(file: &std::fs::File, exclusive: bool) {
-    use std::os::unix::io::AsRawFd as _;
-    let op = if exclusive {
-        libc::LOCK_EX
-    } else {
-        libc::LOCK_UN
-    };
     // Blocking, as Python's flock(LOCK_EX) is; a failure leaves the refresh unserialized,
     // which Python would have raised on — there is nothing better to do with it here.
-    unsafe {
-        libc::flock(file.as_raw_fd(), op);
+    if exclusive {
+        let _ = crate::osutil::lock_file(file, true, true);
+    } else {
+        crate::osutil::unlock_file(file);
     }
 }
-
-#[cfg(not(unix))]
-fn flock(_file: &std::fs::File, _exclusive: bool) {}
 
 impl Drop for FileLock {
     fn drop(&mut self) {
@@ -615,7 +608,7 @@ impl Store {
     /// The stored data, with `"active"` and `"accounts"` defaulted in. A missing file is the
     /// empty default; so is a corrupt one (Python raises there — see the module docs).
     pub fn load(&self) -> Map<String, Value> {
-        let mut data = std::fs::read_to_string(&self.path)
+        let mut data = crate::osutil::read_text(&self.path)
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .and_then(|v| match v {
@@ -653,7 +646,7 @@ impl Store {
                 file.write_all(text.as_bytes())?;
                 file.sync_all()?;
             }
-            std::fs::rename(&tmp, path)?;
+            crate::osutil::replace(&tmp, path)?;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         }
         #[cfg(not(unix))]
@@ -669,7 +662,7 @@ impl Store {
                 file.write_all(text.as_bytes())?;
                 file.sync_all()?;
             }
-            std::fs::rename(&tmp, path)
+            crate::osutil::replace(&tmp, path)
         }
     }
 
@@ -684,7 +677,7 @@ impl Store {
     /// Opaque, stable, per-install ID (urn:uuid form), created once before the first sign-in.
     pub fn host_id(&self) -> std::io::Result<String> {
         let path = self.root.join("host_id");
-        if let Ok(value) = std::fs::read_to_string(&path) {
+        if let Ok(value) = crate::osutil::read_text(&path) {
             let value = value.trim();
             if value.starts_with("urn:uuid:") {
                 return Ok(value.to_string());

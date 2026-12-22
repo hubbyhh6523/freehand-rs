@@ -986,26 +986,20 @@ impl Inner {
     /// is reason to (see watch), since the other process could not take the lock in the
     /// moment this one holds it.
     fn locked_elsewhere(&self) -> bool {
-        if self.state().busy {
+        if self.state().busy || !crate::osutil::can_lock() {
             return false;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let path = self.dir.join(".state").join("session.lock");
-            let Ok(file) = std::fs::File::open(&path) else {
-                return false;
-            };
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
-                return true;
-            }
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-            false
+        let Ok(file) = std::fs::File::open(session::session_lock_path(&self.dir)) else {
+            return false;
+        };
+        if matches!(
+            crate::osutil::lock_file(&file, false, false),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock
+        ) {
+            return true;
         }
-        #[cfg(not(unix))]
-        {
-            false
-        }
+        crate::osutil::unlock_file(&file);
+        false
     }
 
     fn mine(&self) {
@@ -1020,7 +1014,7 @@ impl Inner {
             return;
         }
         let path = self.dir.join(".state").join("workbench.json");
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(text) = crate::osutil::read_text(&path) {
             if let Ok(Value::Object(mut marker)) = serde_json::from_str::<Value>(&text) {
                 marker.shift_remove("turn_id");
                 let _ = session::_atomic_write_json(&path, &Value::Object(marker));
@@ -1053,7 +1047,7 @@ impl Inner {
         // contended read falls back to the file the agent loaded.
         match self.agent.try_lock() {
             Ok(agent) => agent.cfg.clone(),
-            Err(_) => std::fs::read_to_string(self.dir.join("config.json"))
+            Err(_) => crate::osutil::read_text(&self.dir.join("config.json"))
                 .ok()
                 .and_then(|text| serde_json::from_str::<Value>(&text).ok())
                 .and_then(|v| v.as_object().cloned())
@@ -1333,7 +1327,7 @@ impl Inner {
     }
 
     fn messages(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.dir.join("messages.json"))
+        crate::osutil::read_text(&self.dir.join("messages.json"))
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .and_then(|v| v.as_array().cloned())
@@ -1429,7 +1423,7 @@ impl Controller {
         let snaps = Snapshots::new(session_dir, &workdir);
         let shared = Arc::clone(&agent.shared);
         let marker: Map<String, Value> =
-            std::fs::read_to_string(session_dir.join(".state").join("workbench.json"))
+            crate::osutil::read_text(&session_dir.join(".state").join("workbench.json"))
                 .ok()
                 .and_then(|text| serde_json::from_str::<Value>(&text).ok())
                 .and_then(|v| v.as_object().cloned())
@@ -1964,7 +1958,7 @@ impl Inner {
     fn agent_meta(&self) -> Map<String, Value> {
         match self.agent.try_lock() {
             Ok(agent) => agent.meta.clone(),
-            Err(_) => std::fs::read_to_string(self.dir.join(".state").join("meta.json"))
+            Err(_) => crate::osutil::read_text(&self.dir.join(".state").join("meta.json"))
                 .ok()
                 .and_then(|text| serde_json::from_str::<Value>(&text).ok())
                 .and_then(|v| v.as_object().cloned())
@@ -2257,7 +2251,7 @@ impl Inner {
             }
             changes.extend(session::model_changes(&cfg, &model));
         }
-        let mut cfg: Map<String, Value> = std::fs::read_to_string(self.dir.join("config.json"))
+        let mut cfg: Map<String, Value> = crate::osutil::read_text(&self.dir.join("config.json"))
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .and_then(|v| v.as_object().cloned())
@@ -2639,10 +2633,10 @@ impl Controller {
             let mut state = inner.state();
             let box_ = state.shell_proc.take().unwrap_or_default();
             state.shell_cancel = None;
-            !box_.is_empty()
+            box_.iter().any(inputs::stopped)
         };
         let (rc, mut output) = result.map_err(|e| ControlError::new(e.to_string()))?;
-        if stopped && rc < 0 {
+        if stopped && (rc < 0 || crate::osutil::WINDOWS) {
             output.push_str("\n[stopped]");
         }
         let mut share = share;
@@ -3203,7 +3197,7 @@ fn copy_tree(source: &Path, target: &Path) {
         for entry in entries.flatten() {
             let from = entry.path();
             let to = target.join(entry.file_name());
-            if from.is_dir() && !from.is_symlink() {
+            if from.is_dir() && !crate::osutil::is_link(&from) {
                 copy_tree(&from, &to);
             } else {
                 let _ = std::fs::copy(&from, &to);
@@ -4338,7 +4332,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn locked_elsewhere_sees_another_processs_lock() {
         let root = temp_root("lock");
@@ -4346,20 +4340,17 @@ mod tests {
         let directory = session::create(Some(&root), true, None, true, None, false).unwrap();
         let ctl = Controller::new(&directory, &root).unwrap();
         assert!(!ctl.locked_elsewhere());
-        let lock_path = directory.join(".state").join("session.lock");
+        let lock_path = session::session_lock_path(&directory);
         std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
         let file = std::fs::OpenOptions::new()
             .create(true)
-            .append(true)
+            .read(true)
+            .write(true)
             .open(&lock_path)
             .unwrap();
-        use std::os::unix::io::AsRawFd;
-        assert_eq!(
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0
-        );
+        crate::osutil::lock_file(&file, true, false).unwrap();
         assert!(ctl.locked_elsewhere());
-        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        crate::osutil::unlock_file(&file);
         assert!(!ctl.locked_elsewhere());
         ctl.set_closed();
     }

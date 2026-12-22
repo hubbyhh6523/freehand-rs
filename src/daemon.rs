@@ -72,7 +72,7 @@ pub fn read_state() -> Option<Map<String, Value>> {
 }
 
 fn read_state_at(path: &Path) -> Option<Map<String, Value>> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = crate::osutil::read_text(path).ok()?;
     let state: Value = serde_json::from_str(&text).ok()?;
     match state {
         Value::Object(map)
@@ -298,8 +298,8 @@ struct EnsureDeps<'a> {
 }
 
 /// The cross-process lock around [`ensure_with`]'s check-and-spawn (`web.lock`, flocked on
-/// Unix as auth.rs/connections.rs flock theirs; on Windows it does not serialize across
-/// processes, as theirs do not). Dropping releases it.
+/// Unix and LockFileEx'd on Windows, as auth.rs/connections.rs lock theirs). Dropping
+/// releases it.
 struct EnsureLock {
     _file: std::fs::File,
 }
@@ -316,22 +316,10 @@ fn acquire_ensure_lock(path: &Path) -> Result<EnsureLock, DaemonError> {
         .create(true)
         .append(true)
         .open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd as _;
-        // SAFETY: flock on a live fd; LOCK_EX blocks until held, as fcntl.flock does.
-        // Closing the file (dropping the guard) releases it. A failure leaves the start
-        // unserialized, as in auth.rs/connections.rs; EINTR is retried so a signal does
-        // not silently drop the lock.
-        loop {
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                break;
-            }
-            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                break;
-            }
-        }
-    }
+    // Blocking exclusive, as fcntl.flock(LOCK_EX) is; closing the file (dropping the
+    // guard) releases it. A failure leaves the start unserialized, as in
+    // auth.rs/connections.rs.
+    let _ = crate::osutil::lock_file(&file, true, true);
     Ok(EnsureLock { _file: file })
 }
 
@@ -433,7 +421,7 @@ fn spawn_daemon(cwd: &Path) -> Result<(), DaemonError> {
     let log_path = home.join("web.log");
     if let Ok(meta) = std::fs::metadata(&log_path) {
         if meta.len() > 5_000_000 {
-            let _ = std::fs::rename(&log_path, home.join("web.log.1"));
+            let _ = crate::osutil::replace(&log_path, &home.join("web.log.1"));
         }
     }
     let log = open_private_append(&log_path)?;
@@ -459,7 +447,7 @@ fn spawn_daemon(cwd: &Path) -> Result<(), DaemonError> {
             });
         }
     }
-    command.spawn()?;
+    crate::osutil::spawn_detached(&mut command)?;
     Ok(())
 }
 
@@ -585,15 +573,44 @@ fn serve_at(home: &Path, server: Arc<dyn BackgroundServer>, idle: f64) -> Result
     server.interrupt_all();
     server.join_workers(15.0);
     server.close();
-    if let Some(current) = read_state_at(&path) {
-        if current.get("pid").and_then(Value::as_u64) == Some(u64::from(std::process::id())) {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
+    remove_own_state(&path);
     if let Some(watcher) = watcher {
         let _ = watcher.join();
     }
     Ok(0)
+}
+
+/// Take our own web.json down. On Windows an open handle can leave a deleted name
+/// inaccessible, so the published name is retired by rename before unlinking; if a
+/// reader blocked the rename, ownership is rechecked before trying again.
+fn remove_own_state(path: &Path) {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    for attempt in 0..40 {
+        let Some(current) = read_state_at(path) else {
+            return;
+        };
+        if current.get("pid").and_then(Value::as_u64) != Some(u64::from(std::process::id())) {
+            return;
+        }
+        if !crate::osutil::WINDOWS {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        match std::fs::rename(path, &tmp) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&tmp);
+                return;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 39 =>
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return,
+        }
+    }
 }
 
 fn write_state(path: &Path, state: &Map<String, Value>) -> Result<(), DaemonError> {
@@ -607,7 +624,7 @@ fn write_state(path: &Path, state: &Map<String, Value>) -> Result<(), DaemonErro
         file.write_all(serde_json::to_string(state).unwrap_or_default().as_bytes())?;
         file.sync_all()?;
     }
-    std::fs::rename(&tmp, path)?;
+    crate::osutil::replace(&tmp, path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -943,9 +960,8 @@ mod tests {
         assert!(err.to_string().contains("web.log"));
     }
 
-    // flock is the mechanism; on Windows the lock is a no-op (as auth.rs's is), so two
-    // starters there can still both spawn.
-    #[cfg(unix)]
+    // flock/LockFileEx is the mechanism (osutil::lock_file).
+    #[cfg(any(unix, windows))]
     #[test]
     fn concurrent_ensures_spawn_only_one_server() {
         // Nothing running at first; spawn publishes the new server's state after a pause

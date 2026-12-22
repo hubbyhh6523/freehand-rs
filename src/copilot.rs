@@ -163,7 +163,7 @@ pub fn cached_status() -> Map<String, Value> {
 }
 
 fn cached_status_at(home: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(home.join("copilot-status.json"))
+    crate::osutil::read_text(&home.join("copilot-status.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|v| match v {
@@ -192,7 +192,7 @@ fn remember_at(home: &Path, status: &Value) {
         std::thread::current().id()
     ));
     if std::fs::write(&temp, data.to_string()).is_ok() {
-        let _ = std::fs::rename(&temp, &path);
+        let _ = crate::osutil::replace(&temp, &path);
     }
     let _ = std::fs::remove_file(&temp);
 }
@@ -380,6 +380,7 @@ impl Bridge {
             .split_first()
             .expect("bridge command is not empty");
         let mut cmd = Command::new(program);
+        crate::osutil::no_window(&mut cmd);
         cmd.args(args)
             .env_clear()
             .envs(env)
@@ -609,14 +610,7 @@ fn close_locked(inner: &mut Inner) {
     inner.events = None;
     inner.events_tx = None;
     if proc.try_wait().ok().flatten().is_none() {
-        #[cfg(unix)]
-        unsafe {
-            libc::killpg(proc.id() as i32, libc::SIGKILL);
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = proc.kill();
-        }
+        crate::osutil::kill_tree(&mut proc, false);
         // wait(timeout=5) in Python; then the pipes close with the handle.
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {

@@ -327,7 +327,7 @@ fn store(home: &Path, data: &[u8]) -> Result<String, String> {
                 .unwrap_or(0)
         ));
         let write = std::fs::write(&tmp, data)
-            .and_then(|()| std::fs::rename(&tmp, &target))
+            .and_then(|()| crate::osutil::replace(&tmp, &target))
             .map_err(|e| io_reason(&e));
         let _ = std::fs::remove_file(&tmp);
         write?;

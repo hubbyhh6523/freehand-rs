@@ -611,13 +611,7 @@ struct Lease(std::fs::File);
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            unsafe {
-                libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-            }
-        }
+        crate::osutil::unlock_file(&self.0);
     }
 }
 
@@ -765,14 +759,10 @@ impl Broker {
             .create(true)
             .open(state.join("acp.lock"))
             .map_err(|e| BrokerError::Other(e.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                return Err(BrokerError::Value(
-                    "This session is already connected to another ACP client.".into(),
-                ));
-            }
+        if crate::osutil::lock_file(&lease, true, false).is_err() {
+            return Err(BrokerError::Value(
+                "This session is already connected to another ACP client.".into(),
+            ));
         }
         let lease = Lease(lease);
         let slots: HashMap<String, Arc<Slot>> = specs
