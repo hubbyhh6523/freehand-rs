@@ -5293,7 +5293,7 @@ pub fn request_key_with(
     env_name: Option<&str>,
     env_value: Option<String>,
     auth_path: Option<&std::path::Path>,
-) -> Result<Option<String>, AuthError> {
+) -> std::result::Result<Option<String>, AuthError> {
     let key = api_key_with(env_name, env_value, auth_path);
     // HTTP header errors can include the entire value. Reject a malformed selected key
     // before handing it to the transport, naming only the variable, never the value.
@@ -5314,7 +5314,7 @@ pub fn request_key_with(
 /// after trimming, non-ASCII, or holding unprintable characters such as an inner space)
 /// is a NeedLogin naming the variable. Validate only the selected key, not unrelated
 /// settings checked while choosing a sign-in.
-pub fn request_key(env_name: Option<&str>) -> Result<Option<String>, AuthError> {
+pub fn request_key(env_name: Option<&str>) -> std::result::Result<Option<String>, AuthError> {
     let env_value = env_name.and_then(|n| std::env::var(n).ok());
     request_key_with(env_name, env_value, auth_json_path().as_deref())
 }
