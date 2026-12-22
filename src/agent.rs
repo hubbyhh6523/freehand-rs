@@ -547,11 +547,29 @@ fn py_commas(value: i64) -> String {
 }
 
 fn contains_ci(haystack: &str, needle: &str) -> bool {
+    // ASCII needles (every caller) scan bytes; no lowercase copy of a large error body.
+    if needle.is_ascii() {
+        let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+        return n.is_empty()
+            || (n.len() <= h.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)));
+    }
     haystack.to_lowercase().contains(&needle.to_lowercase())
 }
 
 /// Regex `\bneedle\b` case-insensitive, needle literal.
 fn word_ci(haystack: &str, needle: &str) -> bool {
+    if haystack.is_ascii() && needle.is_ascii() {
+        let (hay, needle) = (haystack.as_bytes(), needle.as_bytes());
+        if needle.is_empty() || needle.len() > hay.len() {
+            return false;
+        }
+        let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        return hay.windows(needle.len()).enumerate().any(|(start, w)| {
+            w.eq_ignore_ascii_case(needle)
+                && (start == 0 || !word(hay[start - 1]))
+                && (start + needle.len() >= hay.len() || !word(hay[start + needle.len()]))
+        });
+    }
     let hay = haystack.to_lowercase();
     let needle = needle.to_lowercase();
     let bytes = hay.as_bytes();
