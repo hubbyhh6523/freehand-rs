@@ -135,8 +135,20 @@ fn write_py_json(v: &Value, out: &mut String) {
 }
 
 fn write_py_json_string(s: &str, out: &mut String) {
+    out.reserve(s.len() + 2);
     out.push('"');
-    for ch in s.chars() {
+    // Plain ASCII runs (most of a request body) copy as slices, not char by char.
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\' {
+            i += 1;
+            continue;
+        }
+        out.push_str(&s[start..i]);
+        let ch = s[i..].chars().next().unwrap();
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -157,7 +169,10 @@ fn write_py_json_string(s: &str, out: &mut String) {
                 ));
             }
         }
+        i += ch.len_utf8();
+        start = i;
     }
+    out.push_str(&s[start..]);
     out.push('"');
 }
 
