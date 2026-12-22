@@ -408,8 +408,11 @@ impl HttpFail {
 }
 
 fn http_client(timeout_s: f64) -> reqwest::Client {
+    // Only the configured endpoint may receive an API request, headers and body included:
+    // redirects are not followed.
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs_f64(timeout_s.max(0.0)))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
@@ -429,7 +432,7 @@ async fn read_json(resp: reqwest::Response) -> Result<Value, HttpFail> {
         .text()
         .await
         .map_err(|e| HttpFail::Transport(transport_class(&e)))?;
-    if status >= 400 {
+    if status >= 300 {
         return Err(HttpFail::Status(status, raw));
     }
     if raw.trim().is_empty() {
@@ -476,7 +479,7 @@ pub async fn get_json(url: &str, token: Option<&str>, timeout_s: f64) -> Result<
         .text()
         .await
         .map_err(|e| HttpFail::Transport(transport_class(&e)))?;
-    if status >= 400 {
+    if status >= 300 {
         return Err(HttpFail::Status(status, raw));
     }
     serde_json::from_str(&raw).map_err(|_| HttpFail::Transport("ValueError"))
@@ -2720,6 +2723,21 @@ mod tests {
                 ("slug".to_string(), json!("gpt-x")),
                 ("name".to_string(), json!("gpt-x")),
             ])]
+        );
+    }
+
+    #[tokio::test]
+    async fn api_redirect_status_is_an_error_not_a_reply() {
+        // A 3xx is an HTTP error for both helpers (redirects are not followed, and the
+        // status threshold is 300, not 400).
+        let base = fake_server(|_| (307, json!({"data": []}).to_string()));
+        assert_eq!(
+            get_json(&format!("{base}/models"), Some("t"), 5.0).await,
+            Err(HttpFail::Status(307, json!({"data": []}).to_string()))
+        );
+        assert_eq!(
+            post_form(&format!("{base}/token"), &[], 5.0).await,
+            Err(HttpFail::Status(307, json!({"data": []}).to_string()))
         );
     }
 

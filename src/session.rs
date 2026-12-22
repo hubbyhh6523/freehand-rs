@@ -1748,6 +1748,7 @@ async fn anthropic_models(
     let url = format!("{}/v1/models?limit=1000", api_base.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .user_agent(auth::USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs_f64(timeout.max(0.0)))
         .build()
         .map_err(|e| e.to_string())?;
@@ -1761,7 +1762,7 @@ async fn anthropic_models(
         .map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
     let text = resp.text().await.map_err(|e| e.to_string())?;
-    if status >= 400 {
+    if status >= 300 {
         return Err(format!("listing models failed (HTTP {status}): {text}"));
     }
     let data: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
@@ -4869,6 +4870,33 @@ mod tests {
         let cache = models_cache();
         assert_eq!(cache["models"]["m1"]["display_name"], json!("Model One"));
         assert!(!models_stale());
+    }
+
+    #[tokio::test]
+    async fn anthropic_models_redirect_is_an_error() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let seen = seen.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { break };
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 307 X\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            });
+        }
+        let err = anthropic_models("k", &format!("http://{addr}"), 5.0)
+            .await
+            .unwrap_err();
+        assert!(err.contains("HTTP 307"), "{err}");
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "redirect was followed");
     }
 
     #[tokio::test]

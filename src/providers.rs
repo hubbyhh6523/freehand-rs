@@ -4185,11 +4185,15 @@ impl LineSink for AnthropicStream {
     }
 }
 
+/// What a 3xx from an API endpoint is reported as: configure the final address instead.
+const REDIRECT_ERROR: &str =
+    "The API returned a redirect. Configure the final API address instead.";
+
 struct PostOptions {
     /// Always read the body as an event stream (Anthropic: the SDK streamed whatever came back).
     force_stream: bool,
-    /// Statuses at or above this are an HttpStatusError (urllib raised for unhandled 3xx too;
-    /// the Anthropic SDK only for 4xx/5xx).
+    /// Statuses at or above this are an HttpStatusError (redirects included: no route
+    /// follows one, so a 3xx is an error like any other).
     http_error_from: u16,
     /// Never go through a proxy (a loopback Anthropic address).
     no_proxy: bool,
@@ -4342,10 +4346,19 @@ async fn post_with(
         while let Some(chunk) = next_chunk(&mut response, &ctx.cancel, idle).await? {
             bytes.extend_from_slice(&chunk);
         }
+        let redirect = (300..400).contains(&status);
         return Err(HttpStatusError {
             status,
-            body: String::from_utf8_lossy(&bytes).into_owned(),
-            retry_after: retry_after(&response_headers),
+            body: if redirect {
+                REDIRECT_ERROR.to_string()
+            } else {
+                String::from_utf8_lossy(&bytes).into_owned()
+            },
+            retry_after: if redirect {
+                None
+            } else {
+                retry_after(&response_headers)
+            },
         }
         .into());
     }
@@ -5104,7 +5117,7 @@ impl Anthropic {
         };
         let options = PostOptions {
             force_stream: true,
-            http_error_from: 400,
+            http_error_from: 300,
             no_proxy: plan.loopback_no_proxy,
         };
         let mut sink = AnthropicStream::new();
@@ -6650,6 +6663,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status().as_u16(), 307);
+        assert_eq!(requests.lock().unwrap().len(), 1, "redirect was followed");
+    }
+
+    #[tokio::test]
+    async fn api_redirect_is_a_status_error_with_the_final_address_wording() {
+        // Responses (default options) and Anthropic alike: a 3xx is not followed and
+        // its body is replaced by the configure-the-final-address wording.
+        let (url, requests) = serve(static_handler(vec![reply_with(
+            307,
+            "text/plain",
+            "moved",
+            &[("Location", "/elsewhere")],
+        )]))
+        .await;
+        let mut agent = send_agent(&format!("{url}/v1"), json!({}));
+        let err = Responses::send(&mut agent, &mut SendCtx::default(), Some("k"), "api_key")
+            .await
+            .unwrap_err();
+        match err {
+            ProviderError::HttpStatus(e) => {
+                assert_eq!(e.status, 307);
+                assert_eq!(e.body, REDIRECT_ERROR);
+                assert_eq!(e.retry_after, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(requests.lock().unwrap().len(), 1, "redirect was followed");
+
+        let (url, requests) = serve(static_handler(vec![reply_with(
+            302,
+            "text/plain",
+            "moved",
+            &[("Location", "/elsewhere")],
+        )]))
+        .await;
+        let mut agent = anthropic_send_agent(&url);
+        let err = Anthropic::send(&mut agent, &mut SendCtx::default(), Some("k"), "api_key")
+            .await
+            .unwrap_err();
+        match err {
+            ProviderError::HttpStatus(e) => {
+                assert_eq!(e.status, 302);
+                assert_eq!(e.body, REDIRECT_ERROR);
+            }
+            other => panic!("{other:?}"),
+        }
         assert_eq!(requests.lock().unwrap().len(), 1, "redirect was followed");
     }
 

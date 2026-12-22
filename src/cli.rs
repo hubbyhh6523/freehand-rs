@@ -2435,6 +2435,7 @@ async fn reasoning_round_trip(
             "input": items,
         });
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(300))
             .build()
             .map_err(|e| e.to_string())?;
