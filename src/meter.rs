@@ -576,7 +576,7 @@ fn block_bar(
 ) -> Vec<Cell> {
     let ke = (pct / 100.0 * n as f64).max(if pct > 0.25 { 1.0 / 8.0 } else { 0.0 }); // any use shows a sliver
     let edge = ((ke.ceil() as i64) - 1).clamp(0, n as i64 - 1);
-    let parts: Vec<char> = PARTS.chars().collect();
+    const PARTS_CHARS: [char; 9] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
     let mut cells: Vec<Cell> = Vec::new();
     for k in 0..n {
         let toward = ((k as f64 + 0.5) / ke.max(1.0)).min(1.0);
@@ -613,7 +613,7 @@ fn block_bar(
             Cell::fg("█", &track)
         } else {
             Cell {
-                ch: parts[eighths as usize].to_string(),
+                ch: PARTS_CHARS[eighths as usize].to_string(),
                 fg: Some(fill),
                 bg: Some(track),
                 bold: false,
