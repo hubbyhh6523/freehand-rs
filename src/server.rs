@@ -1407,13 +1407,21 @@ impl Hub {
                     .find(&needle)
                     .map(|byte| found_line[..byte].chars().count())
                     .unwrap_or(0);
-                let chars: Vec<char> = found_line.chars().collect();
+                // Slice by char_indices; no Vec<char> copy of a possibly huge line.
+                let total = found_line.bytes().filter(|b| b & 0xC0 != 0x80).count();
                 let start = at.saturating_sub(40);
-                let end = (at + 80).min(chars.len());
+                let end = (at + 80).min(total);
+                let byte_at = |n: usize| {
+                    found_line
+                        .char_indices()
+                        .nth(n)
+                        .map(|(i, _)| i)
+                        .unwrap_or(found_line.len())
+                };
                 line = format!(
                     "{}{}",
                     if at > 40 { "…" } else { "" },
-                    chars[start..end].iter().collect::<String>()
+                    &found_line[byte_at(start)..byte_at(end)]
                 );
             }
             let mut hit = self.row(&session_info);
