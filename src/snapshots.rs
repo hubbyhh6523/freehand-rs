@@ -1615,6 +1615,9 @@ impl Snapshots {
         self.check_restore(&changes)?;
         let mut by_source: Vec<(String, Vec<String>)> = Vec::new();
         for (path, _, result, source) in steps {
+            // Per-path re-check right before touching it (TOCTOU, as in
+            // restore_inner).
+            self.check_restore(&[("M".to_string(), path.clone())])?;
             match result {
                 PlanResult::Absent => self.remove(path),
                 PlanResult::Bytes(bytes) => {
@@ -1636,6 +1639,9 @@ impl Snapshots {
         }
         for (source, paths) in &by_source {
             for chunk in paths.chunks(200) {
+                let chunk_changes: Vec<(String, String)> =
+                    chunk.iter().map(|p| ("M".to_string(), p.clone())).collect();
+                self.check_restore(&chunk_changes)?;
                 let mut args: Vec<String> = vec!["checkout".into(), source.clone(), "--".into()];
                 args.extend(chunk.iter().map(|p| format!(":(literal){p}")));
                 self.git(&args.iter().map(|s| s.as_str()).collect::<Vec<_>>(), true)?;
@@ -1785,6 +1791,10 @@ impl Snapshots {
         self.check_restore(&changes)?;
         let mut to_checkout: Vec<String> = Vec::new();
         for (status, path) in &changes {
+            // Re-check each path right before touching it: an ancestor
+            // swapped for a symlink after the bulk check would otherwise
+            // send the removal/write outside the workdir (TOCTOU).
+            self.check_restore(std::slice::from_ref(&(status.clone(), path.clone())))?;
             if status == "A" {
                 self.remove(path);
             } else {
@@ -1793,6 +1803,9 @@ impl Snapshots {
             }
         }
         for chunk in to_checkout.chunks(200) {
+            let chunk_changes: Vec<(String, String)> =
+                chunk.iter().map(|p| ("M".to_string(), p.clone())).collect();
+            self.check_restore(&chunk_changes)?;
             let mut args: Vec<String> = vec!["checkout".into(), commit.to_string(), "--".into()];
             args.extend(chunk.iter().map(|p| format!(":(literal){p}")));
             self.git(&args.iter().map(|s| s.as_str()).collect::<Vec<_>>(), true)?;
