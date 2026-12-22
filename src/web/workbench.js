@@ -215,7 +215,7 @@
     await post("editor", { path, line, editor: recall("freehand.editor", "code") }, sid);
   }
   async function saveAs(path, sid) {
-    const name = path.split("/").pop();
+    const name = baseName(path);
     const destination = desktop?.saveAs ? await desktop.saveAs(name) : await askText("Save a copy",
       "Absolute destination path, including the new name. Existing files are never overwritten.");
     if (destination) { await post("save-as", { path, destination }, sid); toast("Copy saved"); }
@@ -556,15 +556,16 @@
         items = data.items;
         if (mode === "changed") {
           const changes = await api(`/api/sessions/${sid}/changes`);
-          const paths = new Set(changes.files.map((f) => data.root + "/" + f.path));
-          items = items.filter((f) => f.directory || paths.has(f.path));
+          const paths = new Set(changes.files.map((f) => pathKey(joinPath(data.root, f.path))));
+          items = items.filter((f) => f.directory || paths.has(pathKey(f.path)));
         }
         // the folder as the steps from the top one, each a way back up
         const steps = [];
-        const inside = folder.startsWith(data.root) ? folder.slice(data.root.length).split("/").filter(Boolean) : [];
+        const relative = pathKey(folder).startsWith(pathKey(data.root)) ? pathKey(folder).slice(data.root.length) : "";
+        const inside = relative.split("/").filter(Boolean);
         const top = root === "session" ? tr("Conversation data", "会话数据") : baseName(data.root) || data.root;
         [top, ...inside].forEach((name, i) => {
-          const target = [data.root, ...inside.slice(0, i)].join("/");
+          const target = joinPath(data.root, inside.slice(0, i).join("/"));
           if (i) steps.push(el("span", "crumb-sep", "/"));
           const step = button(name, () => { folder = target; return load(); }, "crumb");
           step.title = target;
@@ -636,14 +637,16 @@
         } else await refresh();
       };
       const remote = async (action) => {
+        const where = action === "push" && data.push_to ? ` Push goes to ${data.push_to}.` : "";
         if (await danger(cap(action), "Use this branch's configured remote? Git credentials and hooks are used. "
-          + "Pull is fast-forward only; push never force-pushes.", cap(action))) {
+          + "Pull is fast-forward only; push never force-pushes." + where, cap(action))) {
           let upstream = "";
           if (action === "push" && !data.upstream) {
             upstream = await askText("Set upstream", "Remote name for this branch", data.remotes[0] || "origin");
             if (!upstream) return;
           }
-          await op(action, { confirm: true, upstream });
+          await op(action, { confirm: true, upstream,
+            ...(action === "push" && data.push_to && !upstream ? { expect: data.push_to } : {}) });
         }
       };
       const summary = el("span", "git-branch");
@@ -697,6 +700,11 @@
             name.replaceChildren(el("span", `git-st st-${code[0] === "?" ? "U" : code[0]}`, code), el("span", "",
               f.path));
             const line = row(check, name);
+            if (f.unchecked) {
+              line.title = tr("A content filter this repository configures was not run, so this file may not have "
+                + "changed", "此仓库配置的内容过滤器未运行，该文件可能并未改动");
+              line.append(el("span", "git-unchecked", tr("not checked", "未计算")));
+            }
             line.dataset.path = f.path;
             if (f.index !== " " && f.index !== "?") line.append(button("Staged", () => show(f, true)));
             list.append(line);
@@ -1006,6 +1014,9 @@
         // opened with nothing running, it shows what finished since it was looked at: what its badge counted
         if (first && !items.some((s) => s.busy) && items.some(unread)) filter = "unread";
         first = false;
+        draw();
+      };
+      const draw = () => {
         const shown = items.filter(tests[filter]);
         const ids = new Set(shown.map((s) => s.id));
         for (const [id, card] of cards) if (!ids.has(id)) { leave(card); cards.delete(id); }
@@ -1040,9 +1051,15 @@
       all.addEventListener("click", () => review(items.filter(tests[filter]).map((s) => s.id)));
       await load();
       if (!active(body)) return;
+      // A sidebar review changes local state; don't wait for the next server poll to reflect it here.
+      addEventListener("freehand-read-change", draw);
       let tick = 0;
       const timer = setInterval(() => {
-        if (!active(body)) { clearInterval(timer); return; }
+        if (!active(body)) {
+          removeEventListener("freehand-read-change", draw);
+          clearInterval(timer);
+          return;
+        }
         for (const card of cards.values()) {
           const clockNode = card.querySelector(".act-clock");
           if (clockNode) clockNode.textContent = clock(Number(card.dataset.since));

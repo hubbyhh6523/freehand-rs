@@ -31,8 +31,11 @@
       <button id="new" class="new" type="button" aria-current="page"><span>New conversation</span>
         <kbd data-key="N"></kbd></button>
       <button id="quick" class="nav-action" type="button" title="Quick switcher" aria-label="Quick switcher"></button>
-      <button id="inbox" class="nav-action" type="button" title="Activity: running, failed and unread conversations"
-              aria-label="Activity"><span>Activity</span></button>
+      <button id="inbox" class="nav-action" type="button" title="Activity: running, failed and unread conversations">
+        <span>Activity</span>
+        <span class="badge running" role="img" hidden></span>
+        <span class="badge unread" role="img" hidden></span>
+      </button>
     </nav>
     <label class="find" hidden><span class="sr">Search sessions</span>
       <input id="find" type="search" placeholder="Search sessions" autocomplete="off" spellcheck="false">
@@ -61,6 +64,15 @@
         <div id="project-list"></div>
       </section>
       <div id="session-search" hidden></div>
+      <div id="sidebar-history" hidden>
+        <div class="history-head">
+          <button id="history-back" type="button" aria-label="Back to previous list"></button>
+          <label class="find">
+            <input id="history-find" type="search" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+        <div id="history-list"></div>
+      </div>
     </nav>
     <footer class="side-foot">
       <button id="settings" class="quiet" type="button"><span>Settings</span></button>

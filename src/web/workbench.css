@@ -103,6 +103,7 @@
   color: var(--muted); background: var(--hover); }
 .git-st.st-M { color: #b7791f; } .git-st.st-A, .git-st.st-U { color: #15803d; } .git-st.st-D { color: #b42318; }
 .git-st.st-R { color: #2563eb; }
+.git-unchecked { margin-left: auto; font-size: 11px; color: var(--muted, #6b7280); white-space: nowrap; }
 .git-patch.diff { padding: 0; background: var(--bg); }
 .workbench .fine-print { font-size: 11.5px; color: var(--faint); }
 .workbench .usage-empty { padding: 18px 0; text-align: center; color: var(--faint); border: 1px dashed var(--hair);
