@@ -1,7 +1,7 @@
 {
   "name": "freehand-desktop",
   "productName": "Freehand",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "A local-first AI workbench with a bundled Freehand CLI.",
   "homepage": "https://github.com/microsoft/FreeHand",
   "license": "MIT",
@@ -74,7 +74,23 @@
         "releaseType": "draft",
         "channel": "latest"
       }
-    ]
+    ],
+    "win": {
+      "publish": null,
+      "icon": "build/icon.png",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "artifactName": "Freehand-Beta-Setup-${version}.${ext}",
+      "perMachine": false
+    }
   },
   "dependencies": {
     "electron-updater": "^6.6.2",
@@ -83,6 +99,8 @@
   "author": "Microsoft Corporation",
   "overrides": {
     "minimatch@>=7 <11.0.1": "^11.0.10",
+    "plist@>=3 <5.0.1": "^5.2.2",
+    "semver@>=7 <7.8.6": "$semver",
     "tar@<=8.0.1": "^8.0.5"
   },
   "engines": {
