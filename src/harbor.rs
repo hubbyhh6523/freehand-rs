@@ -614,7 +614,7 @@ impl PollShadow {
             None => true,
             Some(v) => crate::mcp::truthy(Some(v)),
         };
-        if !cost_known {
+        if !cost_known || meta.get("cost_usd").is_none() {
             if let Value::Object(map) = &mut meta {
                 map.insert("cost_usd".into(), Value::Null);
             }

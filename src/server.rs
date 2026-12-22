@@ -4873,6 +4873,11 @@ mod tests {
                 info.extend(extra);
             }
             std::fs::write(dir.join("session.json"), info.to_string()).unwrap();
+            std::fs::write(
+                dir.join("messages.json"),
+                json!([{"text": title, "time": 1}]).to_string(),
+            )
+            .unwrap();
         };
         for i in 0..65 {
             seed(&format!("chat-{i}"), &format!("Chat {i}"), None, json!({}));

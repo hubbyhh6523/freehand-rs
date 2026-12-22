@@ -3872,7 +3872,10 @@ impl Agent {
         if limit.is_null() {
             return None;
         }
-        let limit_text = py_str_always(Some(limit));
+        let limit_text = match limit {
+            Value::Number(n) => py_number(n),
+            other => py_str_always(Some(other)),
+        };
         let cost_known = match self.meta.get("cost_known") {
             None => true,
             Some(v) => truthy(Some(v)),
@@ -9627,7 +9630,7 @@ mod tests {
     fn local_image_snapshot_survives_save_switch_and_bodies() {
         let (h, work) = session("image-snapshot", json!({"provider": "openai-chat"}));
         let png = base64::engine::general_purpose::STANDARD
-            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0u0AAAAASUVORK5CYII=")
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=")
             .unwrap();
         std::fs::write(work.join("plot.png"), &png).unwrap();
         let mut agent = agent_at(&h);

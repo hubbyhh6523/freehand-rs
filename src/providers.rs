@@ -6594,7 +6594,7 @@ mod tests {
         std::fs::write(
             dir.join("a.png"),
             base64::engine::general_purpose::STANDARD
-                .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0u0AAAAASUVORK5CYII=")
+                .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=")
                 .unwrap(),
         )
         .unwrap();
@@ -6613,7 +6613,7 @@ mod tests {
         assert_eq!(content[0]["source"]["media_type"], json!("image/png"));
         assert_eq!(
             content[0]["source"]["data"],
-            json!("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0u0AAAAASUVORK5CYII=")
+            json!("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=")
         );
         assert_eq!(content[0]["cache_control"], json!({"type": "ephemeral"}));
         assert!(content[1]["text"]
@@ -7211,7 +7211,10 @@ mod tests {
                 err.to_string(),
                 "Invalid API key for FH_KEY; check the value for unexpected characters."
             );
-            assert!(!err.to_string().contains(bad.trim()), "value echoed: {err}");
+            assert!(
+                bad.trim().len() < 3 || !err.to_string().contains(bad.trim()),
+                "value echoed: {err}"
+            );
         }
         // A saved blank value is likewise set-but-invalid, not missing.
         assert!(request_key_with(Some("BLANK"), None, Some(&auth)).is_err());

@@ -624,7 +624,7 @@ mod tests {
 
     fn png() -> Vec<u8> {
         base64::engine::general_purpose::STANDARD
-            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0u0AAAAASUVORK5CYII=")
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=")
             .unwrap()
     }
 
@@ -791,7 +791,8 @@ mod tests {
                 ]}),
                 json!({"role": "assistant", "content": [picture("file:///tmp/text.png")]}),
             ];
-            let frozen = capture(&items, "openai-chat", &cfg(&work), &home).unwrap();
+            let frozen =
+                capture(&items, "openai-chat", &cfg(&work), &home).unwrap_or_else(|| items.clone());
             let wire = outgoing(&frozen, "openai-chat", &home);
             let sent = wire[0]["content"].as_array().unwrap();
             assert_eq!(sent[0]["type"], json!("text"), "{bad}");

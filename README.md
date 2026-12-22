@@ -1,7 +1,7 @@
 # freehand-rs
 
 A full Rust rewrite of [microsoft/FreeHand](https://github.com/microsoft/FreeHand)
-(v0.1.5, main `a5e3ebe`), behavior-compatible with the Python original:
+(v0.1.6, main `e8dfbed`, synced 2026-12-22), behavior-compatible with the Python original:
 same CLI, TUI, web UI, MCP/ACP, session/auth/snapshot file formats
 (interoperable with the original in the same `FREEHAND_HOME`).
 
