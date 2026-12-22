@@ -5860,6 +5860,7 @@ impl TurnApp {
                 parts,
                 false,
                 Some(&mut on_cancel),
+                true,
             ));
             agent.tools_gate = None;
             result

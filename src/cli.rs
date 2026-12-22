@@ -3204,7 +3204,7 @@ fn run_headless(
                     usercommands::expand(&workdir, &message, trusted, &ui::command_names())
                         .unwrap_or(message);
                 // leaves the session idle, for the next message
-                match agent.submit(&message, Vec::new(), true).await {
+                match agent.submit(&message, Vec::new(), true, false).await {
                     Ok((status, summary)) => {
                         let rc = if matches!(status.as_str(), "error" | "stopped_usage_limit") {
                             1

@@ -3155,6 +3155,7 @@ fn turn(inner: &Arc<Inner>, text: &str, images: &[(String, Vec<u8>)]) -> bool {
             parts,
             false,
             Some(&mut on_cancel),
+            true,
         ));
         agent.tools_gate = None;
         result

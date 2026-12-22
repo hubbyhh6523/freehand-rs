@@ -5526,7 +5526,7 @@ mod tests {
                 assert!(agent.start().unwrap());
             }
             let seen = mock_say(&mut agent, "done");
-            agent.submit("next", Vec::new(), true).await.unwrap();
+            agent.submit("next", Vec::new(), true, true).await.unwrap();
             assert!(
                 journal_text(&h).contains("\"tool_result_repair\""),
                 "{}",
@@ -5560,7 +5560,7 @@ mod tests {
         )
         .unwrap();
         let seen = mock_say(&mut agent, "done");
-        agent.submit("next", Vec::new(), true).await.unwrap();
+        agent.submit("next", Vec::new(), true, true).await.unwrap();
         let sent = seen.lock().unwrap()[0].to_string();
         assert!(sent.contains("edited by hand"), "{sent}");
         assert!(
@@ -5588,7 +5588,7 @@ mod tests {
         assert!(agent.deferred && agent.items_len() == 3);
         assert_eq!(agent.meta["turn"], json!(7));
         let seen = mock_say(&mut agent, "done");
-        agent.submit("next", Vec::new(), true).await.unwrap();
+        agent.submit("next", Vec::new(), true, true).await.unwrap();
         assert!(seen.lock().unwrap()[0]
             .to_string()
             .contains("from elsewhere"));

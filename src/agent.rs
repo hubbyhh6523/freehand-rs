@@ -408,10 +408,13 @@ pub fn default_config() -> Map<String, Value> {
 /// plus spawn_subagent, a fork addition upstream does not have. A subagent itself, or a
 /// session with `subagents_enabled` off, gets bash only (depth is fixed at 1).
 pub fn tool_specs(user: &str) -> Vec<Value> {
-    tool_specs_for(user, true)
+    tool_specs_for(user, true, true)
 }
 
-pub fn tool_specs_for(user: &str, subagents: bool) -> Vec<Value> {
+/// `interactive` false (headless/Harbor runs, upstream 41542f8) drops the bash
+/// `description` argument: nobody is watching the commands go by. spawn_subagent
+/// keeps its (optional) description either way.
+pub fn tool_specs_for(user: &str, subagents: bool, interactive: bool) -> Vec<Value> {
     let bash_description = if cfg!(windows) {
         format!(
             "Run a shell command (cmd.exe /D /S /C by default, or the shell configured as shell in config.json, e.g. bash or PowerShell) as {user} in the workdir from config.json. Returns combined stdout+stderr and the exit code; the process tree is killed after timeout_s seconds (default from config.json). For a job that should keep running, start it detached and redirect output to a file, then read the file later."
@@ -439,6 +442,13 @@ pub fn tool_specs_for(user: &str, subagents: bool) -> Vec<Value> {
             "additionalProperties": false
         }
     })];
+    if !interactive {
+        let params = &mut specs[0]["parameters"];
+        if let Some(props) = params["properties"].as_object_mut() {
+            props.shift_remove("description");
+        }
+        params["required"] = json!(["command"]);
+    }
     if subagents {
         specs.push(json!({
             "type": "function",
@@ -1880,6 +1890,9 @@ pub struct Agent {
     pub(crate) compacting: bool,
     /// 0 for a session agent, 1 for a subagent (which gets no spawn_subagent tool).
     pub subagent_depth: u8,
+    /// Whether a person is watching (upstream 41542f8): headless runs omit the
+    /// bash `description` argument. Set by `run_turn`, read by `refresh_tools`.
+    pub interactive: bool,
     pub shared: Arc<Shared>,
 }
 
@@ -1942,6 +1955,7 @@ impl Agent {
             retry_waited: 0.0,
             compacting: false,
             subagent_depth: 0,
+            interactive: true,
             shared: Arc::new(Shared::new()),
         }
     }
@@ -2351,6 +2365,7 @@ impl Agent {
         self.tools = tool_specs_for(
             &self.user,
             self.subagent_depth == 0 && self.subagents_enabled(),
+            self.interactive,
         );
     }
 
@@ -5622,7 +5637,7 @@ impl Agent {
                         .enable_all()
                         .build()
                         .map_err(|e| AgentError::Other(format!("subagent runtime: {e}")))?;
-                    let outcome = runtime.block_on(child.submit(&task, Vec::new(), false));
+                    let outcome = runtime.block_on(child.submit(&task, Vec::new(), false, true));
                     slots.release();
                     match outcome {
                         Ok((status, summary)) => {
@@ -5844,8 +5859,9 @@ impl Agent {
         text: &str,
         images: Vec<Value>,
         clear_cancel: bool,
+        interactive: bool,
     ) -> AgentResult<(String, String)> {
-        self.submit_on_cancel(text, images, clear_cancel, None)
+        self.submit_on_cancel(text, images, clear_cancel, None, interactive)
             .await
     }
 
@@ -5858,9 +5874,12 @@ impl Agent {
         images: Vec<Value>,
         clear_cancel: bool,
         on_cancel: Option<&mut (dyn FnMut(&mut Agent) + Send)>,
+        interactive: bool,
     ) -> AgentResult<(String, String)> {
         let _lock = self.session_lock()?;
-        let outcome = self.submit_locked(text, images, clear_cancel).await;
+        let outcome = self
+            .submit_locked(text, images, clear_cancel, interactive)
+            .await;
         match outcome {
             Ok((status, summary)) => {
                 let idle = matches!(status.as_str(), "replied" | "done");
@@ -5906,6 +5925,7 @@ impl Agent {
         text: &str,
         images: Vec<Value>,
         clear_cancel: bool,
+        interactive: bool,
     ) -> AgentResult<(String, String)> {
         self.sync();
         if clear_cancel {
@@ -5923,7 +5943,16 @@ impl Agent {
         self.meta.insert("status".into(), json!("running"));
         self.gate.start_user(text.to_string());
         self.save_transcript(true);
-        self.run_turn(true).await
+        let (status, summary) = self.run_turn(interactive).await?;
+        // A headless follow-up still replies within a resumable session.
+        Ok((
+            if status == "done" {
+                "replied".to_string()
+            } else {
+                status
+            },
+            summary,
+        ))
     }
 
     pub fn interrupted(&mut self) {
@@ -5943,6 +5972,9 @@ impl Agent {
     }
 
     pub async fn run_turn(&mut self, interactive: bool) -> AgentResult<(String, String)> {
+        // A session can move between an interactive interface and a headless script.
+        self.interactive = interactive;
+        self.refresh_tools();
         self.ensure_items();
         if self.gate.user_message.trim().is_empty() {
             self.gate
@@ -7208,6 +7240,44 @@ mod tests {
     }
 
     #[test]
+    fn headless_tool_specs_omit_the_bash_description_only() {
+        let specs = tool_specs_for("root", true, false);
+        let params = &specs[0]["parameters"];
+        assert!(params["properties"].get("description").is_none());
+        assert!(params["properties"].get("command").is_some());
+        assert!(params["properties"].get("timeout_s").is_some());
+        assert_eq!(params["required"], json!(["command"]));
+        // spawn_subagent keeps its optional description.
+        assert_eq!(specs[1]["name"], "spawn_subagent");
+        assert!(specs[1]["parameters"]["properties"]
+            .get("description")
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn headless_submit_replies_and_switches_tools_back() {
+        let (h, _work) = session("headless-tools", json!({}));
+        let mut agent = agent_at(&h);
+        scripted(&mut agent, vec![Ok(say("one")), Ok(say("two"))]);
+        agent.start().unwrap();
+        assert_eq!(
+            agent.submit("script", vec![], true, false).await.unwrap(),
+            ("replied".into(), "one".into())
+        );
+        assert!(!agent.interactive);
+        assert!(agent.tools[0]["parameters"]["properties"]
+            .get("description")
+            .is_none());
+        assert_eq!(
+            agent.submit("person", vec![], true, true).await.unwrap(),
+            ("replied".into(), "two".into())
+        );
+        assert!(agent.tools[0]["parameters"]["properties"]
+            .get("description")
+            .is_some());
+    }
+
+    #[test]
     fn gateway_model_names_get_the_builtin_price() {
         assert_eq!(base_model(Some(&json!("gw-gpt-6-astra"))), "gpt-6-astra");
         assert_eq!(
@@ -7298,14 +7368,17 @@ mod tests {
         agent.start().unwrap();
         for total in [2, 4] {
             assert_eq!(
-                agent.submit("keep going", vec![], true).await.unwrap(),
+                agent
+                    .submit("keep going", vec![], true, true)
+                    .await
+                    .unwrap(),
                 ("stopped_max_turns".into(), "max_turns=2 reached".into())
             );
             assert_eq!(meta(&h)["turn"], total);
             assert_eq!(meta(&h)["model_calls"], total);
         }
         assert_eq!(
-            agent.submit("finish", vec![], true).await.unwrap(),
+            agent.submit("finish", vec![], true, true).await.unwrap(),
             ("replied".into(), "done".into())
         );
         assert_eq!(meta(&h)["status"], "idle");
@@ -7692,11 +7765,19 @@ mod tests {
         );
         agent.start().unwrap();
         assert_eq!(
-            agent.submit("Fix a.txt", vec![], true).await.unwrap().0,
+            agent
+                .submit("Fix a.txt", vec![], true, true)
+                .await
+                .unwrap()
+                .0,
             "replied"
         );
         assert_eq!(
-            agent.submit("Fix b.txt", vec![], true).await.unwrap().0,
+            agent
+                .submit("Fix b.txt", vec![], true, true)
+                .await
+                .unwrap()
+                .0,
             "replied"
         );
         assert_eq!(seen.lock().unwrap().len(), 6);
@@ -8100,7 +8181,7 @@ mod tests {
             vec![Ok(empty.clone()), Ok(empty.clone()), Ok(empty)],
         );
         agent.start().unwrap();
-        let (status, summary) = agent.submit("hi", vec![], true).await.unwrap();
+        let (status, summary) = agent.submit("hi", vec![], true, true).await.unwrap();
         assert_eq!(status, "error");
         assert!(summary.contains("3 consecutive responses"), "{summary}");
         assert_eq!(meta(&h)["model_calls"], 3);
@@ -8128,7 +8209,7 @@ mod tests {
         );
         agent.start().unwrap();
         assert_eq!(
-            agent.submit("hi", vec![], true).await.unwrap(),
+            agent.submit("hi", vec![], true, true).await.unwrap(),
             ("replied".into(), "recovered".into())
         );
         assert_eq!(meta(&h)["throttle_waits"], 1);
@@ -8149,7 +8230,7 @@ mod tests {
             }))],
         );
         agent.start().unwrap();
-        let (status, summary) = agent.submit("hi", vec![], true).await.unwrap();
+        let (status, summary) = agent.submit("hi", vec![], true, true).await.unwrap();
         assert_eq!(status, "error");
         assert!(summary.contains("HTTP 401"), "{summary}");
         assert!(summary.contains("bad key"), "{summary}");
