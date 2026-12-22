@@ -9,10 +9,15 @@
 //! and the handshake / idle timeouts. Cancellation is the caller's: dropping the connect or
 //! recv future cuts the socket, which is what Python's socket tracker + shutdown did.
 
+use std::collections::VecDeque;
 use std::fmt;
+use std::future::Future;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+
+use tokio::time::Instant;
 
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -246,21 +251,122 @@ async fn tls_wrap(stream: BoxStream, host: &str) -> Result<BoxStream> {
     Ok(Box::pin(tls))
 }
 
+/// Keep the resolver's first choice, but don't make a working family wait
+/// behind every address of a stalled one (`tcp._interleave`, upstream 0b9b45f).
+fn interleave(addresses: Vec<SocketAddr>) -> VecDeque<SocketAddr> {
+    let Some(first) = addresses.first() else {
+        return VecDeque::new();
+    };
+    let first_v6 = first.is_ipv6();
+    let mut preferred: VecDeque<SocketAddr> = addresses
+        .iter()
+        .filter(|a| a.is_ipv6() == first_v6)
+        .copied()
+        .collect();
+    let mut alternate: VecDeque<SocketAddr> = addresses
+        .iter()
+        .filter(|a| a.is_ipv6() != first_v6)
+        .copied()
+        .collect();
+    let mut ordered = VecDeque::with_capacity(addresses.len());
+    while !preferred.is_empty() && !alternate.is_empty() {
+        ordered.push_back(preferred.pop_front().unwrap());
+        ordered.push_back(alternate.pop_front().unwrap());
+    }
+    ordered.extend(preferred);
+    ordered.extend(alternate);
+    ordered
+}
+
+/// Stagger TCP attempts across the resolved addresses under one shared
+/// *deadline* (`tcp.connect_tcp`, upstream 0b9b45f): a new attempt starts
+/// every min(250 ms, remaining/(remaining addresses + 1)), a failure starts
+/// the next at once, and only the winning socket survives — dropping this
+/// future (cancellation, deadline, success) closes every pending attempt.
+async fn connect_staggered(addresses: Vec<SocketAddr>, deadline: Instant) -> Result<TcpStream> {
+    connect_staggered_with(addresses, deadline, |target| {
+        Box::pin(TcpStream::connect(target))
+    })
+    .await
+}
+
+async fn connect_staggered_with<F>(
+    addresses: Vec<SocketAddr>,
+    deadline: Instant,
+    mut connect: F,
+) -> Result<TcpStream>
+where
+    F: FnMut(SocketAddr) -> Pin<Box<dyn Future<Output = std::io::Result<TcpStream>> + Send>>,
+{
+    let mut targets = interleave(addresses);
+    if targets.is_empty() {
+        return Err(WsError::Io("getaddrinfo returned no addresses".into()));
+    }
+    let mut pending = futures_util::stream::FuturesUnordered::new();
+    let mut next_try = Instant::now();
+    let mut error: Option<WsError> = None;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(WsError::Timeout("timed out".into()));
+        }
+        if !targets.is_empty() && (pending.is_empty() || now >= next_try) {
+            let target = targets.pop_front().unwrap();
+            pending.push(connect(target));
+            // Leave each remaining address a chance, even with a short deadline.
+            let remaining = deadline.duration_since(now);
+            let stagger = (remaining / (targets.len() as u32 + 1)).min(Duration::from_millis(250));
+            next_try = now + stagger;
+            continue;
+        }
+        if pending.is_empty() {
+            return Err(
+                error.unwrap_or_else(|| WsError::Io("getaddrinfo returned no addresses".into()))
+            );
+        }
+        let wait_until = if targets.is_empty() {
+            deadline
+        } else {
+            next_try.min(deadline)
+        };
+        match tokio::time::timeout_at(wait_until, pending.next()).await {
+            Ok(Some(Ok(stream))) => return Ok(stream),
+            Ok(Some(Err(e))) => {
+                error = Some(io_err(e));
+                next_try = Instant::now();
+            }
+            Ok(None) => {
+                return Err(error
+                    .unwrap_or_else(|| WsError::Io("getaddrinfo returned no addresses".into())));
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Resolve *host* and connect under the shared *deadline* (upstream 0b9b45f).
+async fn connect_resolved(host: &str, port: u16, deadline: Instant) -> Result<TcpStream> {
+    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(io_err)?
+        .collect();
+    connect_staggered(addresses, deadline).await
+}
+
 /// A TCP connection to *host*:*port*, through the environment's HTTP(S) CONNECT proxy when one
 /// applies. The returned stream is plain (the caller wraps TLS for wss); a proxy CONNECT that
-/// is refused is a HandshakeError, as in Python.
-async fn connect_tcp(host: &str, port: u16, scheme: &str) -> Result<BoxStream> {
+/// is refused is a HandshakeError, as in Python. Both the direct and the proxy
+/// connection share the handshake *deadline* (upstream 0b9b45f).
+async fn connect_tcp(host: &str, port: u16, scheme: &str, deadline: Instant) -> Result<BoxStream> {
     let Some(proxy_url) = proxy_for(scheme, host) else {
-        let stream = TcpStream::connect((host, port)).await.map_err(io_err)?;
+        let stream = connect_resolved(host, port, deadline).await?;
         let _ = stream.set_nodelay(true);
         return Ok(Box::pin(stream));
     };
     let (proxy_scheme, proxy_host, proxy_port, _) =
         split_url(&proxy_url).ok_or_else(|| WsError::Io(format!("bad proxy URL {proxy_url}")))?;
     let proxy_port = proxy_port.unwrap_or(if proxy_scheme == "https" { 443 } else { 8080 });
-    let stream = TcpStream::connect((proxy_host.as_str(), proxy_port))
-        .await
-        .map_err(io_err)?;
+    let stream = connect_resolved(&proxy_host, proxy_port, deadline).await?;
     let _ = stream.set_nodelay(true);
     let mut stream: BoxStream = Box::pin(stream);
     if proxy_scheme == "https" {
@@ -394,12 +500,13 @@ impl WebSocket {
         handshake_timeout: Duration,
     ) -> Result<Self> {
         let deadline = timeout.min(handshake_timeout);
-        let connect = async {
+        let tcp_deadline = Instant::now() + deadline;
+        let connect = async move {
             let (scheme, host, port, _) =
                 split_url(url).ok_or_else(|| WsError::Io(format!("bad WebSocket URL {url}")))?;
             let secure = matches!(scheme.as_str(), "wss" | "https");
             let port = port.unwrap_or(if secure { 443 } else { 80 });
-            let stream = connect_tcp(&host, port, &scheme).await?;
+            let stream = connect_tcp(&host, port, &scheme, tcp_deadline).await?;
             let stream = if secure {
                 tls_wrap(stream, &host).await?
             } else {
@@ -530,5 +637,75 @@ mod tests {
         // A non-HTTP proxy scheme is not usable for CONNECT.
         let e = env(&[("https_proxy", "socks5://proxy.test:1080")]);
         assert_eq!(proxy_for_with_env("wss", "api.openai.com", &e), None);
+    }
+    #[test]
+    fn interleave_alternates_address_families() {
+        // Upstream 0b9b45f: resolver's first family leads, then alternate.
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let ordered: Vec<SocketAddr> = interleave(vec![
+            addr("[::1]:80"),
+            addr("[::2]:80"),
+            addr("127.0.0.1:80"),
+            addr("[::3]:80"),
+            addr("127.0.0.2:80"),
+        ])
+        .into_iter()
+        .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                addr("[::1]:80"),
+                addr("127.0.0.1:80"),
+                addr("[::2]:80"),
+                addr("127.0.0.2:80"),
+                addr("[::3]:80"),
+            ]
+        );
+        // One family keeps resolver order; empty stays empty.
+        let v4 = vec![addr("127.0.0.1:80"), addr("127.0.0.2:80")];
+        assert_eq!(interleave(v4.clone()).into_iter().collect::<Vec<_>>(), v4);
+        assert!(interleave(vec![]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn staggered_connect_skips_a_stalled_first_address() {
+        // Upstream 0b9b45f: the first address stalls (never answers), the
+        // stagger starts the loopback attempt and it wins well before the
+        // shared deadline; the pending attempt is dropped with the winner.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stall: SocketAddr = format!("192.0.2.1:{port}").parse().unwrap();
+        let good: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let started = std::time::Instant::now();
+        // The first attempt never answers; the stagger must start the second.
+        let stream = connect_staggered_with(
+            vec![stall, good],
+            Instant::now() + Duration::from_secs(10),
+            |target| {
+                if target == stall {
+                    Box::pin(futures_util::future::pending())
+                } else {
+                    Box::pin(TcpStream::connect(target))
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), good);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+        // A shared deadline bounds every attempt together.
+        let err = connect_staggered_with(
+            vec![stall],
+            Instant::now() + Duration::from_millis(300),
+            |_target| Box::pin(futures_util::future::pending()),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, WsError::Timeout(_)), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(6));
     }
 }

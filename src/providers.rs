@@ -7903,8 +7903,11 @@ mod tests {
                         "model": "claude-opus-5-5", "content": [],
                         "stop_reason": "max_tokens", "usage": usage})
         .to_string();
-        let (url, requests) =
-            serve(static_handler(vec![reply(200, "application/json", &ok); 16])).await;
+        let (url, requests) = serve(static_handler(vec![
+            reply(200, "application/json", &ok);
+            16
+        ]))
+        .await;
         let dir =
             std::env::temp_dir().join(format!("freehand-rs-keepalive-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
