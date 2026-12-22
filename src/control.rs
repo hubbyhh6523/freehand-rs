@@ -504,7 +504,6 @@ struct State {
     pending: Map<String, Value>,
     tail: Option<Arc<AtomicBool>>,
     last_snap: Option<SnapshotEvent>,
-    turn_tools: usize,
     retry: Option<Map<String, Value>>,
     doing: Option<Map<String, Value>>,
     transport_notice: Option<Map<String, Value>>,
@@ -748,7 +747,6 @@ impl Inner {
                 }
             }
             "tool_start" => {
-                self.state().turn_tools += 1;
                 let name = data.get("name").cloned().unwrap_or(Value::Null);
                 self.emit(obj(json!({
                     "type": "tool_start", "name": name,
@@ -1124,7 +1122,6 @@ impl Controller {
                 pending: Map::new(),
                 tail: None,
                 last_snap: None,
-                turn_tools: 0,
                 retry: None,
                 doing: None,
                 transport_notice: None,
@@ -1248,6 +1245,10 @@ impl Controller {
 
     pub fn locked_elsewhere(&self) -> bool {
         self.inner.locked_elsewhere()
+    }
+
+    pub fn wait_snapshot(&self) {
+        self.inner.wait_snapshot();
     }
 
     pub fn join_worker(&self, timeout: Duration) {
@@ -2956,21 +2957,71 @@ fn work(inner: &Arc<Inner>, text: String, images: Images) {
     inner.emit(idle);
 }
 
+fn tools_used(inner: &Arc<Inner>, tools_before: i64) -> bool {
+    let agent = inner.agent.lock().unwrap_or_else(|e| e.into_inner());
+    py_int(agent.meta.get("tool_calls")) > tools_before
+}
+
 fn turn(inner: &Arc<Inner>, text: &str, images: &[(String, Vec<u8>)]) -> bool {
     let asked = text.to_string();
-    let (at, mut text) = {
+    let (at, tools_before, mut text) = {
         let mut agent = inner.agent.lock().unwrap_or_else(|e| e.into_inner());
         agent.ensure_items(); // first message: load and repair the transcript
         agent.sync(); // turns run meanwhile by another Freehand on this session come first
-        (agent.items.len(), text.to_string())
+        (
+            agent.items.len(),
+            py_int(agent.meta.get("tool_calls")),
+            text.to_string(),
+        )
     };
     let sent = now_s();
-    let snap: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    inner.state().turn_tools = 0;
+    let entry = json!({
+        "items": at, "commit": Value::Null,
+        "text": asked.chars().take(4000).collect::<String>(),
+        "time": sent,
+    });
+    // The checkpoint callback (record) and a text-only reply finishing first
+    // (finish_text) race: whichever runs second fills in the placeholder the first
+    // left, so message records stay in order without delaying the next model call.
+    struct TurnSnap {
+        commit: Option<Option<String>>,
+        slot: Option<usize>,
+    }
+    let snap: Arc<Mutex<TurnSnap>> = Arc::new(Mutex::new(TurnSnap {
+        commit: None,
+        slot: None,
+    }));
+    let finish_text = {
+        let snap = Arc::clone(&snap);
+        let entry = entry.clone();
+        let weak = inner.weak();
+        move || {
+            let commit = {
+                let mut state = snap.lock().unwrap_or_else(|e| e.into_inner());
+                if state.commit.is_none() {
+                    // Session ordering and rewind need this message as soon as the
+                    // reply goes idle.
+                    if let Some(inner) = weak.upgrade() {
+                        let mut records = inner.messages();
+                        state.slot = Some(records.len());
+                        records.push(entry.clone());
+                        inner.save_messages(&records);
+                    }
+                }
+                state.commit.clone().flatten()
+            };
+            // Whichever finishes last closes the checkpoint. No command ran, so later
+            // edits are never this turn's.
+            if let (Some(inner), Some(commit)) = (weak.upgrade(), commit) {
+                inner.snaps.finish(&commit, &commit);
+            }
+        }
+    };
     // the snapshot of the files is taken while the model is first called: commands wait
-    // for it, the model does not
+    // for it, the model does not. Consecutive replies may finish before their
+    // checkpoints; `after` keeps the records in message order.
+    let after = inner.state().last_snap.clone();
     let ready = {
-        let asked = asked.clone();
         let snap = Arc::clone(&snap);
         let weak = inner.weak();
         match inner.snaps.checkpoint_async(
@@ -2982,18 +3033,38 @@ fn turn(inner: &Arc<Inner>, text: &str, images: &[(String, Vec<u8>)]) -> bool {
                 .take(80)
                 .collect::<String>(),
             move |commit| {
-                *snap.lock().unwrap_or_else(|e| e.into_inner()) = commit.clone();
-                if let Some(inner) = weak.upgrade() {
-                    let mut records = inner.messages();
-                    records.push(json!({
-                        "items": at, "commit": commit,
-                        "text": asked.chars().take(4000).collect::<String>(),
-                        "time": sent,
-                    }));
-                    inner.save_messages(&records);
+                {
+                    let mut state = snap.lock().unwrap_or_else(|e| e.into_inner());
+                    state.commit = Some(commit.clone());
+                    if let Some(inner) = weak.upgrade() {
+                        let mut records = inner.messages();
+                        match state.slot {
+                            None => {
+                                let mut record = entry.clone();
+                                record["commit"] = json!(commit);
+                                records.push(record);
+                                inner.save_messages(&records);
+                            }
+                            // The reply finished first. Only fill in its own
+                            // placeholder, never a later message's.
+                            Some(slot)
+                                if commit.is_some()
+                                    && slot < records.len()
+                                    && records[slot] == entry =>
+                            {
+                                records[slot]["commit"] = json!(commit);
+                                inner.save_messages(&records);
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+                if let (Some(inner), Some(commit)) = (weak.upgrade(), commit) {
+                    inner.snaps.finish(&commit, &commit);
                 }
             },
             None,
+            after,
         ) {
             Ok(ready) => ready,
             Err(exc) => {
@@ -3121,9 +3192,16 @@ fn turn(inner: &Arc<Inner>, text: &str, images: &[(String, Vec<u8>)]) -> bool {
                 .collect();
             // Never block stop on an unfinished initial snapshot, and skip diffing when
             // no tool ran in this turn.
-            if ready.is_set() && inner.state().turn_tools > 0 {
-                let commit = snap.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if ready.is_set() && tools_used(inner, tools_before) {
+                let commit = snap
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .commit
+                    .clone()
+                    .flatten();
                 inner.report_changes(commit.as_deref());
+            } else {
+                finish_text();
             }
             // the person's own messages as typed go back to the input (not_sent also
             // holds shared `!` output)
@@ -3150,9 +3228,18 @@ fn turn(inner: &Arc<Inner>, text: &str, images: &[(String, Vec<u8>)]) -> bool {
             false
         }
         Err(exc) => {
-            ready.wait();
-            let commit = snap.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            inner.report_changes(commit.as_deref());
+            if tools_used(inner, tools_before) {
+                ready.wait();
+                let commit = snap
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .commit
+                    .clone()
+                    .flatten();
+                inner.report_changes(commit.as_deref());
+            } else {
+                finish_text();
+            }
             inner.emit(obj(json!({
                 "type": "turn_end", "status": "error",
                 "summary": format!("{exc:?}"),
@@ -3160,9 +3247,18 @@ fn turn(inner: &Arc<Inner>, text: &str, images: &[(String, Vec<u8>)]) -> bool {
             false
         }
         Ok((status, summary)) => {
-            ready.wait();
-            let commit = snap.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            inner.report_changes(commit.as_deref());
+            if tools_used(inner, tools_before) {
+                ready.wait();
+                let commit = snap
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .commit
+                    .clone()
+                    .flatten();
+                inner.report_changes(commit.as_deref());
+            } else {
+                finish_text();
+            }
             let elapsed_s = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
             inner.emit(obj(json!({
                 "type": "turn_end", "status": status,

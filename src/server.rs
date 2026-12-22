@@ -2125,6 +2125,8 @@ impl Hub {
     fn remove(&self, sid: &str) -> RouteResult<()> {
         let controller = self.controller(sid)?;
         controller.idle()?;
+        // A completed text reply can still be writing to the directory about to move.
+        controller.wait_snapshot();
         if controller.locked_elsewhere() {
             return Err(ApiError::new(
                 409,

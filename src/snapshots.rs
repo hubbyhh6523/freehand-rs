@@ -986,6 +986,7 @@ impl Snapshots {
         label: &str,
         then: F,
         lock: Option<Arc<Mutex<()>>>,
+        after: Option<SnapshotEvent>,
     ) -> Result<SnapshotEvent, String>
     where
         F: FnOnce(Option<String>) + Send + 'static,
@@ -1006,6 +1007,9 @@ impl Snapshots {
         std::thread::Builder::new()
             .name("freehand-snapshot".to_string())
             .spawn(move || {
+                if let Some(after) = after {
+                    after.wait();
+                }
                 let commit = match &lock {
                     Some(lock) => {
                         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2934,6 +2938,7 @@ mod tests {
             .checkpoint_async(
                 "async turn",
                 move |commit| *sink.lock().unwrap() = Some(commit),
+                None,
                 None,
             )
             .unwrap();
