@@ -2473,10 +2473,11 @@ fn info_uncached(d: &Path) -> Map<String, Value> {
 }
 
 /// Count a transcript's items without materializing them: the same
-/// typed parse `load_state` uses, with each item skipped as `IgnoredAny`,
-/// so duplicate "items" keys, non-array items and invalid JSON agree
-/// with it exactly. Returns the count (None when load_state would fall
-/// back to last_good) and the sha256 of the bytes read.
+/// validation `load_state` uses (`{"items": [{...}, ...]}` or a bare
+/// list of objects), with each item skipped, so duplicate "items" keys,
+/// non-object items and invalid JSON agree with it exactly. Returns the
+/// count (None when load_state would fall back to last_good) and the
+/// sha256 of the bytes read.
 pub(crate) fn transcript_scan(path: &Path) -> (Option<usize>, String) {
     transcript_scan_bytes(&std::fs::read(path).unwrap_or_default())
 }
@@ -2512,8 +2513,20 @@ impl<'de> serde::Deserialize<'de> for ItemsCount {
                 }
                 Ok(ItemsCount(items))
             }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<ItemsCount, A::Error> {
+                let mut n = 0;
+                let mut valid = true;
+                while let Some(item) = seq.next_element::<DictItem>()? {
+                    valid &= item.0;
+                    n += 1;
+                }
+                Ok(ItemsCount(valid.then_some(n)))
+            }
         }
-        d.deserialize_map(Root)
+        d.deserialize_any(Root)
     }
 }
 
@@ -2532,10 +2545,12 @@ impl<'de> serde::Deserialize<'de> for ItemsValue {
                 mut seq: A,
             ) -> Result<ItemsValue, A::Error> {
                 let mut n = 0;
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                let mut valid = true;
+                while let Some(item) = seq.next_element::<DictItem>()? {
+                    valid &= item.0;
                     n += 1;
                 }
-                Ok(ItemsValue(Some(n)))
+                Ok(ItemsValue(valid.then_some(n)))
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
@@ -2573,30 +2588,90 @@ impl<'de> serde::Deserialize<'de> for ItemsValue {
     }
 }
 
+/// One transcript item, skipped: true only when it is an object.
+struct DictItem(bool);
+
+impl<'de> serde::Deserialize<'de> for DictItem {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Item;
+        impl<'de> serde::de::Visitor<'de> for Item {
+            type Value = DictItem;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a transcript item")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<DictItem, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(DictItem(true))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<DictItem, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(DictItem(false))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<DictItem, E> {
+                Ok(DictItem(false))
+            }
+            fn visit_string<E: serde::de::Error>(self, _: String) -> Result<DictItem, E> {
+                Ok(DictItem(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<DictItem, E> {
+                Ok(DictItem(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<DictItem, E> {
+                Ok(DictItem(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<DictItem, E> {
+                Ok(DictItem(false))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<DictItem, E> {
+                Ok(DictItem(false))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<DictItem, E> {
+                Ok(DictItem(false))
+            }
+        }
+        d.deserialize_any(Item)
+    }
+}
+
 /// Mark an agent's transcript deferred: count and hash it (from *raw*
 /// when the caller already read it, else from disk), remember the count
 /// as `saved_len`, and leave `items` empty. A corrupt transcript counts
 /// its last_good copy and keeps an empty `transcript_sha`, as load_state
-/// leaves it.
-pub(crate) fn defer_transcript(agent: &mut Agent, raw: Option<&[u8]>) {
+/// leaves it. When neither copy validates, nothing is deferred and the
+/// error is returned: the history must not be treated as fresh.
+pub(crate) fn defer_transcript(agent: &mut Agent, raw: Option<&[u8]>) -> Result<(), String> {
     let (count, sha) = match raw {
         Some(raw) => transcript_scan_bytes(raw),
         None => transcript_scan(&agent.h.join("transcript.json")),
     };
+    let (saved_len, transcript_sha) = match count {
+        Some(n) => (n, sha.clone()),
+        None => match transcript_scan(&agent.state_dir.join("transcript.last_good.json")).0 {
+            Some(n) => (n, String::new()),
+            None => {
+                return Err(
+                    "transcript.json could not be loaded and transcript.last_good.json \
+                     could not be loaded either; refusing to overwrite the existing history"
+                        .to_string(),
+                )
+            }
+        },
+    };
     agent.deferred = true;
-    agent.deferred_sha = sha.clone();
-    match count {
-        Some(n) => {
-            agent.transcript_sha = sha;
-            agent.saved_len = n;
-        }
-        None => {
-            agent.transcript_sha = String::new();
-            agent.saved_len = transcript_scan(&agent.state_dir.join("transcript.last_good.json"))
-                .0
-                .unwrap_or(0);
-        }
-    }
+    agent.deferred_sha = sha;
+    agent.transcript_sha = transcript_sha;
+    agent.saved_len = saved_len;
+    agent.transcript_load_error = None;
+    Ok(())
 }
 
 /// Materialize a web-opened agent's deferred transcript at first real
@@ -2614,8 +2689,9 @@ pub(crate) fn ensure_items(agent: &mut Agent) {
     let raw = std::fs::read(agent.h.join("transcript.json")).unwrap_or_default();
     let sha = crate::agent::sha_hex(&raw);
     if sha == agent.deferred_sha {
-        agent.load_transcript_raw(&raw);
-        agent.repair_tool_pairs();
+        if agent.load_transcript_raw(&raw).is_ok() {
+            agent.repair_tool_pairs();
+        }
         return;
     }
     let theirs = crate::agent::read_json(&agent.state_dir.join("meta.json"), Value::Null)
@@ -2623,28 +2699,19 @@ pub(crate) fn ensure_items(agent: &mut Agent) {
         .and_then(Value::as_str)
         .map(str::to_string);
     if theirs.as_deref() == Some(sha.as_str()) {
-        agent.load_state();
+        let _ = agent.load_state();
         agent.context_est = None;
         return;
     }
     let before = agent.saved_len;
-    let parsed: Result<Vec<Value>, String> = (|| {
-        let data: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-        let items = match data {
-            Value::Object(ref o) => o.get("items").cloned().unwrap_or(Value::Null),
-            other => other,
-        };
-        match items {
-            Value::Array(items) if items.iter().all(Value::is_object) => Ok(items),
-            _ => Err("expected {\"items\": [ {...}, ... ]}".to_string()),
-        }
-    })();
+    let parsed = crate::agent::transcript_items(&raw);
     match parsed {
         Ok(items) => {
             let new_len = items.len();
             let (_, _, images_after) = crate::agent::estimate_tokens(0, &[], &items);
             agent.items = items;
             agent.transcript_sha = sha;
+            agent.transcript_load_error = None;
             agent.edited_pending = true;
             agent.meta_inc("transcript_edits", 1);
             agent.notes.push(format!(
@@ -2668,8 +2735,10 @@ pub(crate) fn ensure_items(agent: &mut Agent) {
             agent.notes.push(format!(
                 "[harness] transcript.json was edited but could not be loaded ({exc}); the previous transcript is used."
             ));
-            // The previous items were never loaded; last_good is the kept copy.
-            agent.load_transcript_raw(&raw);
+            // The previous items were never loaded; last_good is the kept
+            // copy. If it cannot load either, the error is recorded and
+            // saves refuse to overwrite the edited file.
+            let _ = agent.load_transcript_raw(&raw);
             agent.transcript_sha = sha;
         }
     }

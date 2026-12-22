@@ -5969,11 +5969,12 @@ mod tests {
     #[test]
     fn lazy_fresh_empty_and_corrupt_open_like_eager() {
         let (_root, _guard) = lazy_home("lazy-fresh");
-        // No meta: not resumed, transcript ignored, fresh.
+        // No meta: the transcript alone resumes the session (recovered
+        // without counters), it is not fresh.
         let h = lazy_session("lazy-fresh-none", unpaired(), json!({}));
         std::fs::remove_file(h.join(".state/meta.json")).unwrap();
         let ctl = crate::control::Controller::new_lazy(&h, &h).unwrap();
-        assert!(ctl.fresh() && ctl.state()["items"] == json!(0));
+        assert!(!ctl.fresh() && ctl.state()["items"] == json!(5));
         ctl.set_closed();
         // Empty transcript: resumed but fresh, count 0 without parsing.
         let h = lazy_session("lazy-fresh-empty", json!([]), json!({}));
@@ -5997,12 +5998,15 @@ mod tests {
         agent.ensure_items();
         assert_eq!(agent.items.len(), 1);
         assert!(agent.transcript_sha.is_empty());
-        // Corrupt with no last_good: empty and fresh.
+        // Corrupt with no last_good: the open fails rather than treating
+        // the history as fresh and overwriting it.
         let h = lazy_session("lazy-fresh-corrupt2", json!([]), json!({}));
         std::fs::write(h.join("transcript.json"), "not json").unwrap();
-        let ctl = crate::control::Controller::new_lazy(&h, &h).unwrap();
-        assert!(ctl.fresh() && ctl.state()["items"] == json!(0));
-        ctl.set_closed();
+        assert!(crate::control::Controller::new_lazy(&h, &h).is_err());
+        assert_eq!(
+            std::fs::read_to_string(h.join("transcript.json")).unwrap(),
+            "not json"
+        );
     }
 
     #[tokio::test]
@@ -6071,7 +6075,9 @@ mod tests {
             (r#"{"items": [{"a": 1}], "items": [{"b": 2}]}"#, Some(1)),
             (r#"{"it\u0065ms": [{"a": 1}]}"#, Some(1)),
             (r#"{"items": []}"#, Some(0)),
-            (r#"[{"a": 1}]"#, None),
+            (r#"[{"a": 1}, {"b": 2}]"#, Some(2)),
+            (r#"{"items": [1]}"#, None),
+            (r#"[1]"#, None),
             (r#"{"items": {"a": 1}}"#, None),
             (r#"{"items": "x"}"#, None),
             (r#"{"items": [{"a": 1}]"#, None),

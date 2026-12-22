@@ -610,8 +610,9 @@ fn now() -> f64 {
 
 /// transcript.json's items, parsed typed: no root Value and no clone of
 /// the items array. Other root fields are skipped without materializing;
-/// a duplicate "items" key keeps the last, as a Value parse did, and
-/// non-array items yield None (the caller falls back to last_good).
+/// a duplicate "items" key keeps the last, as a Value parse did. The
+/// shape is `{"items": [{...}, ...]}` or a bare list of objects (a hand
+/// edit); anything else yields None (the caller falls back to last_good).
 struct TranscriptItems(Option<Vec<Value>>);
 
 impl<'de> serde::Deserialize<'de> for TranscriptItems {
@@ -635,7 +636,9 @@ impl<'de> serde::Deserialize<'de> for TranscriptItems {
                 while let Some(key) = map.next_key::<String>()? {
                     if key == "items" {
                         items = match map.next_value::<Value>()? {
-                            Value::Array(array) => Some(array),
+                            Value::Array(array) if array.iter().all(Value::is_object) => {
+                                Some(array)
+                            }
                             _ => None,
                         };
                     } else {
@@ -644,8 +647,31 @@ impl<'de> serde::Deserialize<'de> for TranscriptItems {
                 }
                 Ok(TranscriptItems(items))
             }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<TranscriptItems, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<Value>()? {
+                    items.push(item);
+                }
+                Ok(TranscriptItems(
+                    items.iter().all(Value::is_object).then_some(items),
+                ))
+            }
         }
-        deserializer.deserialize_map(ItemsVisitor)
+        deserializer.deserialize_any(ItemsVisitor)
+    }
+}
+
+/// The validated items of transcript bytes (`_transcript_items`): a
+/// `{"items": [...]}` object or a bare list, every item an object.
+pub(crate) fn transcript_items(raw: &[u8]) -> Result<Vec<Value>, String> {
+    match serde_json::from_slice::<TranscriptItems>(raw) {
+        Ok(TranscriptItems(Some(items))) => Ok(items),
+        Ok(_) => Err("expected {\"items\": [ {...}, ... ]}".to_string()),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -1876,6 +1902,10 @@ pub struct Agent {
     /// stays empty and `saved_len` holds the count until `ensure_items`.
     pub deferred: bool,
     pub deferred_sha: String,
+    /// The on-disk history could not be loaded (transcript and last_good
+    /// both invalid): saving would overwrite it, so saves refuse and the
+    /// turn stops until the person repairs the file.
+    pub transcript_load_error: Option<String>,
     pub steerable: bool,
     pub ws_off: bool,
     pub no_stream_options: bool,
@@ -1947,6 +1977,7 @@ impl Agent {
             state_loaded: false,
             deferred: false,
             deferred_sha: String::new(),
+            transcript_load_error: None,
             steerable: false,
             ws_off: false,
             no_stream_options: false,
@@ -2552,6 +2583,22 @@ impl Agent {
     /// event is the user-visible report.
     pub fn save_transcript(&mut self, good: bool) -> bool {
         self.ensure_items();
+        if let Some(error) = self.transcript_load_error.clone() {
+            self.meta
+                .insert("transcript_save_failed".into(), json!(true));
+            self.log(&format!(
+                "ERROR: refusing to save transcript over the unloadable history in {}: {error}",
+                self.h.join("transcript.json").display()
+            ));
+            self.journal(
+                "transcript_save_failed",
+                obj(
+                    json!({"path": self.h.join("transcript.json").to_string_lossy(),
+                           "error": error, "items": self.items.len()}),
+                ),
+            );
+            return false;
+        }
         if let Some(frozen) =
             imagefiles::capture(&self.items, self.provider.name(), &self.cfg, &self.h)
         {
@@ -2617,17 +2664,7 @@ impl Agent {
             return;
         }
         let tail: Vec<Value> = self.items[self.saved_len.min(self.items.len())..].to_vec();
-        let parsed: Result<Vec<Value>, String> = (|| {
-            let data: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-            let items = match data {
-                Value::Object(mut o) => o.remove("items").unwrap_or(Value::Null),
-                other => other,
-            };
-            match items {
-                Value::Array(items) if items.iter().all(Value::is_object) => Ok(items),
-                _ => Err("expected {\"items\": [ {...}, ... ]}".to_string()),
-            }
-        })();
+        let parsed = transcript_items(&raw);
         let items = match parsed {
             Ok(items) => items,
             Err(exc) => {
@@ -2647,6 +2684,7 @@ impl Agent {
         let new_len = items.len();
         self.items = items;
         self.items.extend(tail.iter().cloned());
+        self.transcript_load_error = None;
         self.transcript_sha = sha_hex(&raw);
         self.transcript_stat = stat;
         self.edited_pending = true;
@@ -2699,13 +2737,18 @@ impl Agent {
         };
         if self.deferred {
             // Take up the other process's meta and count without parsing
-            // its items; they load (and repair) at first real use.
+            // its items; they load (and repair) at first real use. An
+            // unloadable transcript is not taken up at all.
+            if crate::session::defer_transcript(self, Some(&raw)).is_err() {
+                return false;
+            }
             self.load_meta();
-            crate::session::defer_transcript(self, Some(&raw));
             self.context_est = None;
             return true;
         }
-        self.load_state();
+        if self.load_state().is_err() {
+            return false;
+        }
         self.context_est = None;
         true
     }
@@ -2719,58 +2762,140 @@ impl Agent {
         );
     }
 
-    pub(crate) fn load_meta(&mut self) -> bool {
-        let meta = read_json(&self.state_dir.join("meta.json"), Value::Null);
-        let Value::Object(meta) = meta else {
-            return false;
+    /// The counters from meta.json, applied to `self.meta`; a missing or
+    /// non-object file is no counters, never proof there is no history.
+    /// A missing or invalid turn counter is recovered from the outputs
+    /// and journal already on disk. Returns the counters as read, so the
+    /// caller can tell what was actually recorded (e.g. `cost_usd`).
+    pub(crate) fn load_meta(&mut self) -> Map<String, Value> {
+        let meta = match read_json(&self.state_dir.join("meta.json"), Value::Null) {
+            Value::Object(meta) => meta,
+            _ => Map::new(),
         };
-        if meta.is_empty() {
-            return false;
+        self.meta.extend(meta.clone());
+        let turn_ok = matches!(meta.get("turn"), Some(Value::Number(n))
+            if n.as_i64().is_some_and(|t| t >= 0));
+        if !turn_ok {
+            let recovered = self.recover_turn();
+            self.meta.insert("turn".into(), json!(recovered));
         }
-        self.meta.extend(meta);
         self.edited_pending = truthy(self.meta.get("transcript_edit_pending"));
-        true
+        meta
     }
 
-    pub fn load_state(&mut self) -> bool {
-        if !self.load_meta() {
-            return false;
+    fn recover_turn(&self) -> i64 {
+        // A crash can leave an output on disk before the corresponding
+        // journal entry or counter update.
+        let mut last = 0i64;
+        if let Ok(entries) = std::fs::read_dir(&self.out_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let Some(rest) = name.strip_prefix('t') else {
+                    continue;
+                };
+                let Some((turn, call)) = rest.split_once("_c") else {
+                    continue;
+                };
+                let Some(call) = call.strip_suffix(".txt") else {
+                    continue;
+                };
+                if !turn.is_empty()
+                    && turn.bytes().all(|b| b.is_ascii_digit())
+                    && !call.is_empty()
+                    && call.bytes().all(|b| b.is_ascii_digit())
+                {
+                    last = last.max(turn.parse::<i64>().unwrap_or(i64::MAX));
+                }
+            }
         }
+        if let Ok(file) = std::fs::File::open(self.log_dir.join("journal.jsonl")) {
+            use std::io::BufRead as _;
+            let mut reader = std::io::BufReader::new(file);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match reader.read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                // The last write may have been interrupted; skip bad lines.
+                if let Ok(Value::Object(record)) = serde_json::from_slice::<Value>(&line) {
+                    if let Some(turn) = record
+                        .get("turn")
+                        .and_then(Value::as_i64)
+                        .filter(|_| record["turn"].is_i64() || record["turn"].is_u64())
+                    {
+                        last = last.max(turn);
+                    }
+                }
+            }
+        }
+        last
+    }
+
+    /// Resume after a restart. Returns True when a previous state existed:
+    /// counters, or a transcript recovered without them. An unloadable
+    /// transcript with no valid last_good copy is an error, never a fresh
+    /// session that would overwrite the history.
+    pub fn load_state(&mut self) -> Result<bool, String> {
+        let meta = self.load_meta();
         self.deferred = false;
         let p = self.h.join("transcript.json");
-        if p.exists() {
-            let raw = std::fs::read(&p).unwrap_or_default();
-            self.load_transcript_raw(&raw);
+        if !p.exists() {
+            self.transcript_load_error = None;
+            return Ok(!meta.is_empty());
         }
-        true
+        let raw = std::fs::read(&p).map_err(|e| {
+            let error = format!("could not read {}: {e}", p.display());
+            self.transcript_load_error = Some(error.clone());
+            error
+        })?;
+        self.load_transcript_raw(&raw)?;
+        // A crash can leave the conversation on disk before its counters.
+        // Missing spend isn't zero spend.
+        if !self.items.is_empty() && !meta.contains_key("cost_usd") {
+            self.meta.insert("cost_known".into(), json!(false));
+        }
+        Ok(!meta.is_empty() || !self.items.is_empty())
     }
 
     /// Items from transcript bytes exactly as `load_state` reads them,
-    /// last_good fallback included; the sha stays synchronous so sync()
-    /// and load_transcript_if_edited() can detect another process's edit.
-    pub(crate) fn load_transcript_raw(&mut self, raw: &[u8]) {
-        let items = serde_json::from_slice::<TranscriptItems>(raw)
-            .ok()
-            .and_then(|t| t.0);
-        match items {
-            Some(items) => {
+    /// last_good fallback included (validated the same way); the sha stays
+    /// synchronous so sync() and load_transcript_if_edited() can detect
+    /// another process's edit. When neither copy loads, the error is
+    /// recorded and returned, and the items are left untouched.
+    pub(crate) fn load_transcript_raw(&mut self, raw: &[u8]) -> Result<(), String> {
+        match transcript_items(raw) {
+            Ok(items) => {
                 self.items = items;
                 self.transcript_sha = sha_hex(raw);
             }
-            None => {
-                let good = read_json(
-                    &self.state_dir.join("transcript.last_good.json"),
-                    json!({"items": []}),
-                );
-                self.items = good
-                    .get("items")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                self.transcript_sha = String::new();
+            Err(exc) => {
+                let good_path = self.state_dir.join("transcript.last_good.json");
+                let recovered = std::fs::read(&good_path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|good| transcript_items(&good));
+                match recovered {
+                    Ok(items) => {
+                        self.items = items;
+                        self.transcript_sha = String::new();
+                    }
+                    Err(good_exc) => {
+                        let error = format!(
+                            "transcript.json could not be loaded ({exc}) and \
+                             transcript.last_good.json could not be loaded either ({good_exc}); \
+                             refusing to overwrite the existing history"
+                        );
+                        self.transcript_load_error = Some(error.clone());
+                        return Err(error);
+                    }
+                }
             }
         }
+        self.transcript_load_error = None;
         self.saved_len = self.items.len();
+        Ok(())
     }
 
     /// Item count without materializing a deferred transcript.
@@ -3691,6 +3816,9 @@ impl Agent {
 
     pub async fn compact_context(&mut self, force: bool) -> AgentResult<bool> {
         self.ensure_items();
+        if let Some(error) = &self.transcript_load_error {
+            return Err(AgentError::Other(error.clone()));
+        }
         let Ok(opts) = compaction::settings(&self.cfg) else {
             return Ok(false);
         };
@@ -5836,7 +5964,7 @@ impl Agent {
     }
 
     pub fn start(&mut self) -> Result<bool, String> {
-        let resumed = self.load_state();
+        let resumed = self.load_state()?;
         self.start_common()?;
         if resumed {
             self.repair_tool_pairs();
@@ -5848,10 +5976,21 @@ impl Agent {
     /// hashed (the baseline external-edit detection compares against) but
     /// not parsed, and unpaired calls are not repaired, until first use.
     pub fn start_lazy(&mut self) -> Result<bool, String> {
-        let resumed = self.load_meta();
+        let meta = self.load_meta();
         self.start_common()?;
-        if resumed && self.h.join("transcript.json").exists() {
-            crate::session::defer_transcript(self, None);
+        let mut resumed = !meta.is_empty();
+        if self.h.join("transcript.json").exists() {
+            // Recovery without counters applies here too: a transcript on
+            // its own is a resumed session, its spend unknown, and an
+            // unloadable one (no valid last_good) fails the open instead
+            // of being overwritten as fresh.
+            crate::session::defer_transcript(self, None)?;
+            if self.saved_len > 0 {
+                resumed = true;
+                if !meta.contains_key("cost_usd") {
+                    self.meta.insert("cost_known".into(), json!(false));
+                }
+            }
         }
         Ok(resumed)
     }
@@ -5897,6 +6036,9 @@ impl Agent {
         let _lock = self.session_lock()?;
         self.sync();
         self.load_transcript_if_edited("between turns");
+        if let Some(error) = &self.transcript_load_error {
+            return Err(AgentError::Other(error.clone()));
+        }
         let item = self.provider_user(vec![json!({"type": "input_text", "text": text})]);
         self.items.push(item);
         self.journal("user", obj(json!({"text": text, "context_only": true})));
@@ -6026,6 +6168,9 @@ impl Agent {
         self.interactive = interactive;
         self.refresh_tools();
         self.ensure_items();
+        if let Some(error) = &self.transcript_load_error {
+            return Err(AgentError::Other(error.clone()));
+        }
         if self.gate.user_message.trim().is_empty() {
             self.gate
                 .start_user(turngate::last_user_message(&self.items));
@@ -7208,8 +7353,8 @@ mod tests {
         assert!(!journal.contains("tool_result_repair"), "{journal}");
 
         // load_state shapes: extra root fields, duplicate items keys (last
-        // wins, as a Value parse), and last-good fallback for a root
-        // array, non-array items, and invalid JSON.
+        // wins, as a Value parse), a bare list, and last-good fallback for
+        // non-object items, non-array items, and invalid JSON.
         for (raw, expected, sha) in [
             (
                 r#"{"items": [{"a": 1}], "x": [1, 2]}"#,
@@ -7221,7 +7366,9 @@ mod tests {
                 json!([{"b": 2}]),
                 true,
             ),
-            (r#"[{"a": 1}]"#, json!([{"good": 1}]), false),
+            (r#"[{"a": 1}]"#, json!([{"a": 1}]), true),
+            (r#"{"items": [1]}"#, json!([{"good": 1}]), false),
+            (r#"[1]"#, json!([{"good": 1}]), false),
             (r#"{"items": {"a": 1}}"#, json!([{"good": 1}]), false),
             (r#"{"items": ["#, json!([{"good": 1}]), false),
         ] {
@@ -7239,7 +7386,7 @@ mod tests {
             .unwrap();
             std::fs::write(h.join("transcript.json"), raw).unwrap();
             let mut agent = agent_at(&h);
-            assert!(agent.load_state(), "{raw}");
+            assert!(agent.load_state().unwrap(), "{raw}");
             assert_eq!(Value::Array(agent.items.clone()), expected, "{raw}");
             assert_eq!(!agent.transcript_sha.is_empty(), sha, "{raw}");
             assert_eq!(agent.saved_len, agent.items.len(), "{raw}");
@@ -8612,6 +8759,233 @@ mod tests {
         assert_eq!(status, "stopped_max_cost");
         assert_eq!(seen.lock().unwrap().len(), 1);
         assert_eq!(agent.items, original);
+    }
+
+    #[tokio::test]
+    async fn recover_history_without_counters() {
+        for counters in [
+            None,
+            Some(json!({})),
+            Some(json!([])),
+            Some(json!([1])),
+            Some(json!({"turn": 2})),
+        ] {
+            let (h, _work) = session("recover-counters", json!({}));
+            let mut first = agent_at(&h);
+            assert!(!first.start().unwrap());
+            first.items = vec![
+                first.provider_user(vec![json!({
+                    "type": "input_text", "text": "original question"
+                })]),
+                json!({"type": "message", "role": "assistant",
+                       "content": [{"type": "output_text", "text": "prior work"}]}),
+            ];
+            first.save_transcript(true);
+            if let Some(counters) = &counters {
+                std::fs::write(h.join(".state").join("meta.json"), counters.to_string()).unwrap();
+            }
+            let original = first.items.clone();
+            drop(first);
+            let mut agent = agent_at(&h);
+            let (_script, seen) = scripted(&mut agent, vec![Ok(say("continued"))]);
+            assert_eq!(agent.run().await.unwrap(), 0, "counters={counters:?}");
+            assert_eq!(transcript(&h)[..2], original[..], "counters={counters:?}");
+            let sent = seen.lock().unwrap()[0]["items"].to_string();
+            assert!(sent.contains("prior work"), "{sent}");
+            assert!(!sent.contains("Create hello.txt"), "{sent}");
+            assert_eq!(
+                meta(&h)["cost_known"],
+                json!(false),
+                "counters={counters:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_accepts_an_edited_list_but_never_overwrites_invalid_history() {
+        for wrapped in [true, false] {
+            let (h, _work) = session("recover-invalid", json!({}));
+            let items = vec![json!({"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": "kept"}]})];
+            let raw = if wrapped {
+                json!({"items": items}).to_string()
+            } else {
+                json!(items).to_string()
+            };
+            std::fs::write(h.join("transcript.json"), &raw).unwrap();
+            let mut agent = agent_at(&h);
+            assert!(agent.start().unwrap(), "wrapped={wrapped}");
+            assert_eq!(agent.items, items, "wrapped={wrapped}");
+            drop(agent);
+            let invalid = if wrapped {
+                json!({"items": [1]}).to_string()
+            } else {
+                json!([1]).to_string()
+            };
+            std::fs::write(h.join("transcript.json"), &invalid).unwrap();
+            let mut agent = agent_at(&h);
+            assert!(agent.run().await.is_err(), "wrapped={wrapped}");
+            assert_eq!(
+                std::fs::read_to_string(h.join("transcript.json")).unwrap(),
+                invalid,
+                "wrapped={wrapped}"
+            );
+            // The lazy open refuses too, and leaves the file alone.
+            let mut agent = agent_at(&h);
+            assert!(agent.start_lazy().is_err(), "wrapped={wrapped}");
+            assert_eq!(
+                std::fs::read_to_string(h.join("transcript.json")).unwrap(),
+                invalid,
+                "wrapped={wrapped}"
+            );
+        }
+    }
+
+    #[test]
+    fn last_good_copy_is_validated_when_counters_are_missing() {
+        let (h, _work) = session("recover-last-good", json!({}));
+        let mut original = agent_at(&h);
+        original.items = vec![json!({"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "last accepted"}]})];
+        original.save_transcript(true);
+        let expected = original.items.clone();
+        drop(original);
+        std::fs::write(h.join("transcript.json"), "{").unwrap();
+        let mut resumed = agent_at(&h);
+        assert!(resumed.start().unwrap());
+        assert_eq!(resumed.items, expected);
+        assert_eq!(resumed.meta["cost_known"], json!(false));
+        drop(resumed);
+        // A bare-list last_good is validated the same way and accepted.
+        std::fs::write(
+            h.join(".state").join("transcript.last_good.json"),
+            json!(expected).to_string(),
+        )
+        .unwrap();
+        let mut resumed = agent_at(&h);
+        assert!(resumed.start().unwrap());
+        assert_eq!(resumed.items, expected);
+        drop(resumed);
+        // An invalid last_good does not rescue an invalid transcript.
+        std::fs::write(
+            h.join(".state").join("transcript.last_good.json"),
+            json!({"items": [1]}).to_string(),
+        )
+        .unwrap();
+        let mut resumed = agent_at(&h);
+        assert!(resumed.start().is_err());
+        assert_eq!(
+            std::fs::read_to_string(h.join("transcript.json")).unwrap(),
+            "{"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_keeps_previous_command_output() {
+        for journal in [true, false] {
+            let (h, _work) = session("recover-output", json!({}));
+            let mut agent = agent_at(&h);
+            scripted(
+                &mut agent,
+                vec![
+                    Ok(call_bash("c1", "printf previous")),
+                    Ok(say("first reply")),
+                ],
+            );
+            assert_eq!(agent.run().await.unwrap(), 0);
+            drop(agent);
+            let outputs = h.join("log").join("outputs");
+            let old = outputs.join("t001_c1.txt");
+            let saved = std::fs::read(&old).unwrap();
+            let original = transcript(&h);
+            std::fs::remove_file(h.join(".state").join("meta.json")).unwrap();
+            if journal {
+                use std::io::Write as _;
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(h.join("log").join("journal.jsonl"))
+                    .unwrap();
+                f.write_all(b"{\"turn\":").unwrap();
+            } else {
+                std::fs::remove_file(h.join("log").join("journal.jsonl")).unwrap();
+            }
+            let mut agent = agent_at(&h);
+            scripted(
+                &mut agent,
+                vec![Ok(call_bash("c2", "printf next")), Ok(say("second reply"))],
+            );
+            assert_eq!(agent.run().await.unwrap(), 0, "journal={journal}");
+            assert_eq!(
+                transcript(&h)[..original.len()],
+                original[..],
+                "journal={journal}"
+            );
+            assert_eq!(std::fs::read(&old).unwrap(), saved, "journal={journal}");
+            let new = outputs.join(if journal {
+                "t003_c1.txt"
+            } else {
+                "t002_c1.txt"
+            });
+            assert!(
+                std::fs::read(&new)
+                    .unwrap()
+                    .windows(4)
+                    .any(|w| w == b"next"),
+                "journal={journal} new={}",
+                new.display()
+            );
+            assert_eq!(meta(&h)["cost_known"], json!(false), "journal={journal}");
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_counters_with_budget_keeps_history_without_spending() {
+        let (h, _work) = session("recover-budget", json!({"max_cost_usd": 1}));
+        let original = vec![json!({"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "previous answer"}]})];
+        std::fs::write(
+            h.join("transcript.json"),
+            json!({"items": original}).to_string(),
+        )
+        .unwrap();
+        let mut agent = agent_at(&h);
+        let (_script, seen) = scripted(&mut agent, vec![Ok(say("unexpected"))]);
+        assert_eq!(agent.run().await.unwrap(), 0);
+        assert_eq!(meta(&h)["status"], json!("stopped_max_cost"));
+        assert_eq!(meta(&h)["cost_known"], json!(false));
+        assert_eq!(transcript(&h), original);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn lazy_open_recovers_history_and_turn_without_counters() {
+        let (h, _work) = session("recover-lazy", json!({}));
+        let items = vec![
+            json!({"type": "message", "role": "user",
+                   "content": [{"type": "input_text", "text": "hi"}]}),
+            json!({"type": "message", "role": "assistant",
+                   "content": [{"type": "output_text", "text": "yo"}]}),
+        ];
+        std::fs::write(
+            h.join("transcript.json"),
+            json!({"items": items}).to_string(),
+        )
+        .unwrap();
+        // Turn recovery: an output file ahead of the journal wins.
+        let mut agent = agent_at(&h);
+        std::fs::write(agent.out_dir.join("t005_c1.txt"), "old").unwrap();
+        std::fs::write(
+            agent.log_dir.join("journal.jsonl"),
+            "{\"turn\": 3, \"kind\": \"user\"}\n{\"turn\":\n",
+        )
+        .unwrap();
+        assert!(agent.start_lazy().unwrap());
+        assert!(agent.deferred && agent.items.is_empty() && agent.items_len() == 2);
+        assert_eq!(agent.meta["turn"], json!(5));
+        assert_eq!(agent.meta["cost_known"], json!(false));
+        agent.ensure_items();
+        assert_eq!(agent.items, items);
+        assert!(agent.transcript_load_error.is_none());
     }
 
     #[test]
