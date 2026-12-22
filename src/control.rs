@@ -967,6 +967,11 @@ impl Inner {
             .collect()
     }
 
+    /// How many messages the person sent as turns, without rebuilding the timeline.
+    fn asked_count(&self) -> i64 {
+        export::asked_count(&self.dir)
+    }
+
     fn messages(&self) -> Vec<Value> {
         std::fs::read_to_string(self.dir.join("messages.json"))
             .ok()
@@ -1363,7 +1368,7 @@ impl Controller {
         let images_len = images.len();
         self.inner.emit(obj(json!({
             "type": "user", "text": text, "images": images_len,
-            "n": self.inner.asked().len(),
+            "n": self.inner.asked_count(),
         })));
         let inner = Arc::clone(&self.inner);
         let worker = std::thread::Builder::new()
@@ -1931,6 +1936,11 @@ impl Controller {
         self.inner.state().elsewhere
     }
 
+    /// How many messages the person sent as turns, without rebuilding the timeline.
+    pub fn asked_count(&self) -> i64 {
+        self.inner.asked_count()
+    }
+
     pub fn asked_at(&self) -> f64 {
         self.inner.state().asked_at
     }
@@ -2385,12 +2395,12 @@ impl Controller {
     pub fn rewind_preview(&self, n: i64) -> Result<Map<String, Value>, ControlError> {
         let inner = &self.inner;
         inner.idle()?;
-        let shown = inner.asked();
+        let count = inner.asked_count();
         let records = inner.messages();
-        if n < 0 || n as usize >= shown.len() {
+        if n < 0 || n >= count {
             return Err(ControlError::new("There is no such message to go back to."));
         }
-        let at = n - (shown.len() as i64 - records.len() as i64);
+        let at = n - (count - records.len() as i64);
         let record = if at >= 0 && (at as usize) < records.len() {
             records[at as usize].as_object().cloned()
         } else {
@@ -2906,7 +2916,7 @@ fn work(inner: &Arc<Inner>, text: String, images: Images) {
                 "type": "user", "text": text, "images": images.len(),
                 "queue_id": entry.as_ref()
                     .and_then(|e| e.get("id").cloned()).unwrap_or(Value::Null),
-                "pics": pics, "n": inner.asked().len(),
+                "pics": pics, "n": inner.asked_count(),
             })));
         }
     }

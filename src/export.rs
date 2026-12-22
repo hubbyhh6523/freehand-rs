@@ -22,54 +22,113 @@ pub const MAX_OUTPUT_LINES: usize = 400;
 pub const OLD_TEXT_CUT: usize = 4000; // before 0.1 the journal kept this many characters of a reply
 
 pub fn journal(d: &Path) -> Vec<Value> {
-    let Ok(text) = std::fs::read_to_string(d.join("log").join("journal.jsonl")) else {
+    let Ok(raw) = std::fs::read(d.join("log").join("journal.jsonl")) else {
         return Vec::new();
     };
-    parse_journal(&text)
+    parse_journal(&raw)
 }
 
-/// Parse journal lines borrowing slices of *text* instead of copying every
-/// line. Python's splitlines also breaks on \r, \x0b, \x0c, \x1c-\x1e, \x85,
-/// \u2028 and \u2029; a text (or, failing that, a single line) containing
-/// none of those splits on \n alone exactly as splitlines does, and anything
-/// else takes the old py_splitlines path, so the events are unchanged —
-/// including a separator inside a string value, which drops that event.
-fn parse_journal(text: &str) -> Vec<Value> {
-    let mut out = Vec::with_capacity(text.len() / 320 + 1);
-    if !has_splitline_special(text) {
-        for line in text.split('\n') {
-            if let Ok(value) = serde_json::from_str::<Value>(line) {
-                out.push(value);
-            }
-        }
-        return out;
-    }
-    for chunk in text.split('\n') {
-        // A trailing \r is the \r\n pair splitlines consumed as one break.
-        let line = chunk.strip_suffix('\r').unwrap_or(chunk);
-        if has_splitline_special(line) {
-            for raw in py_splitlines(line) {
-                if let Ok(value) = serde_json::from_str::<Value>(&raw) {
-                    out.push(value);
-                }
-            }
-        } else if let Ok(value) = serde_json::from_str::<Value>(line) {
+/// Only LF separates JSONL records (upstream 74db2df): Unicode line separators
+/// can be part of the message being rewound, so they no longer split a record
+/// (the old splitlines parse dropped such an event).
+fn parse_journal(raw: &[u8]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(raw.len() / 320 + 1);
+    for line in raw.split(|b| *b == b'\n') {
+        if let Ok(value) = serde_json::from_slice::<Value>(line) {
             out.push(value);
         }
     }
     out
 }
 
-fn has_splitline_special(text: &str) -> bool {
-    text.contains('\r')
-        || text.contains('\u{b}')
-        || text.contains('\u{c}')
-        || text.contains('\u{1c}')
-        || text.contains('\u{1d}')
-        || text.contains('\u{1e}')
-        || text.contains('\u{85}')
-        || text.contains('\u{2028}')
-        || text.contains('\u{2029}')
+/// The `kind` written up front in a journal record, without parsing it:
+/// `{"ts": ..., "turn": ..., "kind": "..."}` or `{"kind": "..."}` (the two
+/// shapes the journal writer and hand-written records use). None when the
+/// record does not start that way, so the caller parses it whole.
+fn kind_up_front(raw: &[u8]) -> Option<&[u8]> {
+    fn ws(raw: &[u8], mut at: usize) -> usize {
+        while at < raw.len() && matches!(raw[at], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+            at += 1;
+        }
+        at
+    }
+    fn lit(raw: &[u8], at: usize, text: &[u8]) -> Option<usize> {
+        raw[at..].starts_with(text).then_some(at + text.len())
+    }
+    // `"key"\s*:\s*` then a bare token `[^,}\s]+`, then `\s*,\s*`.
+    fn field(raw: &[u8], at: usize, key: &[u8]) -> Option<usize> {
+        let at = lit(raw, ws(raw, at), key)?;
+        let at = lit(raw, ws(raw, at), b":")?;
+        let start = ws(raw, at);
+        let mut end = start;
+        while end < raw.len()
+            && !matches!(
+                raw[end],
+                b',' | b'}' | b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c
+            )
+        {
+            end += 1;
+        }
+        if end == start {
+            return None;
+        }
+        lit(raw, ws(raw, end), b",").map(|at| ws(raw, at))
+    }
+    fn kind_value(raw: &[u8], at: usize) -> Option<&[u8]> {
+        let at = lit(raw, ws(raw, at), b"\"kind\"")?;
+        let at = lit(raw, ws(raw, at), b":")?;
+        let start = lit(raw, ws(raw, at), b"\"")?;
+        let mut end = start;
+        while end < raw.len() && raw[end] != b'"' && raw[end] != b'\\' {
+            end += 1;
+        }
+        (end < raw.len() && raw[end] == b'"').then_some(&raw[start..end])
+    }
+    let at = lit(raw, ws(raw, 0), b"{")?;
+    if let Some(kind) = kind_value(raw, at) {
+        return Some(kind);
+    }
+    let at = field(raw, at, b"\"ts\"")?;
+    if let Some(kind) = kind_value(raw, at) {
+        return Some(kind);
+    }
+    let at = field(raw, at, b"\"turn\"")?;
+    kind_value(raw, at)
+}
+
+/// How many messages the person sent as turns, without rebuilding the timeline
+/// (upstream 74db2df): unrelated records are skipped by the kind written up
+/// front, without parsing their (potentially huge) bodies.
+pub fn asked_count(d: &Path) -> i64 {
+    let Ok(raw) = std::fs::read(d.join("log").join("journal.jsonl")) else {
+        return 0;
+    };
+    let mut count = 0i64;
+    for raw in raw.split(|b| *b == b'\n') {
+        if let Some(kind) = kind_up_front(raw) {
+            if kind != b"user" && kind != b"rewind" {
+                continue;
+            }
+        }
+        let Ok(ev) = serde_json::from_slice::<Value>(raw) else {
+            continue;
+        };
+        match ev.get("kind").and_then(Value::as_str) {
+            Some("user") => {
+                if !truthy(ev.get("context_only")) && !truthy(ev.get("queued")) {
+                    count += 1;
+                }
+            }
+            Some("rewind") => {
+                let n = py_int(ev.get("users")).max(0);
+                if n < count {
+                    count = n;
+                }
+            }
+            _ => {}
+        }
+    }
+    count
 }
 
 /// A tool call's arguments from the journal. Before 0.1 the journal kept only the first 3000
@@ -3157,43 +3216,93 @@ mod tests {
     }
 
     #[test]
-    fn journal_splitlines_separators_match_the_old_parse() {
-        // Every Python splitlines separator, empty lines, and a tail with no
-        // newline: journal() must yield exactly what splitting the whole text
-        // with py_splitlines and parsing each piece yielded before.
-        let dir = tempdir("splitlines");
+    fn journal_splits_on_lf_only() {
+        // Upstream 74db2df: only LF separates records, so a Unicode line
+        // separator inside a message no longer drops (or splits) the event.
+        let dir = tempdir("lf-only");
         std::fs::create_dir_all(dir.join("log")).unwrap();
         let a = "{\"kind\":\"user\",\"text\":\"a\",\"ts\":1}";
         let b = "{\"kind\":\"assistant\",\"text\":\"b\",\"ts\":2}";
-        // A separator inside a JSON string value splits the line there in the
-        // old parse too, so the event is dropped either way.
-        let inside = "{\"kind\":\"assistant\",\"text\":\"x\u{2028}y\"}";
-        let inside85 = "{\"kind\":\"assistant\",\"text\":\"x\u{85}y\"}";
-        let cases: Vec<String> = vec![
-            format!("{a}\n{b}\n"),
-            format!("{a}\r\n{b}\r\n"),
-            format!("{a}\r{b}\r"),
-            format!("{a}\u{b}{b}\u{c}"),
-            format!("{a}\u{85}{b}\u{2028}"),
-            format!("{a}\u{2029}{b}\u{1c}"),
-            format!("{a}\u{1d}{b}\u{1e}"),
-            format!("\n\n{a}\n\n\n{b}"), // empty lines, tail without newline
-            format!("{a}\r\r\n{b}"),
-            format!("{a}\n{inside}\n{b}\n"),
-            format!("{a}\n{inside85}\n{b}\n"),
-            format!("{a}\nnot json\n123\n\"str\"\n[1,2]\n{b}"),
-            String::new(),
-            "\n".to_string(),
-            a.to_string(),
+        let inside = "{\"kind\":\"user\",\"text\":\"x\u{2028}y\u{85}z\"}";
+        let cases: Vec<(String, Vec<Value>)> = vec![
+            (
+                format!("{a}\n{b}\n"),
+                vec![
+                    serde_json::from_str(a).unwrap(),
+                    serde_json::from_str(b).unwrap(),
+                ],
+            ),
+            // CRLF: the \r is JSON whitespace after the record.
+            (
+                format!("{a}\r\n{b}\r\n"),
+                vec![
+                    serde_json::from_str(a).unwrap(),
+                    serde_json::from_str(b).unwrap(),
+                ],
+            ),
+            // A bare \r no longer separates: one unparseable line.
+            (format!("{a}\r{b}\r"), vec![]),
+            (
+                format!("{inside}\n{b}"),
+                vec![
+                    serde_json::from_str(inside).unwrap(),
+                    serde_json::from_str(b).unwrap(),
+                ],
+            ),
+            (
+                format!("\n\n{a}\nnot json\n123\n{b}"),
+                vec![
+                    serde_json::from_str(a).unwrap(),
+                    json!(123),
+                    serde_json::from_str(b).unwrap(),
+                ],
+            ),
+            (String::new(), vec![]),
+            (a.to_string(), vec![serde_json::from_str(a).unwrap()]),
         ];
-        for text in &cases {
+        for (text, expected) in &cases {
             std::fs::write(dir.join("log").join("journal.jsonl"), text).unwrap();
-            let expected: Vec<Value> = py_splitlines(text)
-                .iter()
-                .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
-                .collect();
-            assert_eq!(journal(&dir), expected, "journal text: {text:?}");
+            assert_eq!(&journal(&dir), expected, "journal text: {text:?}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asked_count_matches_the_timeline() {
+        let dir = tempdir("asked-count");
+        let events = [
+            json!({"ts": 1, "turn": 1, "kind": "user", "text": "one"}),
+            json!({"ts": 2, "kind": "user", "text": "typed while working", "queued": true}),
+            json!({"ts": 3, "kind": "user", "text": "[harness] shared", "context_only": true}),
+            json!({"ts": 4, "kind": "assistant", "text": "answer"}),
+            json!({"kind": "tool_call", "tool": "bash", "args": "{\"command\":\"true\"}"}),
+            json!({"kind": "tool_result", "tool": "bash", "exit_code": 0}),
+            json!({"ts": 5, "kind": "user", "text": "two"}),
+            json!({"ts": 6, "kind": "user", "text": "three"}),
+            json!({"kind": "rewind", "users": 1}),
+            json!({"ts": 7, "kind": "user", "text": "replacement"}),
+            json!({"kind": "rewind", "users": 50}),
+            json!({"kind": "rewind", "users": 0}),
+            json!({"ts": 8, "kind": "user", "text": "four\u{2028}still one"}),
+            json!({"ts": 9, "kind": "user", "text": "queued after", "queued": true}),
+        ];
+        write_journal(&dir, &events);
+        let timeline_count = timeline(&dir)
+            .iter()
+            .filter(|e| {
+                e.get("kind").and_then(Value::as_str) == Some("user") && !truthy(e.get("queued"))
+            })
+            .count() as i64;
+        assert_eq!(asked_count(&dir), timeline_count);
+        assert_eq!(asked_count(&dir), 1);
+        // Missing and malformed journals count nothing they cannot read.
+        assert_eq!(asked_count(&dir.join("missing")), 0);
+        std::fs::write(
+            dir.join("log").join("journal.jsonl"),
+            "\nnot json\n{\"kind\":\"user\",\"text\":\"cut off\"}\n{\"kind\":\"unknown\"}\n{\"no_kind\":true}\n{\"kind\":\"user\",\"text\":\"first\"}\n{\"kind\":\"rewind\",\"users\":null}\n{\"text\":\"odd order\",\"kind\":\"user\"}\n{\"kind\":\"user\",\"text\":\"compact\"}",
+        )
+        .unwrap();
+        assert_eq!(asked_count(&dir), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
