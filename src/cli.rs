@@ -49,6 +49,7 @@ pub const KEY_SERVICES: &[(&str, &str, &str, &str)] = &[
         providers::CHAT,
         "OPENROUTER_API_KEY",
     ),
+    ("aimlapi", "AI/ML API", providers::CHAT, "AIMLAPI_API_KEY"),
     ("gemini", "Google Gemini", providers::CHAT, "GEMINI_API_KEY"),
     ("deepseek", "DeepSeek", providers::CHAT, "DEEPSEEK_API_KEY"),
     ("kimi", "Moonshot Kimi", providers::CHAT, "MOONSHOT_API_KEY"),
@@ -5335,7 +5336,15 @@ mod tests {
 
     #[test]
     fn key_services_cover_the_login_choices() {
-        assert_eq!(KEY_SERVICES.len(), 20);
+        assert_eq!(KEY_SERVICES.len(), 21);
+        // aimlapi sits right after openrouter, in both preset lists.
+        let names: Vec<&str> = KEY_SERVICES.iter().map(|(name, _, _, _)| *name).collect();
+        let at = names.iter().position(|name| *name == "openrouter").unwrap();
+        assert_eq!(names[at + 1], "aimlapi");
+        assert_eq!(
+            KEY_SERVICES[at + 1],
+            ("aimlapi", "AI/ML API", providers::CHAT, "AIMLAPI_API_KEY")
+        );
         assert_eq!(GOOGLE_SERVICES.len(), 2);
         let ns = parse(&["login", "--key-env", "MY_KEY"]).unwrap();
         let (label, provider, name) = key_target(&ns).unwrap();

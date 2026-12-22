@@ -229,6 +229,16 @@ pub fn services() -> Map<String, Value> {
             ]),
         ),
         (
+            "aimlapi",
+            spec(&[
+                ("label", s("AI/ML API")),
+                ("provider", s(providers::CHAT)),
+                ("api_key_env", s("AIMLAPI_API_KEY")),
+                ("api_base", s("https://api.aimlapi.com/v1")),
+                ("model", s("anthropic/claude-opus-5.5")),
+            ]),
+        ),
+        (
             "gemini",
             spec(&[
                 ("label", s("Google Gemini")),
@@ -4487,7 +4497,23 @@ mod tests {
             service_of("openai-chat", "https://example.invalid/v1"),
             None
         );
-        assert_eq!(services().len(), 22);
+        assert_eq!(services().len(), 23);
+        // aimlapi sits right after openrouter, with its preset values.
+        let services = services();
+        let names: Vec<&str> = services.keys().map(String::as_str).collect();
+        let at = names.iter().position(|name| *name == "openrouter").unwrap();
+        assert_eq!(names[at + 1], "aimlapi");
+        assert_eq!(services["aimlapi"]["label"], json!("AI/ML API"));
+        assert_eq!(services["aimlapi"]["provider"], json!(providers::CHAT));
+        assert_eq!(services["aimlapi"]["api_key_env"], json!("AIMLAPI_API_KEY"));
+        assert_eq!(
+            services["aimlapi"]["api_base"],
+            json!("https://api.aimlapi.com/v1")
+        );
+        assert_eq!(
+            services["aimlapi"]["model"],
+            json!("anthropic/claude-opus-5.5")
+        );
     }
 
     #[test]

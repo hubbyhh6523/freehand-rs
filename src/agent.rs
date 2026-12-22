@@ -71,6 +71,7 @@ pub const NON_RETRYABLE_CODES: &[&str] = &[
     "context_length_exceeded",
     "model_not_found",
     "content_policy_violation",
+    "invalid_prompt",
 ];
 
 // ---- pricing ---------------------------------------------------------------------------------------------------- //
@@ -8135,6 +8136,7 @@ mod tests {
 
     #[tokio::test]
     async fn non_retryable_error_ends_the_turn_with_failure_text() {
+        assert!(NON_RETRYABLE_CODES.contains(&"invalid_prompt"));
         let (h, _work) = session("autherr", json!({}));
         let mut agent = agent_at(&h);
         scripted(
