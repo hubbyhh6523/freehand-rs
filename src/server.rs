@@ -943,6 +943,26 @@ pub struct Hub {
 /// haystack (a session journal can be megabytes, searched per query).
 /// *needle* is already lowercased; ASCII needles scan bytes, others fall
 /// back to a lowercased copy for exact Unicode semantics.
+/// Python `str.casefold`: lowercase, plus the foldings lowercase leaves
+/// alone (ß -> ss, final sigma, ligatures).
+fn casefold(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            'ß' | 'ẞ' => out.push_str("ss"),
+            'ς' => out.push('σ'),
+            'ﬀ' => out.push_str("ff"),
+            'ﬁ' => out.push_str("fi"),
+            'ﬂ' => out.push_str("fl"),
+            'ﬃ' => out.push_str("ffi"),
+            'ﬄ' => out.push_str("ffl"),
+            'ﬅ' | 'ﬆ' => out.push_str("st"),
+            _ => out.extend(ch.to_lowercase()),
+        }
+    }
+    out
+}
+
 fn contains_ci(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
@@ -1497,6 +1517,85 @@ impl Hub {
                 }))
             })
             .collect()
+    }
+
+    /// Page one sidebar list independently of the polled overview (upstream
+    /// 66ea37a). Filter before slicing, even for older titles. `conversations`
+    /// is the no-project list; `sessions` needs a project `path`.
+    fn sidebar(&self, query: &Map<String, Value>) -> RouteResult<Map<String, Value>> {
+        let get = |key: &str| query.get(key).and_then(Value::as_str).unwrap_or_default();
+        let kind = get("kind");
+        let needle = casefold(get("q").trim());
+        let rows: Vec<Map<String, Value>> = match kind {
+            "projects" => {
+                let cwd = self.location(query)?;
+                self.projects(cwd.as_deref(), 1_000_000, &[], None)
+                    .into_iter()
+                    .map(|project| {
+                        let mut row = Map::new();
+                        for key in ["name", "path", "count", "missing", "archived"] {
+                            row.insert(
+                                key.into(),
+                                project.get(key).cloned().unwrap_or(Value::Null),
+                            );
+                        }
+                        row
+                    })
+                    .collect()
+            }
+            "conversations" | "sessions" if kind == "conversations" || !get("path").is_empty() => {
+                let project: Option<String> = if kind == "sessions" {
+                    Some(get("path").to_string())
+                } else {
+                    None
+                };
+                let mut rows: Vec<Map<String, Value>> = self
+                    .listed_sessions()
+                    .iter()
+                    .filter(|session_info| {
+                        truthy(session_info.get("interactive"))
+                            && !truthy(session_info.get("archived"))
+                            && session::project_path(session_info)
+                                .and_then(|v| v.as_str().map(str::to_string))
+                                == project
+                    })
+                    .map(|session_info| self.row(session_info))
+                    .collect();
+                // Stable: pinned first, each part newest first.
+                rows.sort_by_key(|row| row.get("pinned") != Some(&Value::Bool(true)));
+                rows
+            }
+            _ => return Err(ApiError::new(400, "Choose a sidebar list.").into()),
+        };
+        let key = if kind == "projects" { "name" } else { "title" };
+        let matches: Vec<Map<String, Value>> = if needle.is_empty() {
+            rows.clone()
+        } else {
+            rows.iter()
+                .filter(|row| casefold(&py_str(row.get(key))).contains(&needle))
+                .cloned()
+                .collect()
+        };
+        let decimal = |key: &str| -> Option<usize> {
+            let text = get(key);
+            if text.is_empty() || !text.chars().all(|ch| ch.is_ascii_digit()) {
+                return None;
+            }
+            Some(text.parse::<usize>().unwrap_or(usize::MAX))
+        };
+        let offset = decimal("offset").unwrap_or(0);
+        let pages = decimal("pages").unwrap_or(1).max(1);
+        let page: Vec<Map<String, Value>> = matches
+            .iter()
+            .skip(offset)
+            .take(pages.saturating_mul(MAX_LISTED))
+            .cloned()
+            .collect();
+        Ok(obj(json!({
+            "rows": page,
+            "total": rows.len(),
+            "matches": matches.len(),
+        })))
     }
 
     fn overview(
@@ -2635,6 +2734,9 @@ impl Hub {
                     .map_err(|e| Failure::Refused(ControlError::new(e)))?
             };
             return Ok(json_reply(models_reply(&cfg)?));
+        }
+        if parts == ["api", "sidebar"] {
+            return Ok(json_reply(self.sidebar(query)?));
         }
         if parts == ["api", "archived"] {
             // A project's archived sessions, which the list leaves out.
@@ -4535,6 +4637,78 @@ mod tests {
         );
         assert_eq!(status, 200);
         assert!(String::from_utf8_lossy(&body).starts_with("window.freehandSavedState="));
+    }
+
+    #[test]
+    fn sidebar_pages_filters_and_validates_kind() {
+        let fx = fixture("sidebar");
+        let seed = |id: &str, title: &str, project: Option<&Path>, extra: Value| {
+            let dir = fx.home.join("sessions").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut info = json!({
+                "id": id,
+                "cwd": project.map_or(fx.home.clone(), Path::to_path_buf).to_string_lossy(),
+                "project": project.map(|p| p.to_string_lossy().into_owned()),
+                "interactive": true,
+                "title": title,
+            });
+            if let (Value::Object(info), Value::Object(extra)) = (&mut info, extra) {
+                info.extend(extra);
+            }
+            std::fs::write(dir.join("session.json"), info.to_string()).unwrap();
+        };
+        for i in 0..65 {
+            seed(&format!("chat-{i}"), &format!("Chat {i}"), None, json!({}));
+        }
+        seed("pinned", "Straße notes", None, json!({"pinned": true}));
+        seed("archived", "Chat archived", None, json!({"archived": true}));
+        seed("in-project", "Project chat", Some(&fx.project), json!({}));
+
+        // First page: pinned first, archived and project sessions left out.
+        let (status, body) = fx.get("/api/sidebar?kind=conversations");
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["total"], 66);
+        assert_eq!(body["matches"], 66);
+        assert_eq!(body["rows"].as_array().unwrap().len(), MAX_LISTED);
+        assert_eq!(body["rows"][0]["id"], "pinned");
+        // Offset and pages slice the filtered list.
+        let (_, body) = fx.get("/api/sidebar?kind=conversations&offset=60&pages=2");
+        assert_eq!(body["rows"].as_array().unwrap().len(), 6);
+        let (_, body) = fx.get("/api/sidebar?kind=conversations&offset=nope&pages=0");
+        assert_eq!(body["rows"].as_array().unwrap().len(), MAX_LISTED);
+        // Search filters before slicing, casefolded (ß matches ss).
+        let (_, body) = fx.get("/api/sidebar?kind=conversations&q=STRASSE");
+        assert_eq!(body["matches"], 1);
+        assert_eq!(body["rows"][0]["title"], "Straße notes");
+        let (_, body) = fx.get("/api/sidebar?kind=conversations&q=chat%206");
+        assert_eq!(body["matches"], 6); // Chat 6, 60..64
+                                        // A project's sessions, and the projects list itself.
+        let path = percent_quote(&fx.project.to_string_lossy());
+        let (status, body) = fx.get(&format!("/api/sidebar?kind=sessions&path={path}"));
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["rows"][0]["id"], "in-project");
+        let (status, body) = fx.get("/api/sidebar?kind=projects");
+        assert_eq!(status, 200, "{body}");
+        let row = body["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["path"] == json!(fx.project.to_string_lossy()))
+            .expect("project listed");
+        assert_eq!(row["count"], 1);
+        assert_eq!(row["missing"], false);
+        assert!(row.get("sessions").is_none(), "row shape only: {row}");
+        // No list chosen, or sessions without a project: refused.
+        for url in [
+            "/api/sidebar",
+            "/api/sidebar?kind=everything",
+            "/api/sidebar?kind=sessions",
+        ] {
+            let (status, body) = fx.get(url);
+            assert_eq!(status, 400, "{url} {body}");
+            assert_eq!(body["error"], "Choose a sidebar list.");
+        }
     }
 
     #[test]
