@@ -121,17 +121,23 @@ fn args_fallback(raw: &str, known: Option<&Map<String, Value>>) -> Map<String, V
         if key_len > 0 && rest[key_len..].starts_with("\": \"") {
             let key = &rest[..key_len];
             let body = &rest[key_len + 4..];
-            let body_chars: Vec<char> = body.chars().collect();
+            // Char count by non-continuation bytes; no Vec<char> copy of the body.
+            let total = body.bytes().filter(|b| b & 0xC0 != 0x80).count();
             for cut in 0..8usize {
                 // back off past a half-written escape at the cut; body[:len(body)-cut] with
                 // Python slice semantics when the cut passes the start.
-                let end = body_chars.len() as i64 - cut as i64;
+                let end = total as i64 - cut as i64;
                 let end = if end < 0 {
-                    (body_chars.len() as i64 + end).max(0) as usize
+                    (total as i64 + end).max(0) as usize
                 } else {
                     end as usize
                 };
-                let candidate: String = body_chars[..end].iter().collect();
+                let byte_end = body
+                    .char_indices()
+                    .nth(end)
+                    .map(|(i, _)| i)
+                    .unwrap_or(body.len());
+                let candidate = &body[..byte_end];
                 if let Ok(Value::String(value)) =
                     serde_json::from_str::<Value>(&format!("\"{candidate}\""))
                 {
