@@ -1031,6 +1031,8 @@ impl Snapshots {
             state.consecutive_timeouts = 0;
             state.disabled = None;
         }
+        // Read, append and write as one step across processes, under the snapshot lock.
+        let _guard = self.locked();
         let mut entries = self.entries();
         let mut entry = Map::new();
         entry.insert("commit".into(), json!(commit));
@@ -1048,6 +1050,23 @@ impl Snapshots {
         entries.push(entry);
         self.save(&entries);
         Some(commit)
+    }
+
+    /// Forget one checkpoint, under the lock so a checkpoint another process adds
+    /// meanwhile is not lost.
+    pub fn drop(&self, commit: &str) -> bool {
+        let _guard = self.locked();
+        let entries = self.entries();
+        let kept: Vec<Map<String, Value>> = entries
+            .iter()
+            .filter(|entry| entry.get("commit").and_then(Value::as_str) != Some(commit))
+            .cloned()
+            .collect();
+        if kept.len() == entries.len() {
+            return false;
+        }
+        self.save(&kept);
+        true
     }
 
     /// Record the end of a turn, so undo cannot claim later edits as that turn's work.
@@ -1454,11 +1473,11 @@ impl Snapshots {
     /// Take back the last turn's edits and drop its checkpoint. Returns (checkpoint, changes), or
     /// None.
     pub fn undo(&self, require_end: bool, force: bool) -> Result<Option<Undone>> {
+        let _guard = self.locked();
         let entries = self.entries();
         let Some(last) = entries.last().cloned() else {
             return Ok(None);
         };
-        let _guard = self.locked();
         let planned = self.plan(std::slice::from_ref(&last))?;
         if require_end && planned.is_none() {
             return err(

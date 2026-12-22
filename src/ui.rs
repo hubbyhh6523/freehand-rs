@@ -8432,7 +8432,7 @@ impl Interactive {
             }
         };
         if changes.is_empty() {
-            self.snaps.save_entries(&entries[..entries.len() - 1]);
+            self.snaps.drop(&py_str(last.get("commit")));
             self.say(
                 &format!(
                     "No file changes since before “{}”. /undo again to go further back.",
