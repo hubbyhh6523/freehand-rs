@@ -1899,6 +1899,9 @@ pub struct Agent {
     /// `context.forget`: call ids whose results the latest evaluation chose to tombstone in the
     /// outgoing request. Filled by `prepare_forget_gate`, read by `request_items`.
     pub forget_selected: HashSet<String>,
+    /// `compact.suggest`: in-session reminder spacing (not persisted; a restart
+    /// resets it, at worst repeating one suggestion).
+    pub compact_suggest_state: judge::CompactSuggestState,
     /// `memory.*`: the last user turn prepared (item index + text), and the lessons brought into
     /// the current turn (read by `memory.applied` when the turn ends).
     pub memory_processed_user: Option<(usize, String)>,
@@ -1989,6 +1992,7 @@ impl Agent {
             notes: Vec::new(),
             gate: turngate::GateState::default(),
             forget_selected: HashSet::new(),
+            compact_suggest_state: judge::CompactSuggestState::default(),
             memory_processed_user: None,
             memory_recalled: Vec::new(),
             state_loaded: false,
@@ -3478,6 +3482,7 @@ impl Agent {
         self.retry_waited = 0.0;
         self.prepare_memory_gate().await;
         self.prepare_forget_gate().await;
+        self.prepare_compact_suggest_gate();
         // The last failure, for _gave_up: a ModelError or a network error.
         enum Last {
             Model(ModelError),
@@ -4509,6 +4514,66 @@ impl Agent {
     }
 
     /// The session's configured model name (for the ledger label of an LLM judge).
+    /// Evaluate `compact.suggest` once per model call, independently of
+    /// `context.forget`: shadow only ledgers would-suggest rows; active also injects
+    /// a harness note suggesting compaction at the next logical boundary. The note
+    /// is advisory — compaction itself still fires at its configured threshold.
+    fn prepare_compact_suggest_gate(&mut self) {
+        let mode = judge::mode_for(self.cfg.get("judge"), judge::COMPACT_SUGGEST);
+        if mode == judge::Mode::Off || self.compacting {
+            return;
+        }
+        let tokens = self.meta_i64("last_context_tokens");
+        let compaction_threshold = self.forget_compaction_threshold();
+        let context_window = self.forget_context_window();
+        let tool_calls = self.meta_i64("tool_calls");
+        let Some(gate) = judge::compact_suggest(
+            mode,
+            &mut self.compact_suggest_state,
+            tokens,
+            compaction_threshold,
+            context_window,
+            tool_calls,
+        ) else {
+            return;
+        };
+        if gate.record {
+            let mut rec = Map::new();
+            rec.insert("mode".into(), json!(gate.mode.as_str()));
+            rec.insert("outcome".into(), json!(gate.outcome));
+            rec.insert("applied".into(), json!(gate.applied));
+            rec.insert("backend".into(), json!("rules"));
+            rec.insert("signal".into(), json!(gate.signal));
+            rec.insert("context_tokens".into(), json!(gate.context_tokens));
+            rec.insert(
+                "compaction_threshold".into(),
+                gate.compaction_threshold
+                    .map(|t| json!(t))
+                    .unwrap_or(Value::Null),
+            );
+            rec.insert(
+                "suggest_threshold".into(),
+                gate.suggest_threshold
+                    .map(|t| json!(t))
+                    .unwrap_or(Value::Null),
+            );
+            rec.insert(
+                "headroom".into(),
+                gate.headroom.map(|h| json!(h)).unwrap_or(Value::Null),
+            );
+            rec.insert("tool_calls".into(), json!(gate.tool_calls));
+            self.judge_record(judge::COMPACT_SUGGEST, rec);
+        }
+        if gate.applied {
+            self.append_note(
+                "[harness] The context is approaching the compaction threshold. \
+                 At the next logical boundary (a milestone finished, a topic change), \
+                 wrap up the current step and summarize what matters so compaction \
+                 loses as little as possible. No action is required right now.",
+            );
+        }
+    }
+
     fn session_model(&self) -> String {
         self.cfg
             .get("model")
@@ -8581,6 +8646,89 @@ mod tests {
         assert_eq!(records[0]["usage_percent"], 80);
         assert!(records[0]["saved_chars"].as_u64().unwrap() > 6000);
         assert!(meta(&h).get("forgotten").is_none());
+    }
+
+    #[tokio::test]
+    async fn compact_suggest_shadow_ledgers_without_injecting_active_injects() {
+        // Shadow via the judge default (no per-decision entry): would-suggest is
+        // ledgered, nothing is injected into the outgoing items.
+        let (h, _work) = session(
+            "compact-shadow",
+            json!({"context_window": 1000000,
+                   "compaction": {"enabled": true, "threshold_tokens": 256000},
+                   "judge": {"modes": {"default": "shadow", judge::FORGET: "off"}}}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = forget_fixture_items("small");
+        agent.save_transcript(true);
+        agent
+            .meta
+            .insert("last_context_tokens".into(), json!(220000));
+        let wire: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let wire2 = wire.clone();
+        agent.send_override = Some(Arc::new(move |agent, _, _| {
+            wire2
+                .lock()
+                .unwrap()
+                .push(Value::Array(agent.request_items().into_owned()));
+            Ok(say("done"))
+        }));
+        assert_eq!(agent.run_turn(false).await.unwrap().0, "done");
+        let sent = serde_json::to_string(&wire.lock().unwrap()[0]).unwrap();
+        assert!(
+            !sent.contains("approaching the compaction threshold"),
+            "shadow must not inject: {sent}"
+        );
+        let records: Vec<Value> = judge_records(&h)
+            .into_iter()
+            .filter(|r| r["decision"] == judge::COMPACT_SUGGEST)
+            .collect();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["outcome"], "would-suggest");
+        assert_eq!(records[0]["applied"], false);
+        assert_eq!(records[0]["signal"], "size");
+        assert_eq!(records[0]["context_tokens"], 220000);
+        assert_eq!(records[0]["compaction_threshold"], 256000);
+        assert_eq!(records[0]["suggest_threshold"], 217600);
+        assert_eq!(records[0]["headroom"], 36000);
+
+        // Active: the advisory note is injected and the row says applied.
+        let (h, _work) = session(
+            "compact-active",
+            json!({"context_window": 1000000,
+                   "compaction": {"enabled": true, "threshold_tokens": 256000},
+                   "judge": {"modes": {judge::COMPACT_SUGGEST: "active"}}}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = forget_fixture_items("small");
+        agent.save_transcript(true);
+        agent
+            .meta
+            .insert("last_context_tokens".into(), json!(220000));
+        let wire: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let wire2 = wire.clone();
+        agent.send_override = Some(Arc::new(move |agent, _, _| {
+            wire2
+                .lock()
+                .unwrap()
+                .push(Value::Array(agent.request_items().into_owned()));
+            Ok(say("done"))
+        }));
+        assert_eq!(agent.run_turn(false).await.unwrap().0, "done");
+        let sent = serde_json::to_string(&wire.lock().unwrap()[0]).unwrap();
+        assert!(
+            sent.contains("approaching the compaction threshold"),
+            "active must inject the advisory note: {sent}"
+        );
+        let records: Vec<Value> = judge_records(&h)
+            .into_iter()
+            .filter(|r| r["decision"] == judge::COMPACT_SUGGEST)
+            .collect();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["outcome"], "applied");
+        assert_eq!(records[0]["applied"], true);
     }
 
     #[tokio::test]

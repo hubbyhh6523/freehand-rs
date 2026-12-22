@@ -42,6 +42,8 @@ pub const COMPLETION: &str = "turn.completion";
 pub const CONTINUE: &str = "turn.continue";
 /// The decision that replaces old bash results with tombstones in the outgoing request.
 pub const FORGET: &str = "context.forget";
+/// The decision that suggests compacting at a logical boundary before the hard threshold.
+pub const COMPACT_SUGGEST: &str = "compact.suggest";
 /// The decision that keeps a user correction/standing preference as a reusable lesson.
 pub const MEMORY_CAPTURE: &str = "memory.capture";
 /// The decision that selects stored lessons to bring into the current turn.
@@ -648,6 +650,121 @@ pub fn context_forget(
     })
 }
 
+/// `compact.suggest` triggers at this share of the compaction threshold (or, without
+/// compaction configured, of the context window): late enough to matter, early enough
+/// that a logical boundary can still be chosen before compaction fires mid-task.
+pub const COMPACT_SUGGEST_PERCENT: i64 = 85;
+/// Below-threshold rows are only ledgered once usage crosses this share, so the ledger
+/// is not filled with a row per model call for most of a session's life.
+pub const COMPACT_SUGGEST_LEDGER_PERCENT: i64 = 50;
+/// Context growth required before suggesting again after a size-triggered suggestion.
+pub const COMPACT_SUGGEST_REMIND_TOKENS: i64 = 60_000;
+/// Tool-call signal: first suggestion at this many calls in the session, then every
+/// `COMPACT_SUGGEST_TOOL_STEP` more.
+pub const COMPACT_SUGGEST_TOOL_CALLS: i64 = 50;
+pub const COMPACT_SUGGEST_TOOL_STEP: i64 = 25;
+
+/// In-session reminder state for `compact.suggest`. Not persisted: a restart resets
+/// the reminder spacing, which at worst repeats one suggestion.
+#[derive(Debug, Clone, Default)]
+pub struct CompactSuggestState {
+    pub last_suggested_tokens: Option<i64>,
+    pub last_suggested_tool_calls: Option<i64>,
+}
+
+/// The outcome of the compact-suggest decision for one outgoing request.
+#[derive(Debug, Clone)]
+pub struct CompactSuggestGate {
+    pub mode: Mode,
+    /// "applied" (active, note injected), "would-suggest" (shadow),
+    /// "below-threshold", or "suppressed-reminder-interval".
+    pub outcome: &'static str,
+    pub applied: bool,
+    /// Whether this evaluation should write a ledger row. Below-threshold rows are
+    /// only recorded past `COMPACT_SUGGEST_LEDGER_PERCENT`; suppressed reminders
+    /// are not recorded at all.
+    pub record: bool,
+    /// "size", "tool-count", "both", or "none".
+    pub signal: &'static str,
+    pub context_tokens: i64,
+    /// The compaction threshold in effect, if compaction is configured.
+    pub compaction_threshold: Option<i64>,
+    /// The token count at which the size signal fires (85% of the compaction
+    /// threshold, or of the context window without compaction).
+    pub suggest_threshold: Option<i64>,
+    /// Tokens left before the compaction threshold (or window); negative past it.
+    pub headroom: Option<i64>,
+    pub tool_calls: i64,
+}
+
+/// Decide whether to suggest compacting now. Deterministic, no model call: the size
+/// signal fires at 85% of the compaction threshold (context window as fallback, no
+/// base means no size signal), the tool-count signal at 50 calls then every 25 more.
+/// Re-suggestions are spaced by 60k tokens of growth (size) or the tool step.
+/// `shadow` records what would happen without injecting anything.
+pub fn compact_suggest(
+    mode: Mode,
+    state: &mut CompactSuggestState,
+    context_tokens: i64,
+    compaction_threshold: Option<i64>,
+    context_window: Option<i64>,
+    tool_calls: i64,
+) -> Option<CompactSuggestGate> {
+    if mode == Mode::Off {
+        return None;
+    }
+    let tokens = context_tokens.max(0);
+    let calls = tool_calls.max(0);
+    let base = compaction_threshold
+        .filter(|t| *t > 0)
+        .or_else(|| context_window.filter(|w| *w > 0));
+    let suggest_threshold = base.map(|b| b * COMPACT_SUGGEST_PERCENT / 100);
+    let size_hit = suggest_threshold.is_some_and(|t| tokens >= t);
+    let size_fresh = size_hit
+        && state
+            .last_suggested_tokens
+            .is_none_or(|last| tokens >= last + COMPACT_SUGGEST_REMIND_TOKENS);
+    let tool_hit = calls >= COMPACT_SUGGEST_TOOL_CALLS
+        && state
+            .last_suggested_tool_calls
+            .is_none_or(|last| calls >= last + COMPACT_SUGGEST_TOOL_STEP);
+    let signal = match (size_fresh, tool_hit) {
+        (true, true) => "both",
+        (true, false) => "size",
+        (false, true) => "tool-count",
+        (false, false) => "none",
+    };
+    let (outcome, applied, record) = if signal != "none" {
+        state.last_suggested_tokens = Some(tokens);
+        if tool_hit {
+            state.last_suggested_tool_calls = Some(calls);
+        }
+        if mode == Mode::Active {
+            ("applied", true, true)
+        } else {
+            ("would-suggest", false, true)
+        }
+    } else if size_hit {
+        // Past the suggest point but inside the reminder spacing: stay quiet.
+        ("suppressed-reminder-interval", false, false)
+    } else {
+        let record = base.is_some_and(|b| tokens * 100 >= b * COMPACT_SUGGEST_LEDGER_PERCENT);
+        ("below-threshold", false, record)
+    };
+    Some(CompactSuggestGate {
+        mode,
+        outcome,
+        applied,
+        record,
+        signal,
+        context_tokens: tokens,
+        compaction_threshold: compaction_threshold.filter(|t| *t > 0),
+        suggest_threshold,
+        headroom: base.map(|b| b - tokens),
+        tool_calls: calls,
+    })
+}
+
 /// Append one decision to `<session>/log/judge.jsonl`. A write failure is ignored: the
 /// ledger never changes what the model sees.
 pub fn append(log_dir: &Path, record: &Value) {
@@ -739,6 +856,7 @@ mod tests {
         assert_eq!(mode_for(Some(&d), COMPLETION), Mode::Off);
         assert_eq!(mode_for(Some(&d), CONTINUE), Mode::Off);
         assert_eq!(mode_for(Some(&d), FORGET), Mode::Off);
+        assert_eq!(mode_for(Some(&d), COMPACT_SUGGEST), Mode::Off);
         assert_eq!(mode_for(Some(&d), "some.other"), Mode::Off);
         assert_eq!(mode_for(None, TEST_LOG), Mode::Off);
         assert_eq!(d["thresholds"]["no"], json!(0.2));
@@ -1009,6 +1127,84 @@ mod tests {
             context_forget(Mode::Active, &items, 7500, Some(10000), None, &remembered).unwrap();
         assert_eq!(active.outcome, "applied");
         assert!(active.applied);
+    }
+
+    #[test]
+    fn compact_suggest_thresholds_and_fallbacks() {
+        let mut state = CompactSuggestState::default();
+        // Off does nothing.
+        assert!(compact_suggest(Mode::Off, &mut state, 999_999, Some(256_000), None, 0).is_none());
+        // 85% of the 256k compaction threshold is 217600.
+        let below =
+            compact_suggest(Mode::Shadow, &mut state, 200_000, Some(256_000), None, 0).unwrap();
+        assert_eq!(below.outcome, "below-threshold");
+        assert_eq!(below.suggest_threshold, Some(217_600));
+        assert_eq!(below.headroom, Some(56_000));
+        assert!(
+            below.record,
+            "past 50% of the threshold, below rows are ledgered"
+        );
+        let early =
+            compact_suggest(Mode::Shadow, &mut state, 100_000, Some(256_000), None, 0).unwrap();
+        assert_eq!(early.outcome, "below-threshold");
+        assert!(
+            !early.record,
+            "before 50%, below rows stay out of the ledger"
+        );
+        let hit =
+            compact_suggest(Mode::Shadow, &mut state, 217_600, Some(256_000), None, 0).unwrap();
+        assert_eq!(hit.outcome, "would-suggest");
+        assert_eq!(hit.signal, "size");
+        assert!(!hit.applied);
+        assert!(hit.record);
+        // No compaction configured: 85% of the context window is the fallback base.
+        let mut state = CompactSuggestState::default();
+        let hit =
+            compact_suggest(Mode::Active, &mut state, 850_000, None, Some(1_000_000), 0).unwrap();
+        assert_eq!(hit.outcome, "applied");
+        assert!(hit.applied);
+        assert_eq!(hit.suggest_threshold, Some(850_000));
+        assert_eq!(hit.compaction_threshold, None);
+        // Neither configured: no size signal at any size.
+        let mut state = CompactSuggestState::default();
+        let none = compact_suggest(Mode::Shadow, &mut state, 10_000_000, None, None, 0).unwrap();
+        assert_eq!(none.outcome, "below-threshold");
+        assert_eq!(none.signal, "none");
+        assert!(!none.record);
+    }
+
+    #[test]
+    fn compact_suggest_reminder_spacing_and_tool_signal() {
+        let mut state = CompactSuggestState::default();
+        let first =
+            compact_suggest(Mode::Shadow, &mut state, 220_000, Some(256_000), None, 0).unwrap();
+        assert_eq!(first.outcome, "would-suggest");
+        // Growth under 60k: suppressed and not ledgered.
+        let again =
+            compact_suggest(Mode::Shadow, &mut state, 250_000, Some(256_000), None, 0).unwrap();
+        assert_eq!(again.outcome, "suppressed-reminder-interval");
+        assert!(!again.record);
+        // +60k of growth re-suggests.
+        let later =
+            compact_suggest(Mode::Shadow, &mut state, 280_000, Some(256_000), None, 0).unwrap();
+        assert_eq!(later.outcome, "would-suggest");
+        // Tool-count signal: 50, then every +25, independent of size.
+        let mut state = CompactSuggestState::default();
+        let below = compact_suggest(Mode::Shadow, &mut state, 0, None, None, 49).unwrap();
+        assert_eq!(below.outcome, "below-threshold");
+        let hit = compact_suggest(Mode::Shadow, &mut state, 0, None, None, 50).unwrap();
+        assert_eq!(hit.outcome, "would-suggest");
+        assert_eq!(hit.signal, "tool-count");
+        let again = compact_suggest(Mode::Shadow, &mut state, 0, None, None, 74).unwrap();
+        assert_eq!(again.outcome, "below-threshold");
+        let later = compact_suggest(Mode::Shadow, &mut state, 0, None, None, 75).unwrap();
+        assert_eq!(later.outcome, "would-suggest");
+        assert_eq!(later.signal, "tool-count");
+        // Both signals fresh at once.
+        let mut state = CompactSuggestState::default();
+        let both =
+            compact_suggest(Mode::Shadow, &mut state, 220_000, Some(256_000), None, 50).unwrap();
+        assert_eq!(both.signal, "both");
     }
 
     #[test]
