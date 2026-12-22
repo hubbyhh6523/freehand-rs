@@ -326,6 +326,53 @@ pub fn resolve(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Python `Path.resolve()` (strict=False): the existing prefix resolved, the rest
+/// appended as written.
+fn resolve_partial(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&existing) {
+            let mut out = real;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (existing.parent().map(|p| p.to_path_buf()), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// Git tracks the link at the selected path. Its target may be missing or outside the
+/// repository; only a link among the folders above it is refused.
+pub fn git_entry(root: &Path, raw: &str) -> Result<PathBuf> {
+    require(!raw.chars().any(|c| (c as u32) < 32), "Invalid path.")?;
+    let path = root.join(raw);
+    require_status(
+        path.starts_with(root)
+            && !path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)),
+        "That path is outside this working folder.",
+        403,
+    )?;
+    require_status(
+        path == root
+            || path
+                .parent()
+                .is_some_and(|parent| resolve_partial(parent) == parent),
+        "Git does not traverse symbolic links.",
+        403,
+    )?;
+    Ok(path)
+}
+
 /// workbench.endpoint: an http(s) URL without credentials, query or fragment; plain HTTP only on
 /// loopback. Returns the address without trailing slashes.
 pub fn endpoint(value: &Value) -> Result<String> {
@@ -1751,17 +1798,27 @@ impl Workbench {
             }
             "git-diff" => {
                 let root = git_root(&cwd)?;
-                let path = inside(
+                let file = git_entry(
                     &root,
                     data.get("path").and_then(Value::as_str).unwrap_or("."),
-                    false,
-                )?
-                .strip_prefix(&root)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                )?;
+                let path = file
+                    .strip_prefix(&root)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 let staged = data.get("staged").and_then(Value::as_str) == Some("1");
-                let patch = if data.get("untracked").and_then(Value::as_str) == Some("1") {
-                    let file = inside(&root, &path, true)?;
+                let patch = if data.get("untracked").and_then(Value::as_str) == Some("1")
+                    && file.is_symlink()
+                {
+                    // Selecting a symbolic link shows its stored target path.
+                    format!(
+                        "+{}",
+                        std::fs::read_link(&file)
+                            .map(|target| target.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    )
+                } else if data.get("untracked").and_then(Value::as_str) == Some("1") {
+                    require_status(file.exists(), "That path no longer exists.", 404)?;
                     require(
                         file.is_file()
                             && std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0) <= 1_000_000,
@@ -2378,7 +2435,7 @@ impl Workbench {
         let mut paths: Vec<String> = Vec::new();
         for path in &raw_paths {
             paths.push(
-                inside(&root, path, false)?
+                git_entry(&root, path)?
                     .strip_prefix(&root)
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default(),
@@ -2768,4 +2825,37 @@ fn copy_tree(source: &Path, target: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod git_entry_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn git_entry_keeps_the_link_itself_and_refuses_linked_ancestors() {
+        let base = std::env::temp_dir().join(format!(
+            "freehand-git-entry-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = resolve(&root);
+        std::fs::write(root.join("target.md"), "original\n").unwrap();
+        std::os::unix::fs::symlink("missing.md", root.join("link.md")).unwrap();
+        // The final name may be a link to a missing target.
+        assert_eq!(
+            git_entry(&root, "link.md").unwrap(),
+            root.join("link.md")
+        );
+        std::os::unix::fs::symlink(&base, root.join("directory-link")).unwrap();
+        let err = git_entry(&root, "directory-link/file").unwrap_err();
+        assert_eq!(err.status, 403);
+        assert_eq!(err.message, "Git does not traverse symbolic links.");
+        assert_eq!(git_entry(&root, "../outside").unwrap_err().status, 403);
+        assert_eq!(git_entry(&root, "a/../../outside").unwrap_err().status, 403);
+        assert!(git_entry(&root, "bad\npath").is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
