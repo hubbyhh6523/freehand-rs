@@ -1926,6 +1926,10 @@ pub struct Agent {
     /// The Copilot SDK adapter subprocess, created on first Copilot send and reused
     /// (providers.Copilot.bridge); closed when switching away from Copilot.
     pub copilot_bridge: Option<crate::copilot::Bridge>,
+    /// Copilot window state (providers.Copilot._applied/_ceiling, upstream 25f2c75):
+    /// the (model, context_window) last applied and the configured ceiling read then.
+    pub copilot_applied: Option<(Value, Option<Value>)>,
+    pub copilot_ceiling: i64,
     /// Test hook: scales retry/empty-reply sleeps (1.0 in production).
     pub retry_delay_scale: f64,
     pub(crate) retry_waited: f64,
@@ -1994,6 +1998,8 @@ impl Agent {
             tools_gate: None,
             send_override: None,
             copilot_bridge: None,
+            copilot_applied: None,
+            copilot_ceiling: 0,
             retry_delay_scale: 1.0,
             retry_waited: 0.0,
             compacting: false,
@@ -2457,6 +2463,13 @@ impl Agent {
         self.cfg.extend(settings);
         Copilot::close(self);
         self.provider = providers::get_provider(Some(provider))?;
+        // A fresh provider in Python: forget the applied window, then restore
+        // a same-model measurement from meta (upstream 25f2c75).
+        self.copilot_applied = None;
+        self.copilot_ceiling = 0;
+        if self.provider == Provider::Copilot {
+            Copilot::apply_window(self);
+        }
         self.load_prompt();
         self.request_ends = Vec::new();
         self.edited_pending = false;
@@ -3750,7 +3763,19 @@ impl Agent {
         self.meta_inc("reasoning_tokens", reasoning);
         let total_cost = ((self.meta_f64("cost_usd") + cost) * 1e6).round() / 1e6;
         self.meta.insert("cost_usd".into(), json!(total_cost));
-        self.meta.insert("last_context_tokens".into(), json!(inp));
+        // Copilot reports the imported context size separately from the
+        // disposable session's billed input (upstream 25f2c75).
+        let context = if self.provider == Provider::Copilot
+            || self.cfg.get("provider").and_then(Value::as_str) == Some(providers::COPILOT)
+        {
+            resp.get("_provider_context_tokens")
+                .and_then(Value::as_i64)
+                .filter(|v| *v > 0)
+        } else {
+            None
+        };
+        self.meta
+            .insert("last_context_tokens".into(), json!(context.unwrap_or(inp)));
         self.context_est = None;
         let latency = py_float(resp.get("_latency_s"), 0.0);
         let total_latency = ((self.meta_f64("model_latency_s") + latency) * 10.0).round() / 10.0;
@@ -5924,10 +5949,18 @@ impl Agent {
             Some(w) => format!(" / {}", py_commas(py_int(Some(w), 0))),
             None => String::new(),
         };
+        let used = if (self.provider == Provider::Copilot
+            || self.cfg.get("provider").and_then(Value::as_str) == Some(providers::COPILOT))
+            && self.context_est.is_some()
+        {
+            self.context_est.unwrap()
+        } else {
+            self.meta_i64("last_context_tokens")
+        };
         format!(
             "[harness] turn {} | context {}{window} tokens | total in {} (cached {}) out {}{cost} | {:.1} min elapsed",
             self.meta_i64("turn"),
-            py_commas(self.meta_i64("last_context_tokens")),
+            py_commas(used),
             py_commas(self.meta_i64("input_tokens")),
             py_commas(self.meta_i64("cached_tokens")),
             py_commas(self.meta_i64("output_tokens")),
@@ -5964,6 +5997,11 @@ impl Agent {
         self.state_loaded = true;
         self.load_config();
         self.provider = providers::get_provider(self.cfg.get("provider").and_then(Value::as_str))?;
+        self.copilot_applied = None;
+        self.copilot_ceiling = 0;
+        if self.provider == Provider::Copilot {
+            Copilot::apply_window(self);
+        }
         self.load_prompt();
         // The code running now is what is on disk (no runtime source tree in the Rust build).
         self.meta.insert(
@@ -6479,6 +6517,7 @@ impl Agent {
             if let Some(reminder) = progress.as_mut() {
                 reminder.observe(&reply);
             }
+            let response_start = self.items.len();
             self.items.extend(new_items);
             if incomplete {
                 self.notes.push(format!(
@@ -6573,6 +6612,17 @@ impl Agent {
                 self.observe(
                     "tool_end",
                     json!({"name": name, "args": args, "result": result}),
+                );
+            }
+            // The next disposable Copilot session imports the new tool output
+            // too. Keep this estimate out of billing (upstream 25f2c75).
+            if !calls.is_empty()
+                && (self.provider == Provider::Copilot
+                    || self.cfg.get("provider").and_then(Value::as_str) == Some(providers::COPILOT))
+            {
+                self.context_est = Some(
+                    self.meta_i64("last_context_tokens")
+                        + compaction::estimate_slice(&self.items[response_start..]),
                 );
             }
             self.load_transcript_if_edited("mid-turn");

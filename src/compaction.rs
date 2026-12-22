@@ -211,7 +211,7 @@ pub fn estimate(value: &Value) -> i64 {
     (chars(value) + 3) / 4
 }
 
-fn estimate_slice(items: &[Value]) -> i64 {
+pub fn estimate_slice(items: &[Value]) -> i64 {
     (items.iter().map(chars).sum::<i64>() + 3) / 4
 }
 

@@ -2998,6 +2998,47 @@ impl Copilot {
         Some((py_str(Some(event)), data))
     }
 
+    /// Apply a measured Copilot prompt window from meta (`Copilot.apply_window`,
+    /// upstream 25f2c75): `context_window` becomes the measured limit, capped by
+    /// the configured ceiling. The ceiling is only re-read when (model, window)
+    /// changes, so a previous measurement never becomes a permanent ceiling if
+    /// the active tier later reports a larger window.
+    pub fn apply_window(agent: &mut Agent) {
+        let model = cfg_get(&agent.cfg, "model").cloned().unwrap_or(Value::Null);
+        let Some(sample) = agent.meta.get("copilot_window").and_then(Value::as_object) else {
+            return;
+        };
+        if sample.get("model") != Some(&model) {
+            return;
+        }
+        let Some(limit) = sample
+            .get("limit")
+            .and_then(Value::as_i64)
+            .filter(|v| *v > 0)
+        else {
+            return;
+        };
+        let current = cfg_get(&agent.cfg, "context_window").cloned();
+        if agent.copilot_applied.as_ref() != Some(&(model.clone(), current.clone())) {
+            agent.copilot_ceiling = match &current {
+                // int(configured) unless bool; unparseable counts as no ceiling.
+                Some(Value::Number(n)) => n
+                    .as_i64()
+                    .or_else(|| n.as_f64().map(|f| f as i64))
+                    .unwrap_or(0),
+                Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+                _ => 0,
+            };
+        }
+        let window = if agent.copilot_ceiling > 0 {
+            limit.min(agent.copilot_ceiling)
+        } else {
+            limit
+        };
+        agent.cfg.insert("context_window".into(), json!(window));
+        agent.copilot_applied = Some((model, Some(json!(window))));
+    }
+
     /// Close the SDK adapter subprocess, if one was started (`Copilot.close`).
     pub fn close(agent: &Agent) {
         if let Some(bridge) = &agent.copilot_bridge {
@@ -3069,7 +3110,27 @@ impl Copilot {
             apply(agent, ctx, &message);
         }
         match joined {
-            Ok(Ok(result)) => Ok(result),
+            Ok(Ok(result)) => {
+                // The bridge reports the active prompt window (and, for
+                // account(), the imported context size) alongside the reply;
+                // only a positive int for the model still configured counts
+                // as a measurement (upstream 25f2c75).
+                if let Some(limit) = result
+                    .get("_provider_context_window")
+                    .and_then(Value::as_i64)
+                    .filter(|v| *v > 0)
+                {
+                    let model = body.get("model").cloned().unwrap_or(Value::Null);
+                    if cfg_get(&agent.cfg, "model").cloned().unwrap_or(Value::Null) == model {
+                        agent.meta.insert(
+                            "copilot_window".into(),
+                            json!({"model": model, "limit": limit}),
+                        );
+                        Self::apply_window(agent);
+                    }
+                }
+                Ok(result)
+            }
             Ok(Err(crate::copilot::BridgeError::Aborted)) => Err(ProviderError::Cancelled),
             Ok(Err(crate::copilot::BridgeError::Copilot(e))) => {
                 // Python re-checked cancellation before surfacing the adapter error.
@@ -6856,6 +6917,92 @@ mod tests {
         assert_eq!(err, ProviderError::Cancelled);
         assert_eq!(agent.copilot_bridge.as_ref().unwrap().process_id(), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn copilot_send_applies_measured_window_and_context_tokens() {
+        // Upstream 25f2c75: the bridge's _provider_context_window is stored in
+        // meta and capped by the configured ceiling; a later, larger limit is
+        // not stuck behind the first measurement. _provider_context_tokens is
+        // the imported context size account() reports, not billed input.
+        let (mut agent, dir) = copilot_agent(
+            "import sys, json\n\
+             limits = iter([128000, 272000, '200000'])\n\
+             for line in sys.stdin:\n\
+             \x20   request = json.loads(line)\n\
+             \x20   print(json.dumps({'result': {'output': {'role': 'assistant', 'content': 'ok'},\n\
+             \x20       'usage': {'input_tokens': 6230, 'output_tokens': 3}, 'model': request['model'],\n\
+             \x20       'status': 'completed', '_provider_context_window': next(limits),\n\
+             \x20       '_provider_context_tokens': 198000}}), flush=True)\n",
+        );
+        agent.cfg.insert("provider".into(), json!(COPILOT));
+        agent.provider = Provider::Copilot;
+        agent.cfg.insert("context_window".into(), json!(1048576));
+        let mut ctx = SendCtx::default();
+        let result = Copilot::send(&mut agent, &mut ctx, None, "copilot")
+            .await
+            .unwrap();
+        assert_eq!(
+            agent.meta["copilot_window"],
+            json!({"model": "gpt-6", "limit": 128000})
+        );
+        assert_eq!(agent.cfg["context_window"], json!(128000));
+        agent.account(&result);
+        assert_eq!(agent.meta["last_context_tokens"], json!(198000));
+        assert_eq!(agent.meta["input_tokens"], json!(6230));
+        assert!(
+            agent
+                .status_line()
+                .contains("context 198,000 / 128,000 tokens"),
+            "{}",
+            agent.status_line()
+        );
+        // Tool output after the call raises the status estimate, unbilled.
+        agent.context_est = Some(198000 + 1500);
+        assert!(agent
+            .status_line()
+            .contains("context 199,500 / 128,000 tokens"));
+        let mut ctx = SendCtx::default();
+        Copilot::send(&mut agent, &mut ctx, None, "copilot")
+            .await
+            .unwrap();
+        assert_eq!(agent.cfg["context_window"], json!(272000));
+        // A non-int limit is not a measurement.
+        let mut ctx = SendCtx::default();
+        Copilot::send(&mut agent, &mut ctx, None, "copilot")
+            .await
+            .unwrap();
+        assert_eq!(agent.cfg["context_window"], json!(272000));
+        assert_eq!(agent.meta["copilot_window"]["limit"], json!(272000));
+        Copilot::close(&agent);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Resume: apply_window restores the same-model measurement under the
+        // configured ceiling (string ceilings parse, as Python int() did);
+        // another model's sample does not apply.
+        for (configured, expected) in [
+            (json!(1048576), 200000),
+            (Value::Null, 200000),
+            (json!(80000), 80000),
+            (json!("80000"), 80000),
+        ] {
+            let mut agent = anthropic_agent("test", vec![]);
+            agent.cfg.insert("context_window".into(), configured);
+            agent.meta.insert(
+                "copilot_window".into(),
+                json!({"model": "test", "limit": 200000}),
+            );
+            Copilot::apply_window(&mut agent);
+            assert_eq!(agent.cfg["context_window"], json!(expected));
+        }
+        let mut agent = anthropic_agent("another", vec![]);
+        agent.cfg.insert("context_window".into(), json!(500000));
+        agent.meta.insert(
+            "copilot_window".into(),
+            json!({"model": "test", "limit": 200000}),
+        );
+        Copilot::apply_window(&mut agent);
+        assert_eq!(agent.cfg["context_window"], json!(500000));
     }
 
     #[test]

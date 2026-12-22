@@ -1180,6 +1180,11 @@ pub fn fit_effort(effort: &Value, efforts: &[String]) -> Value {
 /// Only explicitly configured per-model options override connection defaults. An effort the model
 /// does not take becomes the nearest one it does.
 pub fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Value> {
+    // Copilot auto is a router, not the unrelated model named "auto" in a
+    // shared catalog (upstream 25f2c75): no catalog window without an
+    // explicit configuration.
+    let routed = config.get("provider").and_then(Value::as_str) == Some(providers::COPILOT)
+        && model == "auto";
     let options = config.get("model_options").filter(|v| truthy(Some(v)));
     let defaults = config
         .get("model_defaults")
@@ -1191,6 +1196,7 @@ pub fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Va
         None => {
             let window = match defaults.get("context_window").filter(|v| truthy(Some(v))) {
                 Some(window) => window.clone(),
+                None if routed => Value::Null,
                 None => context_window(model, None)
                     .map(|w| json!(w))
                     .unwrap_or(Value::Null),
@@ -1229,7 +1235,7 @@ pub fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Va
                     }
                 }
             }
-            if !truthy(changed.get("context_window")) {
+            if !routed && !truthy(changed.get("context_window")) {
                 changed.insert(
                     "context_window".into(),
                     context_window(model, None)
@@ -4235,6 +4241,33 @@ mod tests {
         )
         .unwrap();
         saved
+    }
+
+    #[test]
+    fn copilot_auto_gets_no_catalog_window() {
+        // Upstream 25f2c75: explicit limits survive, the catalog's "auto"
+        // does not apply to the Copilot router, other providers keep it.
+        let cfg = |v: Value| v.as_object().unwrap().clone();
+        let explicit = cfg(json!({"provider": "copilot",
+                                  "model_defaults": {"context_window": 4096}}));
+        assert_eq!(
+            model_changes(&explicit, "auto")["context_window"],
+            json!(4096)
+        );
+        let bare = cfg(json!({"provider": "copilot"}));
+        assert_eq!(model_changes(&bare, "auto")["context_window"], Value::Null);
+        let with_options = cfg(json!({"provider": "copilot",
+                                      "model_options": {"other": {"context_window": 1}}}));
+        assert_eq!(
+            model_changes(&with_options, "auto")["context_window"],
+            Value::Null
+        );
+        let explicit_opt = cfg(json!({"provider": "copilot",
+                                      "model_options": {"auto": {"context_window": 8192}}}));
+        assert_eq!(
+            model_changes(&explicit_opt, "auto")["context_window"],
+            json!(8192)
+        );
     }
 
     #[test]
