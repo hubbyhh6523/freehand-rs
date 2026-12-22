@@ -132,6 +132,19 @@ pub fn history(d: &Path) -> Vec<Map<String, Value>> {
 }
 
 pub(crate) fn history_each(d: &Path, emit: &mut dyn FnMut(Map<String, Value>)) {
+    history_each_records(d, None, 0, 0, emit);
+}
+
+/// `history_each` over one page of journal records (upstream 3a712af): `first`
+/// is the turn number the page starts at and `image_offset` how many stored
+/// images earlier messages already claimed. With no records, the whole journal.
+fn history_each_records(
+    d: &Path,
+    records: Option<Vec<Value>>,
+    first: i64,
+    image_offset: i64,
+    emit: &mut dyn FnMut(Map<String, Value>),
+) {
     // One entry is held back: an interrupt marks the previous assistant
     // entry "cut", so it cannot be emitted before the next entry is known.
     let mut pending: Option<Map<String, Value>> = None;
@@ -142,7 +155,7 @@ pub(crate) fn history_each(d: &Path, emit: &mut dyn FnMut(Map<String, Value>)) {
             }
         };
     }
-    let mut asked = 0i64;
+    let mut asked = first;
     // the images sent with each message, stored in order: matched to the messages by when
     // they were sent (a rewound message keeps its images in the folder, so counting the
     // messages shown would go wrong after a rewind)
@@ -152,9 +165,9 @@ pub(crate) fn history_each(d: &Path, emit: &mut dyn FnMut(Map<String, Value>)) {
     // stored images every message's pictures are empty either way. The
     // known-calls index loads lazily, only for an old-format cut.
     let mut known = export::LazyKnown::new(d);
-    let events = export::journal(d);
+    let events = records.unwrap_or_else(|| export::journal(d));
     if !stored.is_empty() {
-        let mut stored = stored.iter();
+        let mut stored = stored.iter().skip(image_offset.max(0) as usize);
         for ev in &events {
             let Some(ev) = ev.as_object() else { continue };
             if ev.get("kind").and_then(Value::as_str) == Some("user")
@@ -170,7 +183,7 @@ pub(crate) fn history_each(d: &Path, emit: &mut dyn FnMut(Map<String, Value>)) {
     }
     // Consuming iteration: timeline entries drop as they are transformed,
     // instead of staying resident beside the growing reply buffer.
-    for e in export::timeline_events(events, &mut known) {
+    for e in export::timeline_events(events, &mut known, first) {
         let Some(e) = e.as_object() else { continue };
         let kind = e.get("kind").and_then(Value::as_str).unwrap_or_default();
         let get = |key: &str| e.get(key).cloned().unwrap_or(Value::Null);
@@ -348,6 +361,292 @@ pub(crate) fn history_each(d: &Path, emit: &mut dyn FnMut(Map<String, Value>)) {
     }
     if let Some(prev) = pending.take() {
         emit(prev);
+    }
+}
+
+#[derive(Clone)]
+struct TurnStart {
+    offset: u64,
+    line: i64,
+    images: i64,
+    preview: String,
+    at: Value,
+}
+
+impl TurnStart {
+    fn at(offset: u64, line: i64, images: i64) -> Self {
+        TurnStart {
+            offset,
+            line,
+            images,
+            preview: String::new(),
+            at: json!(0),
+        }
+    }
+}
+
+/// (device, inode, size, mtime nanos): whether the journal is the file the
+/// index last read, and whether it only grew since.
+type JournalStamp = (u64, u64, u64, i128);
+
+fn journal_stamp(meta: &std::fs::Metadata) -> JournalStamp {
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0, 0);
+    (dev, ino, meta.len(), mtime)
+}
+
+struct HistoryIndexState {
+    stamp: Option<JournalStamp>,
+    turns: Vec<TurnStart>,
+    tail: VecDeque<(u64, Value)>,
+    lines: i64,
+    images: i64,
+}
+
+/// Keep turn boundaries and a small parsed tail, never the (much larger)
+/// command outputs (upstream 3a712af). Journal writes append, even a rewind.
+/// Image files from withdrawn messages still occupy their original slots.
+/// Older pages end at the next visible question, so a queued message and its
+/// work always travel together.
+pub struct HistoryIndex {
+    state: Mutex<HistoryIndexState>,
+}
+
+impl Default for HistoryIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HistoryIndex {
+    pub const LINES: i64 = 420;
+    pub const BYTES: u64 = 512 * 1024;
+    pub const TURNS: usize = 32;
+
+    pub fn new() -> Self {
+        HistoryIndex {
+            state: Mutex::new(HistoryIndexState {
+                stamp: None,
+                turns: Vec::new(),
+                tail: VecDeque::new(),
+                lines: 0,
+                images: 0,
+            }),
+        }
+    }
+
+    /// Read whatever was appended since the last look (the whole journal the
+    /// first time, or after it was replaced or shrank).
+    fn extend(state: &mut HistoryIndexState, stream: &mut std::fs::File, stamp: JournalStamp) {
+        use std::io::{BufRead, BufReader, Seek, SeekFrom};
+        let mut start = 0u64;
+        if let Some(prev) = state.stamp {
+            if prev.0 == stamp.0 && prev.1 == stamp.1 {
+                if prev.2 == stamp.2 && prev.3 == stamp.3 {
+                    return;
+                }
+                if prev.2 < stamp.2 {
+                    start = prev.2;
+                }
+            }
+        }
+        if start == 0 {
+            state.turns.clear();
+            state.tail.clear();
+            state.lines = 0;
+            state.images = 0;
+        }
+        state.stamp = None;
+        if stream.seek(SeekFrom::Start(start)).is_err() {
+            return;
+        }
+        let mut reader = BufReader::new(stream);
+        let mut offset = start;
+        let mut complete = true;
+        while offset < stamp.2 {
+            let mut raw = Vec::new();
+            let read = {
+                let mut limited = std::io::Read::take(&mut reader, stamp.2 - offset);
+                limited.read_until(b'\n', &mut raw)
+            };
+            match read {
+                Ok(0) | Err(_) => return,
+                Ok(n) => offset += n as u64,
+            }
+            if !raw.ends_with(b"\n") {
+                // A writer can still be finishing a record. Never cache that boundary.
+                complete = false;
+            }
+            let Ok(ev) = serde_json::from_slice::<Value>(&raw) else {
+                continue;
+            };
+            match ev.get("kind").and_then(Value::as_str) {
+                Some("user") => {
+                    if !truthy(ev.get("queued")) && !truthy(ev.get("context_only")) {
+                        let text = match ev.get("text") {
+                            None => String::new(),
+                            Some(v) => export::py_str_always(Some(v), ""),
+                        };
+                        state.turns.push(TurnStart {
+                            offset: offset - raw.len() as u64,
+                            line: state.lines,
+                            images: state.images,
+                            preview: export::user_text(&text).chars().take(240).collect(),
+                            at: ev
+                                .get("ts")
+                                .filter(|ts| truthy(Some(ts)))
+                                .cloned()
+                                .unwrap_or_else(|| json!(0)),
+                        });
+                    }
+                    state.images += py_int(ev.get("images"));
+                }
+                Some("rewind") => {
+                    let keep = py_int(ev.get("users")).max(0) as usize;
+                    state.turns.truncate(keep);
+                }
+                _ => {}
+            }
+            state.lines += 1;
+            state.tail.push_back((offset - raw.len() as u64, ev));
+            while state.tail.len() as i64 > Self::LINES {
+                state.tail.pop_front();
+            }
+            while state
+                .tail
+                .front()
+                .is_some_and(|(pos, _)| offset - pos > Self::BYTES)
+            {
+                state.tail.pop_front();
+            }
+        }
+        if complete {
+            state.stamp = Some(stamp);
+        }
+    }
+
+    /// One page of history: the newest turns, or the page ending where the
+    /// `before` cursor (`"{turn}:{offset}"`) points. None when the cursor no
+    /// longer names a turn (it was rewound, not merely followed by more).
+    /// `sent_only` returns just the person's messages in the page, queued
+    /// ones included, for the composer's input history.
+    pub fn page(&self, d: &Path, before: &str, sent_only: bool) -> Option<Map<String, Value>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut stream = match std::fs::File::open(d.join("log").join("journal.jsonl")) {
+            Ok(stream) => stream,
+            Err(_) => {
+                return if before.is_empty() {
+                    Some(obj(json!({"history": [], "older": Value::Null})))
+                } else {
+                    None
+                };
+            }
+        };
+        let (records, first, start_images, previews, older) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let stamp = journal_stamp(&stream.metadata().ok()?);
+            Self::extend(&mut state, &mut stream, stamp);
+            let mut end = state.turns.len();
+            let mut stop = TurnStart::at(stamp.2, state.lines, state.images);
+            if !before.is_empty() {
+                end = before.split(':').next()?.parse().ok()?;
+                if end == 0
+                    || end >= state.turns.len()
+                    || before != format!("{end}:{}", state.turns[end].offset)
+                {
+                    return None;
+                }
+                stop = state.turns[end].clone();
+            }
+            let mut first = end.saturating_sub(1);
+            while first > end.saturating_sub(Self::TURNS) {
+                let prev = &state.turns[first - 1];
+                if stop.line - prev.line > Self::LINES || stop.offset - prev.offset > Self::BYTES {
+                    break;
+                }
+                first -= 1;
+            }
+            let start = if first > 0 {
+                state.turns[first].clone()
+            } else {
+                TurnStart::at(0, 0, 0)
+            };
+            let previews: Vec<Value> = if before.is_empty() {
+                state.turns[..first]
+                    .iter()
+                    .map(|turn| json!({"text": turn.preview, "at": turn.at}))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let records: Vec<Value> = if state
+                .tail
+                .front()
+                .is_some_and(|(pos, _)| start.offset >= *pos)
+            {
+                state
+                    .tail
+                    .iter()
+                    .filter(|(pos, _)| start.offset <= *pos && *pos < stop.offset)
+                    .map(|(_, ev)| ev.clone())
+                    .collect()
+            } else {
+                let mut raw = vec![0u8; (stop.offset - start.offset) as usize];
+                if stream.seek(SeekFrom::Start(start.offset)).is_err()
+                    || stream.read_exact(&mut raw).is_err()
+                {
+                    return None;
+                }
+                raw.split(|b| *b == b'\n')
+                    .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+                    .collect()
+            };
+            let older = if first > 0 {
+                json!(format!("{first}:{}", start.offset))
+            } else {
+                Value::Null
+            };
+            (records, first, start.images, previews, older)
+        };
+        if sent_only {
+            // The composer needs full messages, including queued ones, but not the work between them.
+            let inputs: Vec<Value> = records
+                .into_iter()
+                .filter(|ev| {
+                    matches!(
+                        ev.get("kind").and_then(Value::as_str),
+                        Some("user") | Some("rewind")
+                    )
+                })
+                .collect();
+            let mut known = export::LazyKnown::new(d);
+            let sent: Vec<Value> = export::timeline_events(inputs, &mut known, first as i64)
+                .into_iter()
+                .filter(|e| e.get("kind").and_then(Value::as_str) == Some("user"))
+                .map(|e| e.get("text").cloned().unwrap_or(Value::Null))
+                .collect();
+            return Some(obj(json!({"sent": sent, "older": older})));
+        }
+        let mut shown: Vec<Map<String, Value>> = Vec::new();
+        history_each_records(d, Some(records), first as i64, start_images, &mut |entry| {
+            shown.push(entry)
+        });
+        Some(obj(json!({
+            "history": shown,
+            "previews": previews,
+            "older": older,
+        })))
     }
 }
 
@@ -534,6 +833,7 @@ struct Inner {
     state: Mutex<State>,
     suggestions: Suggestions,
     runtime: tokio::runtime::Runtime,
+    history_index: HistoryIndex,
 }
 
 pub struct Controller {
@@ -1145,6 +1445,7 @@ impl Controller {
                 shell_cancel: None,
             }),
             suggestions,
+            history_index: HistoryIndex::new(),
             runtime: tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -1939,6 +2240,13 @@ impl Controller {
     /// How many messages the person sent as turns, without rebuilding the timeline.
     pub fn asked_count(&self) -> i64 {
         self.inner.asked_count()
+    }
+
+    /// One page of this session's history (see HistoryIndex::page).
+    pub fn history_page(&self, before: &str, sent_only: bool) -> Option<Map<String, Value>> {
+        self.inner
+            .history_index
+            .page(&self.inner.dir, before, sent_only)
     }
 
     pub fn asked_at(&self) -> f64 {
@@ -3459,6 +3767,165 @@ mod tests {
             agent::bash_output_clipped_at("/nonexistent/out.txt", Some("x"), 0, OUTPUT_MAX),
             ""
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn append_journal(root: &Path, events: &[Value]) {
+        use std::io::Write;
+        std::fs::create_dir_all(root.join("log")).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("log").join("journal.jsonl"))
+            .unwrap();
+        for event in events {
+            writeln!(file, "{event}").unwrap();
+        }
+    }
+
+    #[test]
+    fn history_pages_match_the_full_replay() {
+        // Upstream 3a712af: paged windows agree with the unpaged journal,
+        // including pictures after a rewind and queued messages.
+        let root = temp_root("history-pages");
+        std::fs::create_dir_all(root.join("images")).unwrap();
+        for i in 1..=83 {
+            std::fs::write(root.join("images").join(format!("{i:04}.png")), b"x").unwrap();
+        }
+        for i in 0..80 {
+            append_journal(
+                &root,
+                &[
+                    json!({"kind": "user", "ts": i, "text": format!("Question {i}"), "images": 1}),
+                    json!({"kind": "user", "ts": i as f64 + 0.1, "text": "Also this", "queued": true}),
+                    json!({"kind": "assistant", "text": "Answer"}),
+                ],
+            );
+        }
+        append_journal(
+            &root,
+            &[
+                json!({"kind": "rewind", "users": 74}),
+                json!({"kind": "user", "ts": 81, "text": "Replacement", "images": 1}),
+            ],
+        );
+        let index = HistoryIndex::new();
+        let expected = history(&root);
+        let mut page = index.page(&root, "", false).unwrap();
+        let shown = page["history"].as_array().unwrap();
+        assert!(!shown.is_empty() && shown.len() < expected.len());
+        assert_eq!(shown.last().unwrap()["pictures"], json!(["0081.png"]));
+        assert_eq!(shown.last().unwrap()["n"], json!(74));
+        assert_eq!(
+            page["previews"].as_array().unwrap().len() as i64,
+            shown[0]["n"].as_i64().unwrap()
+        );
+        assert_eq!(page["previews"][0]["text"], json!("Question 0"));
+        let older = page["older"].as_str().unwrap().to_string();
+        let mut combined: Vec<Value> = shown.clone();
+        while let Some(cursor) = page["older"].as_str().map(str::to_string) {
+            assert_eq!(page["history"][0]["type"], json!("user"));
+            assert!(page["history"][0].get("n").is_some());
+            page = index.page(&root, &cursor, false).unwrap();
+            let sent: Vec<Value> = page["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["type"] == json!("user"))
+                .map(|e| e["text"].clone())
+                .collect();
+            let sent_page = index.page(&root, &cursor, true).unwrap();
+            assert_eq!(sent_page["sent"], Value::Array(sent));
+            assert_eq!(sent_page["older"], page["older"]);
+            let mut older_entries = page["history"].as_array().unwrap().clone();
+            older_entries.extend(combined);
+            combined = older_entries;
+        }
+        assert_eq!(combined, serde_json::to_value(&expected).unwrap());
+        // Appends extend the index; a rewind past the cursor invalidates it.
+        append_journal(
+            &root,
+            &[json!({"kind": "assistant", "text": "Newest reply"})],
+        );
+        let page = index.page(&root, "", false).unwrap();
+        assert_eq!(
+            page["history"].as_array().unwrap().last().unwrap()["text"],
+            json!("Newest reply")
+        );
+        append_journal(
+            &root,
+            &[
+                json!({"kind": "rewind", "users": 1}),
+                json!({"kind": "user", "text": "Again", "ts": 100, "images": 1}),
+            ],
+        );
+        assert!(index.page(&root, &older, false).is_none());
+        assert!(index.page(&root, &older, true).is_none());
+        let page = index.page(&root, "", false).unwrap();
+        assert_eq!(
+            page["history"],
+            serde_json::to_value(history(&root)).unwrap()
+        );
+        // A replaced journal is re-read from the start.
+        std::fs::write(
+            root.join("log").join("journal.jsonl"),
+            "{\"kind\":\"user\",\"text\":\"New file\"}\n",
+        )
+        .unwrap();
+        let page = index.page(&root, "", false).unwrap();
+        assert_eq!(
+            page["history"],
+            serde_json::to_value(history(&root)).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn history_page_keeps_an_oversized_turn_whole_and_retries_an_incomplete_line() {
+        let root = temp_root("history-oversized");
+        append_journal(
+            &root,
+            &[
+                json!({"kind": "user", "text": "Earlier"}),
+                json!({"kind": "assistant", "text": "First answer"}),
+                json!({"kind": "user", "text": "Long task"}),
+                json!({"kind": "assistant", "text": "x".repeat(HistoryIndex::BYTES as usize)}),
+                json!({"kind": "tool_call", "tool": "bash", "args": "{}"}),
+            ],
+        );
+        let result = json!({"kind": "tool_result", "tool": "bash", "exit_code": 0}).to_string();
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("log").join("journal.jsonl"))
+            .unwrap();
+        write!(file, "{}", &result[..12]).unwrap();
+        drop(file);
+        let index = HistoryIndex::new();
+        let page = index.page(&root, "", false).unwrap();
+        assert!(page["older"].is_string());
+        assert_eq!(page["history"][0]["n"], json!(1));
+        assert_eq!(
+            page["history"].as_array().unwrap().last().unwrap()["done"],
+            json!(false)
+        );
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("log").join("journal.jsonl"))
+            .unwrap();
+        writeln!(file, "{}", &result[12..]).unwrap();
+        drop(file);
+        let page = index.page(&root, "", false).unwrap();
+        assert_eq!(
+            page["history"].as_array().unwrap().last().unwrap()["done"],
+            json!(true)
+        );
+        let older = index
+            .page(&root, page["older"].as_str().unwrap(), false)
+            .unwrap();
+        let mut combined = older["history"].as_array().unwrap().clone();
+        combined.extend(page["history"].as_array().unwrap().iter().cloned());
+        assert_eq!(combined, serde_json::to_value(history(&root)).unwrap());
         let _ = std::fs::remove_dir_all(&root);
     }
 

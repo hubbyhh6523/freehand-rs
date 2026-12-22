@@ -2533,6 +2533,17 @@ enum Reply {
 /// entry by entry: a large session's history never exists as a Vec, a root
 /// Value, and a 100 MB String at once. Bytes are identical to serializing
 /// `history(dir)`.
+/// `[0-9]{1,12}:[0-9]{1,20}`: a history page cursor.
+fn valid_history_cursor(before: &str) -> bool {
+    let Some((turn, offset)) = before.split_once(':') else {
+        return false;
+    };
+    (1..=12).contains(&turn.len())
+        && turn.bytes().all(|b| b.is_ascii_digit())
+        && (1..=20).contains(&offset.len())
+        && offset.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn history_json(dir: &Path, out: &mut Vec<u8>) {
     // History runs larger than the journal (bash outputs join it); reserve
     // roughly that much so the buffer does not grow by copying.
@@ -2815,6 +2826,36 @@ impl Hub {
         }
         if parts.len() == 3 && parts[..2] == ["api", "sessions"] {
             let controller = self.controller(parts[2])?;
+            // ?history=recent pages the newest turns (older ones by cursor);
+            // ?history=sent&before= pages the person's messages alone.
+            let mode = query_str("history");
+            if mode == "recent" || mode == "sent" {
+                let before = query_str("before");
+                let sent_only = mode == "sent";
+                if (!before.is_empty() || sent_only) && !valid_history_cursor(before) {
+                    return Err(ApiError::new(400, "Invalid history cursor.").into());
+                }
+                let Some(page) = controller.history_page(before, sent_only) else {
+                    return Err(ApiError::code(
+                        409,
+                        "Conversation changed. Reopen it to see earlier messages.",
+                        "history_changed",
+                    )
+                    .into());
+                };
+                if !before.is_empty() {
+                    return Ok(json_reply(page));
+                }
+                let mut out = Map::new();
+                out.insert("state".into(), Value::Object(controller.state()));
+                out.extend(page);
+                out.insert(
+                    "asset_ticket".into(),
+                    json!(self.issue_ticket(&format!("/api/sessions/{}/", parts[2]), "")),
+                );
+                out.insert("asset_ticket_expires_in".into(), json!(TICKET_TTL_S));
+                return Ok(json_reply(out));
+            }
             // Streamed into one preallocated buffer (Content-Length is kept):
             // no root Value tree and no second 100 MB String for a large
             // session. The bytes are the same object json_reply produced —
@@ -4637,6 +4678,62 @@ mod tests {
         );
         assert_eq!(status, 200);
         assert!(String::from_utf8_lossy(&body).starts_with("window.freehandSavedState="));
+    }
+
+    #[test]
+    fn session_history_recent_sent_and_cursor_errors() {
+        let fx = fixture("history-pages");
+        let sid = fx.create_session();
+        let dir = fx.home.join("sessions").join(&sid);
+        std::fs::create_dir_all(dir.join("log")).unwrap();
+        let mut journal = String::new();
+        for i in 0..40 {
+            journal.push_str(&format!(
+                "{{\"kind\":\"user\",\"ts\":{i},\"text\":\"Question {i}\"}}\n{{\"kind\":\"assistant\",\"text\":\"Answer {i}\"}}\n"
+            ));
+        }
+        std::fs::write(dir.join("log").join("journal.jsonl"), journal).unwrap();
+        let url = format!("/api/sessions/{sid}?history=recent");
+        let (status, page) = fx.get(&url);
+        assert_eq!(status, 200, "{page}");
+        assert!(page["state"].is_object());
+        assert!(page["asset_ticket"].is_string());
+        let shown = page["history"].as_array().unwrap();
+        assert!(!shown.is_empty() && shown.len() < 80);
+        assert_eq!(
+            page["previews"].as_array().unwrap().len() as i64,
+            shown[0]["n"].as_i64().unwrap()
+        );
+        let older = page["older"].as_str().unwrap().to_string();
+        // An older page is just the page; sent needs (and uses) the cursor.
+        let (status, older_page) = fx.get(&format!("{url}&before={older}"));
+        assert_eq!(status, 200, "{older_page}");
+        assert!(older_page.get("state").is_none());
+        let (status, sent) = fx.get(&format!("/api/sessions/{sid}?history=sent&before={older}"));
+        assert_eq!(status, 200, "{sent}");
+        assert!(sent["sent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| { t.as_str().is_some_and(|t| t.starts_with("Question ")) }));
+        assert_eq!(sent["older"], older_page["older"]);
+        let (status, body) = fx.get(&format!("/api/sessions/{sid}?history=sent"));
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], "Invalid history cursor.");
+        let (status, _) = fx.get(&format!("{url}&before=invalid"));
+        assert_eq!(status, 400);
+        // A cursor the journal no longer backs is a 409, not a wrong page.
+        let (status, body) = fx.get(&format!("{url}&before=39:0"));
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["code"], "history_changed");
+        assert_eq!(
+            body["error"],
+            "Conversation changed. Reopen it to see earlier messages."
+        );
+        // The unpaged form still streams the whole history.
+        let (status, full) = fx.get(&format!("/api/sessions/{sid}"));
+        assert_eq!(status, 200);
+        assert_eq!(full["history"].as_array().unwrap().len(), 80);
     }
 
     #[test]

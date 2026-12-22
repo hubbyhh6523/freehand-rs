@@ -321,13 +321,15 @@ pub(crate) fn known_calls_count() -> usize {
 /// interrupt, refusal, changes, step, turn_end. A rewind (Esc Esc) takes back everything from
 /// the message it went back before.
 pub fn timeline(d: &Path) -> Vec<Value> {
-    timeline_events(journal(d), &mut LazyKnown::new(d))
+    timeline_events(journal(d), &mut LazyKnown::new(d), 0)
 }
 
 /// `timeline` over journal events the caller already parsed, so a caller that
 /// also reads the journal itself (history's image pairing) parses it once.
-/// `known` loads only if an old-format cut actually needs restoring.
-pub(crate) fn timeline_events(events: Vec<Value>, known: &mut LazyKnown) -> Vec<Value> {
+/// `known` loads only if an old-format cut actually needs restoring. `first`
+/// is the turn number the events start at (a history page): a rewind naming
+/// `users` turns keeps `users - first` of the ones shown here.
+pub(crate) fn timeline_events(events: Vec<Value>, known: &mut LazyKnown, first: i64) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     for e in timeline_raw(events, known) {
         if e.get("kind").and_then(Value::as_str) != Some("rewind") {
@@ -342,13 +344,9 @@ pub(crate) fn timeline_events(events: Vec<Value>, known: &mut LazyKnown) -> Vec<
             })
             .map(|(i, _)| i)
             .collect();
-        let n = py_int(e.get("users"));
-        let cut = if n >= 0 && (n as usize) < starts.len() {
-            starts[n as usize]
-        } else if n < 0 && (starts.len() as i64 + n) >= 0 {
-            starts[(starts.len() as i64 + n) as usize]
-        } else if n < 0 {
-            0
+        let n = (py_int(e.get("users")) - first).max(0) as usize;
+        let cut = if n < starts.len() {
+            starts[n]
         } else {
             out.len()
         };
