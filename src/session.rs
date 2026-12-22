@@ -2851,11 +2851,14 @@ fn first_user_item(d: &Path) -> Option<Map<String, Value>> {
 /// A first line too long to be a title, ended at a word with an ellipsis: cut mid-word, it reads
 /// as a fault.
 pub fn clip_title(line: &str, limit: usize) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    if chars.len() <= limit {
+    if line.bytes().filter(|b| b & 0xC0 != 0x80).count() <= limit {
         return line.to_string();
     }
-    let mut cut: String = chars[..limit - 1].iter().collect();
+    let end = line
+        .char_indices()
+        .nth(limit - 1)
+        .map_or(line.len(), |(i, _)| i);
+    let mut cut = line[..end].to_string();
     if let Some(space) = cut.rfind(' ') {
         // text without spaces (Chinese, a path) is cut where it is
         if cut[..space].chars().count() > limit / 2 {
