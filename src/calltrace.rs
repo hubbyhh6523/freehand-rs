@@ -307,6 +307,55 @@ pub fn mark_cache_points(items: &[Value], points: &[usize]) -> Vec<Value> {
     out
 }
 
+/// Serialize a request body map with one key substituted, without cloning
+/// the body: `Hole` writes the trace frame placeholder, `Marked` writes the
+/// item list with cache points marked (only pointed items are cloned).
+enum BodySub<'a> {
+    Hole(&'a str),
+    Marked(&'a str, &'a [usize]),
+}
+
+fn write_body_map(
+    out: &mut impl JsonSink,
+    map: &Map<String, Value>,
+    ensure_ascii: bool,
+    compact: bool,
+    sub: &BodySub,
+) {
+    let (item_sep, key_sep) = if compact { (",", ":") } else { (", ", ": ") };
+    out.push('{');
+    for (i, (k, v)) in map.iter().enumerate() {
+        if i > 0 {
+            out.push_str(item_sep);
+        }
+        write_json_string(out, k, ensure_ascii);
+        out.push_str(key_sep);
+        match sub {
+            BodySub::Hole(key) if k == key => {
+                write_json_string(out, HOLE, ensure_ascii);
+            }
+            BodySub::Marked(key, points) if k == key => {
+                let items = v.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                out.push('[');
+                for (j, item) in items.iter().enumerate() {
+                    if j > 0 {
+                        out.push_str(item_sep);
+                    }
+                    if points.contains(&j) {
+                        let marked = mark_cache_points(std::slice::from_ref(item), &[0]);
+                        write_json(out, &marked[0], ensure_ascii, compact);
+                    } else {
+                        write_json(out, item, ensure_ascii, compact);
+                    }
+                }
+                out.push(']');
+            }
+            _ => write_json(out, v, ensure_ascii, compact),
+        }
+    }
+    out.push('}');
+}
+
 /// The parsed records of a `.jsonl` file; a missing file is none, a line cut by a crash
 /// mid-write is skipped.
 fn lines(path: &Path) -> Vec<Value> {
@@ -404,6 +453,26 @@ impl Trace {
         h
     }
 
+    /// Store the request frame (body with the item list holed out) once,
+    /// hashed by streaming serialization: tools/system values are not
+    /// cloned on every call, and the blob text is built only when new.
+    fn put_frame(&mut self, body_map: &Map<String, Value>, key: &str) -> String {
+        let mut sink = HashSink {
+            hasher: Sha256::new(),
+            bytes: 0,
+        };
+        write_body_map(&mut sink, body_map, false, true, &BodySub::Hole(key));
+        let h = format!("{:x}", sink.hasher.finalize());
+        if !self.seen.contains(&h) {
+            let mut text = String::new();
+            write_body_map(&mut text, body_map, false, true, &BodySub::Hole(key));
+            self.pending_blobs
+                .push(format!("{{\"h\":\"{h}\",\"v\":{text}}}"));
+            self.seen.insert(h.clone());
+        }
+        h
+    }
+
     /// Record a request about to be sent (its items unmarked, *cache_points* beside them);
     /// returns its number for [`Trace::response`].
     pub fn request(
@@ -432,31 +501,24 @@ impl Trace {
         // An empty cache_points is falsy in Python: sent unmarked, and no field recorded.
         let points = cache_points.filter(|p| !p.is_empty());
         let (sent_sha, sent_bytes) = match points {
-            Some(points) => {
-                let mut sent = body_map.clone();
-                sent.insert(
-                    key.to_string(),
-                    Value::Array(mark_cache_points(items, points)),
+            Some(points) if body_map.contains_key(key) => {
+                let mut sink = HashSink {
+                    hasher: Sha256::new(),
+                    bytes: 0,
+                };
+                write_body_map(
+                    &mut sink,
+                    body_map,
+                    true,
+                    false,
+                    &BodySub::Marked(key, points),
                 );
-                json_default_hash(&Value::Object(sent))
+                (format!("{:x}", sink.hasher.finalize()), sink.bytes)
             }
-            None => json_default_hash(body),
+            _ => json_default_hash(body),
         };
         self.n += 1;
-        let frame: Map<String, Value> = body_map
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.clone(),
-                    if k == key {
-                        Value::String(HOLE.into())
-                    } else {
-                        v.clone()
-                    },
-                )
-            })
-            .collect();
-        let frame = self.put(&Value::Object(frame));
+        let frame = self.put_frame(body_map, key);
         let mut rec = Map::new();
         rec.insert("n".into(), json!(self.n));
         rec.insert("kind".into(), json!("request"));
