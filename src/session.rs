@@ -1589,13 +1589,39 @@ pub fn credentials_problem(cfg: &Map<String, Value>) -> Result<Option<String>, S
 }
 
 pub fn models_cache() -> Map<String, Value> {
-    let Ok(text) = std::fs::read_to_string(auth::home().join("models.json")) else {
-        return Map::new();
-    };
-    match serde_json::from_str::<Value>(&text) {
-        Ok(Value::Object(map)) => map,
-        _ => Map::new(),
+    // Read on every state poll (model_efforts); cache by file stat.
+    use std::sync::Mutex;
+    type Cached = (PathBuf, u64, i128, Map<String, Value>);
+    static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+    let path = auth::home().join("models.json");
+    let stat = std::fs::metadata(&path).ok().and_then(|m| {
+        m.modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|t| (m.len(), t.as_nanos() as i128))
+    });
+    if let Some((len, nanos)) = stat {
+        if let Ok(cache) = CACHE.lock() {
+            if let Some((cached_path, cached_len, cached_nanos, map)) = &*cache {
+                if *cached_path == path && *cached_len == len && *cached_nanos == nanos {
+                    return map.clone();
+                }
+            }
+        }
     }
+    let map = match std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    if let Some((len, nanos)) = stat {
+        if let Ok(mut cache) = CACHE.lock() {
+            *cache = Some((path, len, nanos, map.clone()));
+        }
+    }
+    map
 }
 
 /// Fetch the model list with its metadata (context windows) and cache it in
@@ -2340,7 +2366,48 @@ fn last_message_time(d: &Path) -> (f64, bool) {
     }
 }
 
+/// Session info, cached by the stats of the files it reads
+/// (session.json, .state/meta.json, messages.json, transcript.json):
+/// state polls and overview listings call this constantly, and any write
+/// to those files changes (len, mtime) and misses.
 pub fn info(d: &Path) -> Map<String, Value> {
+    use std::sync::Mutex;
+    type Stat = Option<(u64, i128)>;
+    type Entry = ((Stat, Stat, Stat, Stat), Map<String, Value>);
+    static CACHE: Mutex<Option<std::collections::HashMap<PathBuf, Entry>>> = Mutex::new(None);
+    let stat = |path: &Path| -> Stat {
+        std::fs::metadata(path).ok().and_then(|m| {
+            m.modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|t| (m.len(), t.as_nanos() as i128))
+        })
+    };
+    let key = (
+        stat(&d.join("session.json")),
+        stat(&d.join(".state").join("meta.json")),
+        stat(&d.join("messages.json")),
+        stat(&d.join("transcript.json")),
+    );
+    if let Ok(cache) = CACHE.lock() {
+        if let Some((cached_key, data)) = cache.as_ref().and_then(|c| c.get(d)) {
+            if *cached_key == key {
+                return data.clone();
+            }
+        }
+    }
+    let data = info_uncached(d);
+    if let Ok(mut cache) = CACHE.lock() {
+        let cache = cache.get_or_insert_with(std::collections::HashMap::new);
+        if cache.len() > 512 {
+            cache.clear();
+        }
+        cache.insert(d.to_path_buf(), (key, data.clone()));
+    }
+    data
+}
+
+fn info_uncached(d: &Path) -> Map<String, Value> {
     let mut data = match std::fs::read_to_string(d.join("session.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
