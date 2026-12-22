@@ -654,6 +654,22 @@ fn image_ext_len(chars: &[char], pos: usize) -> Option<usize> {
 }
 
 fn scan_images(text: &str) -> Vec<ImageMatch> {
+    // Most messages name no image: skip the Vec<char> copy unless an extension appears.
+    let bytes = text.as_bytes();
+    let has_ext = bytes.windows(4).any(|w| {
+        w[0] == b'.'
+            && [b"png", b"jpg", b"gif"]
+                .iter()
+                .any(|ext| w[1..].eq_ignore_ascii_case(ext.as_slice()))
+    }) || bytes.windows(5).any(|w| {
+        w[0] == b'.'
+            && [b"jpeg", b"webp"]
+                .iter()
+                .any(|ext| w[1..].eq_ignore_ascii_case(ext.as_slice()))
+    });
+    if !has_ext {
+        return Vec::new();
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut matches = Vec::new();
     let mut i = 0;
