@@ -3657,6 +3657,33 @@ impl Agent {
         self.journal("model_call", fields);
     }
 
+    /// Why the session budget stops the next model request, if it does.
+    /// No cap (`max_cost_usd` null) never stops; a cap of 0 does. Unknown
+    /// past spending is not zero spending, so a capped session whose cost
+    /// is unknown stops instead of spending against an invented total.
+    fn budget_stop(&self) -> Option<String> {
+        let limit = self.cfg.get("max_cost_usd")?;
+        if limit.is_null() {
+            return None;
+        }
+        let limit_text = py_str_always(Some(limit));
+        let cost_known = match self.meta.get("cost_known") {
+            None => true,
+            Some(v) => truthy(Some(v)),
+        };
+        if !cost_known {
+            return Some(format!(
+                "Cannot enforce max_cost_usd={limit_text}: past spending is unknown. \
+                 Start a new session with known pricing (pricing_per_token) and a remaining budget. \
+                 Setting prices now cannot recover past costs."
+            ));
+        }
+        if self.meta_f64("cost_usd") >= py_float(Some(limit), 0.0) {
+            return Some(format!("max_cost_usd={limit_text} reached"));
+        }
+        None
+    }
+
     fn compaction_event(&self, kind: &str, fields: Map<String, Value>) {
         self.journal(kind, fields.clone());
         self.observe(kind, Value::Object(fields));
@@ -3834,6 +3861,10 @@ impl Agent {
         for (messages, previous, split) in tasks {
             if messages.is_empty() && previous.is_empty() {
                 continue;
+            }
+            // A split summary can have spent the budget on its first part.
+            if let Some(stop) = self.budget_stop() {
+                return Err(CallFailure::Other(ProviderError::Other(stop)));
             }
             let content = compaction::prompt(messages, self.provider.name(), previous, split);
             self.items = vec![self.provider_user(vec![json!({
@@ -6024,16 +6055,8 @@ impl Agent {
                     ),
                 ));
             }
-            if let Some(max_cost) = self.cfg.get("max_cost_usd").filter(|v| truthy(Some(v))) {
-                if self.meta_f64("cost_usd") >= py_float(Some(max_cost), 0.0) {
-                    return Ok((
-                        "stopped_max_cost".into(),
-                        format!(
-                            "max_cost_usd={} reached",
-                            py_str_always(self.cfg.get("max_cost_usd"))
-                        ),
-                    ));
-                }
+            if let Some(reason) = self.budget_stop() {
+                return Ok(("stopped_max_cost".into(), reason));
             }
             self.check_cancel()?;
             self.load_transcript_if_edited("before the call");
@@ -6062,16 +6085,8 @@ impl Agent {
             if !overflow_compacted {
                 self.compact_context(false).await?;
             }
-            if let Some(max_cost) = self.cfg.get("max_cost_usd").filter(|v| truthy(Some(v))) {
-                if self.meta_f64("cost_usd") >= py_float(Some(max_cost), 0.0) {
-                    return Ok((
-                        "stopped_max_cost".into(),
-                        format!(
-                            "max_cost_usd={} reached",
-                            py_str_always(self.cfg.get("max_cost_usd"))
-                        ),
-                    ));
-                }
+            if let Some(reason) = self.budget_stop() {
+                return Ok(("stopped_max_cost".into(), reason));
             }
             if let Some(reminder) = progress.as_mut() {
                 if let Some(note) = reminder.note() {
@@ -6404,10 +6419,8 @@ impl Agent {
         if self.meta_i64("turn") - start_turn >= max_turns {
             return false;
         }
-        if let Some(max_cost) = self.cfg.get("max_cost_usd").filter(|v| truthy(Some(v))) {
-            if self.meta_f64("cost_usd") >= py_float(Some(max_cost), 0.0) {
-                return false;
-            }
+        if self.budget_stop().is_some() {
+            return false;
         }
         true
     }
@@ -8430,6 +8443,175 @@ mod tests {
         assert!(journal.contains("\"compaction_failed\""), "{journal}");
         assert!(journal.contains("could not archive"), "{journal}");
         assert!(!journal.contains("\"kind\": \"compaction\""), "{journal}");
+    }
+
+    #[tokio::test]
+    async fn unknown_cost_blocks_the_next_request_and_survives_restart() {
+        for summary in [false, true] {
+            let (h, _work) = session(
+                if summary {
+                    "budget-unknown-sum"
+                } else {
+                    "budget-unknown"
+                },
+                json!({"max_cost_usd": 1, "pricing_per_token": null,
+                       "compaction": {"enabled": summary, "threshold_tokens": 10,
+                                      "keep_recent_tokens": 5}}),
+            );
+            let mut agent = agent_at(&h);
+            agent.start().unwrap();
+            agent.items = vec![
+                agent.provider_user(vec![json!({
+                    "type": "input_text", "text": "old task ".repeat(50)
+                })]),
+                json!({"type": "message", "role": "assistant",
+                       "content": [{"type": "output_text", "text": "old answer ".repeat(50)}]}),
+                agent.provider_user(vec![json!({
+                    "type": "input_text", "text": "recent question"
+                })]),
+            ];
+            agent.save_transcript(true);
+            agent.save_meta();
+            let (_script, seen) = scripted(
+                &mut agent,
+                vec![
+                    Ok(if summary {
+                        say("summary")
+                    } else {
+                        call_bash("c1", "true")
+                    }),
+                    Ok(say("unexpected")),
+                ],
+            );
+            let (status, message) = agent.run_turn(true).await.unwrap();
+            assert_eq!(status, "stopped_max_cost", "summary={summary}");
+            assert!(
+                message.starts_with(
+                    "Cannot enforce max_cost_usd=1: past spending is unknown. \
+                     Start a new session with known pricing (pricing_per_token) \
+                     and a remaining budget. Setting prices now cannot recover past costs."
+                ),
+                "{message}"
+            );
+            assert_eq!(seen.lock().unwrap().len(), 1, "summary={summary}");
+            agent.save_meta();
+            // Setting prices after the fact cannot recover the unknown spend.
+            let mut resumed = agent_at(&h);
+            assert!(resumed.start().unwrap());
+            resumed.cfg.insert(
+                "pricing_per_token".into(),
+                json!({"input": 1e-5, "output": 2e-5}),
+            );
+            let (_script, seen) = scripted(&mut resumed, vec![Ok(say("unexpected"))]);
+            assert_eq!(
+                resumed.run_turn(true).await.unwrap().0,
+                "stopped_max_cost",
+                "summary={summary}"
+            );
+            assert!(seen.lock().unwrap().is_empty(), "summary={summary}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_cost_without_cap_allows_continuation() {
+        let (h, _work) = session(
+            "budget-nocap",
+            json!({"pricing_per_token": null,
+                   "compaction": {"enabled": false}}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = vec![agent.provider_user(vec![json!({
+            "type": "input_text", "text": "do it"
+        })])];
+        agent.save_transcript(true);
+        let (_script, seen) = scripted(
+            &mut agent,
+            vec![Ok(call_bash("c1", "true")), Ok(say("done"))],
+        );
+        assert_eq!(
+            agent.run_turn(false).await.unwrap(),
+            ("done".into(), "done".into())
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(agent.meta["cost_known"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn zero_budget_prevents_even_the_first_summary() {
+        let (h, _work) = session(
+            "budget-zero",
+            json!({"max_cost_usd": 0,
+                   "compaction": {"enabled": true, "threshold_tokens": 10,
+                                  "keep_recent_tokens": 5}}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = vec![
+            agent.provider_user(vec![json!({
+                "type": "input_text", "text": "old task ".repeat(50)
+            })]),
+            json!({"type": "message", "role": "assistant",
+                   "content": [{"type": "output_text", "text": "old answer ".repeat(50)}]}),
+            agent.provider_user(vec![json!({
+                "type": "input_text", "text": "recent question"
+            })]),
+        ];
+        agent.save_transcript(true);
+        let (_script, seen) = scripted(&mut agent, vec![Ok(say("unexpected"))]);
+        assert_eq!(
+            agent.run_turn(true).await.unwrap(),
+            ("stopped_max_cost".into(), "max_cost_usd=0 reached".into())
+        );
+        assert!(seen.lock().unwrap().is_empty());
+        // A direct compaction is stopped before its first summary request too.
+        assert!(!agent.compact_context(false).await.unwrap());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn split_summary_stops_between_parts_when_the_budget_is_spent() {
+        let (h, _work) = session(
+            "budget-split",
+            json!({"max_cost_usd": 0.001,
+                   "compaction": {"enabled": true, "threshold_tokens": 2000,
+                                  "keep_recent_tokens": 200}}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let user = |text: String| {
+            json!({"type": "message", "role": "user",
+                   "content": [{"type": "input_text", "text": text}]})
+        };
+        agent.items = vec![
+            user(format!(
+                "{}previous checkpoint{}",
+                compaction::PREFIX,
+                compaction::SUFFIX
+            )),
+            user("old request".into()),
+            json!({"type": "message", "role": "assistant",
+                   "content": [{"type": "output_text", "text": "old answer"}]}),
+            user("current request".into()),
+            json!({"type": "function_call", "call_id": "call_bash_1", "name": "bash",
+                   "arguments": "{\"command\": \"cat log\"}"}),
+            json!({"type": "function_call_output", "call_id": "call_bash_1",
+                   "output": "a".repeat(14000)}),
+            json!({"type": "function_call", "call_id": "call_bash_2", "name": "bash",
+                   "arguments": "{\"command\": \"tail log\"}"}),
+            json!({"type": "function_call_output", "call_id": "call_bash_2",
+                   "output": "b".repeat(1200)}),
+        ];
+        agent.save_transcript(true);
+        let original = agent.items.clone();
+        let (_script, seen) = scripted(
+            &mut agent,
+            vec![Ok(say("updated history")), Ok(say("task checkpoint"))],
+        );
+        let (status, _message) = agent.run_turn(true).await.unwrap();
+        assert_eq!(status, "stopped_max_cost");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(agent.items, original);
     }
 
     #[test]
