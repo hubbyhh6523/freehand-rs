@@ -653,7 +653,7 @@ mod tests {
 
     #[test]
     fn status_payload_has_the_twelve_keys() {
-        let cfg = cfg(json!({
+        let cfg_map = cfg(json!({
             "model": "gpt-6.1-sol", "provider": "openai-responses",
             "reasoning_effort": "high", "context_window": 400000,
         }));
@@ -664,7 +664,7 @@ mod tests {
         let payload = status_payload(
             Path::new("/sessions/abc123"),
             Path::new("/work/project"),
-            &cfg,
+            &cfg_map,
             &meta,
             1061.26,
         );
@@ -5979,7 +5979,7 @@ impl TurnApp {
         {
             Ok(ready) => ready,
             Err(exc) => {
-                self.say(&exc, "err");
+                self.renderer.lock().unwrap().notice(&clean(&exc), "err");
                 return false;
             }
         };

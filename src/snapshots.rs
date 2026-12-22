@@ -987,7 +987,7 @@ impl Snapshots {
         then: F,
         lock: Option<Arc<Mutex<()>>>,
         after: Option<SnapshotEvent>,
-    ) -> Result<SnapshotEvent, String>
+    ) -> std::result::Result<SnapshotEvent, String>
     where
         F: FnOnce(Option<String>) + Send + 'static,
     {

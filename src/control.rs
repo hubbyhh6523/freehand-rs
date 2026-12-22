@@ -3967,7 +3967,7 @@ mod tests {
             older_entries.extend(combined);
             combined = older_entries;
         }
-        assert_eq!(combined, serde_json::to_value(&expected).unwrap());
+        assert_eq!(Value::Array(combined), serde_json::to_value(&expected).unwrap());
         // Appends extend the index; a rewind past the cursor invalidates it.
         append_journal(
             &root,
@@ -4051,7 +4051,7 @@ mod tests {
             .unwrap();
         let mut combined = older["history"].as_array().unwrap().clone();
         combined.extend(page["history"].as_array().unwrap().iter().cloned());
-        assert_eq!(combined, serde_json::to_value(history(&root)).unwrap());
+        assert_eq!(Value::Array(combined), serde_json::to_value(history(&root)).unwrap());
         let _ = std::fs::remove_dir_all(&root);
     }
 
