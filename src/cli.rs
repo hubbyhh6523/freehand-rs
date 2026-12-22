@@ -25,7 +25,7 @@ use serde_json::{json, Map, Value};
 
 use crate::agent::{self, Agent};
 use crate::{
-    acp, acp_mcp, auth, connections, copilot, export, hooks, judge, mcp, providers, safepath,
+    acp, acp_mcp, auth, connections, copilot, export, hooks, judge, mcp, providers, safepath, scan,
     session, stats, style, ui, usercommands,
 };
 
@@ -1369,6 +1369,16 @@ fn build_parser() -> Parser {
             }],
         ),
         sub(
+            "scan",
+            "scan local config, hooks, MCP servers and AGENTS.md for plaintext secrets and risky settings",
+            vec![Opt::flag(
+                "json",
+                "json",
+                "print findings as one JSON object",
+            )],
+            vec![],
+        ),
+        sub(
             "doctor",
             "offline environment and security self-check (no API calls)",
             vec![],
@@ -1513,7 +1523,7 @@ fn build_parser() -> Parser {
 
 const COMMANDS: &[&str] = &[
     "login", "logout", "status", "models", "sessions", "trace", "skills", "mcp", "acp", "web",
-    "stats", "judge", "doctor", "gc", "update", "check",
+    "stats", "judge", "scan", "doctor", "gc", "update", "check",
 ];
 
 const VALUE_OPTIONS: &[&str] = &[
@@ -4489,6 +4499,44 @@ fn cmd_judge(ns: &Namespace) -> i32 {
     0
 }
 
+/// `freehand scan [--json]`: report-only scan of the local configuration
+/// surface (config.json, hook scripts, mcp_servers, project AGENTS.md).
+/// Exit 1 when a critical/high finding exists.
+fn cmd_scan(ns: &Namespace) -> i32 {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let findings = scan::scan(&auth::home(), &cwd);
+    if ns_bool(ns, "json") {
+        let items: Vec<Value> = findings
+            .iter()
+            .map(|f| {
+                json!({
+                    "severity": f.severity.as_str(),
+                    "rule": f.rule,
+                    "file": f.file.to_string_lossy(),
+                    "line": f.line,
+                    "message": f.message,
+                })
+            })
+            .collect();
+        println!("{}", json!({"findings": items}));
+    } else if findings.is_empty() {
+        println!("scan: no findings");
+    } else {
+        for f in &findings {
+            println!(
+                "{} {} {}:{} {}",
+                f.severity.as_str(),
+                f.rule,
+                f.file.display(),
+                f.line,
+                f.message
+            );
+        }
+        println!("scan: {} finding(s)", findings.len());
+    }
+    scan::exit_code(&findings)
+}
+
 /// Offline environment and security self-check: zero API calls, zero cost.
 fn cmd_doctor(_ns: &Namespace) -> i32 {
     let mut ok = true;
@@ -5005,6 +5053,7 @@ pub fn main(argv: Vec<String>) -> i32 {
         Some("web") => return cmd_web(&ns),
         Some("stats") => return cmd_stats(&ns),
         Some("judge") => return cmd_judge(&ns),
+        Some("scan") => return cmd_scan(&ns),
         Some("doctor") => return cmd_doctor(&ns),
         Some("gc") => return cmd_gc(&ns),
         Some("update") => return cmd_update(&ns),
@@ -5220,7 +5269,7 @@ mod tests {
             "usage: freehand [-h] [--version] [-p TASK] [--json] [-c] [--resume [SESSION]]\n"
         ));
         assert!(help.contains(
-            "                {login,logout,status,models,sessions,trace,skills,mcp,acp,web,stats,judge,doctor,gc,update,check}\n"
+            "                {login,logout,status,models,sessions,trace,skills,mcp,acp,web,stats,judge,scan,doctor,gc,update,check}\n"
         ));
         assert!(help.contains("  -h, --help            show this help message and exit\n"));
         assert!(help.contains("  --fork, --fork-session\n"));

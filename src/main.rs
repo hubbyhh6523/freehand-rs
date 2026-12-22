@@ -70,6 +70,8 @@ mod providers;
 #[allow(dead_code)]
 mod safepath;
 #[allow(dead_code)]
+mod scan;
+#[allow(dead_code)]
 mod server;
 #[allow(dead_code)]
 mod session;
