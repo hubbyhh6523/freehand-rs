@@ -603,9 +603,7 @@ fn remove_own_state(path: &Path) {
                 return;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
-            Err(err)
-                if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 39 =>
-            {
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 39 => {
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(_) => return,

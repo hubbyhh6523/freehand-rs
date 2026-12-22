@@ -2272,8 +2272,7 @@ impl Hub {
         }
         // Another process may still be finishing a checkpoint: refused here, the
         // session stays open and nothing is emitted.
-        session::trash(controller.dir())
-            .map_err(|exc| ApiError::new(409, exc))?;
+        session::trash(controller.dir()).map_err(|exc| ApiError::new(409, exc))?;
         {
             let mut terminals = self
                 .workbench

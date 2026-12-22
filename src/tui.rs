@@ -444,9 +444,8 @@ pub fn editor_command(path: &str, text: &str) -> Vec<String> {
     let lines: Vec<&str> = text.split('\n').collect();
     let (line, col) = (lines.len(), char_len(lines[lines.len() - 1]) + 1);
     // On Windows the editor may be a .cmd file (code.cmd): PATHEXT resolution.
-    let found = which(&argv[0]).or_else(|| {
-        crate::osutil::which(&argv[0]).map(|p| p.to_string_lossy().into_owned())
-    });
+    let found = which(&argv[0])
+        .or_else(|| crate::osutil::which(&argv[0]).map(|p| p.to_string_lossy().into_owned()));
     // by what it is: macOS's nano is pico under another name, and takes a line but no column
     let resolved = found
         .as_deref()

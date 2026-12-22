@@ -73,8 +73,7 @@ pub fn filter_env(env: Vec<(String, String)>, policy: Option<&Value>) -> Vec<(St
             .filter(|(key, _)| {
                 if crate::osutil::WINDOWS {
                     let upper = key.to_uppercase();
-                    CORE_ENV.contains(&upper.as_str())
-                        || WINDOWS_CORE_ENV.contains(&upper.as_str())
+                    CORE_ENV.contains(&upper.as_str()) || WINDOWS_CORE_ENV.contains(&upper.as_str())
                 } else {
                     CORE_ENV.contains(&key.as_str())
                 }

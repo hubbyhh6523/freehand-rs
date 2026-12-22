@@ -234,8 +234,7 @@ pub fn run_editor(cwd: &Path, command: &EditorCommand, timeout_s: u64) -> Result
     };
     let mut cmd = editor_command_process(command);
     crate::osutil::no_window(&mut cmd);
-    cmd
-        .current_dir(cwd)
+    cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -244,10 +243,7 @@ pub fn run_editor(cwd: &Path, command: &EditorCommand, timeout_s: u64) -> Result
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
     let mut child = cmd.spawn().map_err(|_| {
-        WorkbenchError::with_status(
-            format!("Could not start {name}. Is it installed?"),
-            409,
-        )
+        WorkbenchError::with_status(format!("Could not start {name}. Is it installed?"), 409)
     })?;
     // Drain both pipes while waiting, as capture_output does; a full pipe must not stall git.
     let mut out_pipe = child.stdout.take().expect("piped stdout");
@@ -434,7 +430,10 @@ fn resolve_partial(path: &Path) -> PathBuf {
             }
             return out;
         }
-        match (existing.parent().map(|p| p.to_path_buf()), existing.file_name()) {
+        match (
+            existing.parent().map(|p| p.to_path_buf()),
+            existing.file_name(),
+        ) {
             (Some(parent), Some(name)) => {
                 rest.push(name.to_os_string());
                 existing = parent;
@@ -808,7 +807,10 @@ pub fn all_records(trash: bool) -> Vec<Map<String, Value>> {
     if let Ok(entries) = std::fs::read_dir(&root) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() && !crate::osutil::is_link(&path) && path.join("session.json").is_file() {
+            if path.is_dir()
+                && !crate::osutil::is_link(&path)
+                && path.join("session.json").is_file()
+            {
                 let mut record = session::info(&path);
                 record.insert(
                     "id".into(),
@@ -2179,7 +2181,8 @@ impl Workbench {
                 let root = auth::home().join("skills");
                 let path = inside(&root, name, false)?;
                 require(
-                    path.parent() == Some(resolve(&root).as_path()) && !crate::osutil::is_link(&path),
+                    path.parent() == Some(resolve(&root).as_path())
+                        && !crate::osutil::is_link(&path),
                     "Invalid skill folder.",
                 )?;
                 let target = path.join("SKILL.md");
@@ -2372,11 +2375,8 @@ impl Workbench {
                 )?;
                 let line = py_float(data.get("line")).max(1.0) as i64;
                 if crate::osutil::WINDOWS {
-                    let command = windows_editor_command(
-                        editor,
-                        &target,
-                        target.is_file().then_some(line),
-                    )?;
+                    let command =
+                        windows_editor_command(editor, &target, target.is_file().then_some(line))?;
                     run_editor(&cwd, &command, 20)?;
                 } else {
                     let args = if target.is_file() && editor != "zed" {
@@ -2910,10 +2910,7 @@ mod git_entry_tests {
     #[cfg(unix)]
     #[test]
     fn git_entry_keeps_the_link_itself_and_refuses_linked_ancestors() {
-        let base = std::env::temp_dir().join(format!(
-            "freehand-git-entry-{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("freehand-git-entry-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root = base.join("repo");
         std::fs::create_dir_all(&root).unwrap();
@@ -2921,10 +2918,7 @@ mod git_entry_tests {
         std::fs::write(root.join("target.md"), "original\n").unwrap();
         std::os::unix::fs::symlink("missing.md", root.join("link.md")).unwrap();
         // The final name may be a link to a missing target.
-        assert_eq!(
-            git_entry(&root, "link.md").unwrap(),
-            root.join("link.md")
-        );
+        assert_eq!(git_entry(&root, "link.md").unwrap(), root.join("link.md"));
         std::os::unix::fs::symlink(&base, root.join("directory-link")).unwrap();
         let err = git_entry(&root, "directory-link/file").unwrap_err();
         assert_eq!(err.status, 403);

@@ -262,10 +262,11 @@ pub fn prose(text: &str) -> String {
         // re.match(r"\s*(`{3,}|~{3,})", line)
         let opener = {
             let rest = line.trim_start();
+            let first = rest.chars().next();
             let run = rest
                 .chars()
                 .take_while(|c| *c == '`' || *c == '~')
-                .take_while(|c| Some(*c) == rest.chars().next())
+                .take_while(|c| Some(*c) == first)
                 .count();
             if run >= 3 {
                 rest[..run].to_string()
@@ -718,8 +719,14 @@ mod tests {
         assert!(expand(&cwd, "/deploy\tstaging", false, &[])
             .unwrap()
             .ends_with("\n\nstaging"));
-        assert_eq!(inline_names("see /deploy. and /usr/bin"), Vec::<String>::new());
-        assert_eq!(inline_names(&format!("/{}", "a".repeat(40))), ["a".repeat(40)]);
+        assert_eq!(
+            inline_names("see /deploy. and /usr/bin"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            inline_names(&format!("/{}", "a".repeat(40))),
+            ["a".repeat(40)]
+        );
         assert_eq!(
             inline_names(&format!("/{}", "a".repeat(41))),
             Vec::<String>::new()

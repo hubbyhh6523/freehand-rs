@@ -486,9 +486,7 @@ fn append_chunk(buffer: &Mutex<Buffer>, carry: &mut Vec<u8>, chunk: &[u8]) {
     };
     let text = match std::str::from_utf8(carry) {
         Ok(text) => text.to_string(),
-        Err(e) if e.error_len().is_none() => {
-            String::from_utf8_lossy(&carry[..valid]).into_owned()
-        }
+        Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&carry[..valid]).into_owned(),
         Err(_) => String::from_utf8_lossy(carry).into_owned(),
     };
     let consumed = if std::str::from_utf8(carry)
@@ -694,6 +692,9 @@ mod windows_shell_tests {
             windows_shell_choice(None, false, None, None, Some(r"C:\Windows\cmd.exe".into())),
             [r"C:\Windows\cmd.exe"]
         );
-        assert_eq!(windows_shell_choice(None, false, None, None, None), ["cmd.exe"]);
+        assert_eq!(
+            windows_shell_choice(None, false, None, None, None),
+            ["cmd.exe"]
+        );
     }
 }
