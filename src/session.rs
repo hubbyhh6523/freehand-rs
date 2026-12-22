@@ -94,7 +94,8 @@ pub const CONNECTION_SETTINGS: [&str; 14] = [
     "service_tier",
     "user_agent",
 ];
-pub const PROJECT_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"]; // per directory, the first that exists
+/// Setting `instruction_fallbacks`: read when a directory has no AGENTS.md.
+pub const INSTRUCTION_FALLBACKS: [&str; 1] = ["CLAUDE.md"];
 pub const MODELS_TTL_S: f64 = 24.0 * 3600.0;
 /// `DEFAULT_MODELS`: provider -> the model a new session starts on.
 pub const DEFAULT_MODELS: [(&str, Option<&str>); 4] = [
@@ -3656,7 +3657,41 @@ pub fn set_trust(cwd: &Path, trusted: bool) -> Result<(), String> {
     write_settings(&data).map_err(|e| e.to_string())
 }
 
-/// AGENTS.md (or CLAUDE.md) from the repository root down to cwd, outermost first.
+/// The instruction file names to look for in each directory, AGENTS.md first: the
+/// global `instruction_fallbacks` setting in order after it. A missing setting (or a
+/// value that is not a list) falls back to the default; an empty list turns fallbacks
+/// off. Only plain, visible file names are accepted: no separators, `.`/`..`, hidden
+/// names, backslashes, or duplicates (AGENTS.md included).
+pub fn instruction_names(setting: Option<&Value>) -> Vec<String> {
+    let fallbacks: Vec<Value> = match setting {
+        None => INSTRUCTION_FALLBACKS
+            .iter()
+            .map(|name| Value::String(name.to_string()))
+            .collect(),
+        Some(Value::Array(items)) => items.clone(),
+        Some(_) => INSTRUCTION_FALLBACKS
+            .iter()
+            .map(|name| Value::String(name.to_string()))
+            .collect(),
+    };
+    let mut names = vec!["AGENTS.md".to_string()];
+    for item in &fallbacks {
+        let Some(name) = item.as_str() else { continue };
+        if name.is_empty()
+            || name.starts_with('.')
+            || name.contains('\\')
+            || Path::new(name).file_name().is_none_or(|file| file != name)
+            || names.iter().any(|seen| seen == name)
+        {
+            continue;
+        }
+        names.push(name.to_string());
+    }
+    names
+}
+
+/// AGENTS.md (or the first configured fallback that exists) from the repository root
+/// down to cwd, outermost first; per directory, the first that exists, never both.
 pub fn project_files(cwd: &Path) -> Vec<PathBuf> {
     let cwd = resolve(cwd);
     let root = git_root(&cwd).unwrap_or_else(|| cwd.clone());
@@ -3668,9 +3703,11 @@ pub fn project_files(cwd: &Path) -> Vec<PathBuf> {
         }
         parent = dir.parent().map(|p| p.to_path_buf());
     }
+    let settings = load_settings();
+    let names = instruction_names(settings.get("instruction_fallbacks"));
     let mut found = Vec::new();
     for dir in dirs.iter().rev() {
-        for name in PROJECT_FILES {
+        for name in &names {
             if dir.join(name).is_file() {
                 found.push(dir.join(name));
                 break;
@@ -4673,6 +4710,67 @@ mod tests {
         let clipped = clip_title(long.trim(), 80);
         assert!(clipped.ends_with('…') && clipped.chars().count() <= 80);
         assert_eq!(clip_title(&"你".repeat(100), 80).chars().count(), 80);
+    }
+
+    #[test]
+    fn instruction_names_defaults_order_and_filtering() {
+        // Missing or non-list settings fall back to the default; [] turns it off.
+        assert_eq!(instruction_names(None), ["AGENTS.md", "CLAUDE.md"]);
+        assert_eq!(
+            instruction_names(Some(&json!("RULES.md"))),
+            ["AGENTS.md", "CLAUDE.md"]
+        );
+        assert_eq!(instruction_names(Some(&json!([]))), ["AGENTS.md"]);
+        // Fallbacks keep their order after AGENTS.md.
+        assert_eq!(
+            instruction_names(Some(&json!(["RULES.md", "CLAUDE.md"]))),
+            ["AGENTS.md", "RULES.md", "CLAUDE.md"]
+        );
+        // Only plain, visible file names: no separators, ./.., hidden names,
+        // backslashes, non-strings, empties, or duplicates.
+        assert_eq!(
+            instruction_names(Some(&json!([
+                "../OUTSIDE.md",
+                "sub/RULES.md",
+                "/abs/OUTSIDE.md",
+                "..",
+                ".",
+                ".hidden.md",
+                "a\\b.md",
+                3,
+                "",
+                "AGENTS.md",
+                "RULES.md",
+                "RULES.md"
+            ]))),
+            ["AGENTS.md", "RULES.md"]
+        );
+    }
+
+    #[test]
+    fn instruction_fallbacks_setting_turns_claude_md_off() {
+        let (root, _guard) = home_root("fallbacks");
+        let work = root.join("repo");
+        std::fs::create_dir_all(work.join("sub")).unwrap();
+        std::fs::write(work.join("CLAUDE.md"), "claude rules").unwrap();
+        assert_eq!(project_files(&work), vec![work.join("CLAUDE.md")]);
+        save_setting("instruction_fallbacks", json!([])).unwrap();
+        assert_eq!(project_files(&work), Vec::<PathBuf>::new());
+        save_setting("instruction_fallbacks", json!(["RULES.md"])).unwrap();
+        std::fs::write(work.join("RULES.md"), "r").unwrap();
+        assert_eq!(project_files(&work), vec![work.join("RULES.md")]);
+        // AGENTS.md always wins over a fallback in the same directory.
+        std::fs::write(work.join("AGENTS.md"), "a").unwrap();
+        assert_eq!(project_files(&work), vec![work.join("AGENTS.md")]);
+        // A bad list reaches nothing outside the directory.
+        std::fs::write(root.join("OUTSIDE.md"), "x").unwrap();
+        std::fs::write(work.join("sub").join(".hidden.md"), "x").unwrap();
+        save_setting(
+            "instruction_fallbacks",
+            json!(["../OUTSIDE.md", ".hidden.md", "sub/RULES.md"]),
+        )
+        .unwrap();
+        assert_eq!(project_files(&work.join("sub")), Vec::<PathBuf>::new());
     }
 
     #[test]
