@@ -5311,7 +5311,7 @@ impl Interactive {
                 usercommands::expand(&self.cwd, &stripped, self.trusted(), &command_names());
         }
         if model_text.is_none() && is_command_word(&cmd, false) {
-            let menu = self.menu_commands();
+            let menu = self.menu_commands(None);
             let near = close_matches(
                 &cmd,
                 &menu.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
@@ -5344,6 +5344,14 @@ impl Interactive {
                 self.say("Your message is back in the input: Enter sends it.", "dim");
             }
             return None;
+        }
+        if model_text.is_none() && !stripped.starts_with('/') {
+            // a skill named in the middle of the message
+            let inline =
+                usercommands::expand_inline(&self.cwd, text, self.trusted(), &command_names());
+            if inline != text {
+                model_text = Some(inline);
+            }
         }
         let (model_text, images, labels, problems) =
             self.compose(model_text.as_deref().unwrap_or(text));
@@ -5485,10 +5493,15 @@ impl Interactive {
         self.cfg().get("project_instructions") != Some(&Value::Bool(false))
     }
 
-    fn menu_commands(&self) -> Vec<(String, String)> {
+    fn menu_commands(&self, mut skills: Option<&mut Vec<String>>) -> Vec<(String, String)> {
         let mut menu = commands();
         for entry in usercommands::available(&self.cwd, self.trusted(), &command_names()) {
             let name = format!("/{}", py_str(entry.get("name")));
+            if py_str(entry.get("kind")) == "skill" {
+                if let Some(skills) = skills.as_deref_mut() {
+                    skills.push(name.clone());
+                }
+            }
             if menu.iter().any(|(n, _)| *n == name) {
                 continue;
             }
@@ -8950,7 +8963,9 @@ impl Interactive {
                 self.state.give_back(&text);
             }
             let prefill = std::mem::take(&mut self.prefill);
-            self.commands_cache = self.menu_commands();
+            let mut skills = Vec::new();
+            self.commands_cache = self.menu_commands(Some(&mut skills));
+            self.state.skills = skills;
             let text = if let Some(first) = self.first.take() {
                 Some(first)
             } else {
@@ -9265,19 +9280,20 @@ impl Interactive {
             }
             KeyCode::Enter => {
                 if menu {
-                    let insert = self.state.menu[self.state.menu_at].0.clone();
-                    if insert.starts_with('/') {
-                        if NEEDS_ARG.contains(&insert.as_str()) {
-                            self.state.accept_menu();
-                            self.state.buffer.insert_text(" ");
+                    match self.state.accept_menu_enter(NEEDS_ARG) {
+                        Some(tui::MenuEnter::Completed) => {
                             self.text_changed();
                             return None;
                         }
-                        self.state.accept_menu();
-                        return self.submit();
+                        Some(tui::MenuEnter::Submit) => return self.submit(),
+                        Some(tui::MenuEnter::Accepted(insert)) => {
+                            if insert.ends_with('/') {
+                                self.refresh_suggest();
+                            }
+                            return None;
+                        }
+                        None => {}
                     }
-                    self.accept_menu_refresh();
-                    return None;
                 }
                 if self.state.buffer.text_before_cursor().ends_with('\\') {
                     self.state.buffer.delete_before_cursor(1);

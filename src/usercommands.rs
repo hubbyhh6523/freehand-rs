@@ -181,17 +181,25 @@ fn command(name: &str, description: &str, kind: &str, path: &str) -> Map<String,
     m
 }
 
-/// The message a `/name words` stands for, or None when no such command is here.
+/// The message a `/name words` stands for, or None when no such command is here. A message
+/// that does not start with `/` stands for itself, with a note for each skill it names in
+/// the middle (see [`expand_inline`]).
 pub fn expand(cwd: &Path, text: &str, project: bool, taken: &[&str]) -> Option<String> {
-    let stripped = text.trim();
-    let (head, rest) = match stripped.split_once(' ') {
-        Some((head, rest)) => (head, rest),
-        None => (stripped, ""),
-    };
-    let name = head.strip_prefix('/')?.to_lowercase();
+    // Python's text.split(maxsplit=1): the first word, split on any whitespace run.
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let head_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let (head, rest) = trimmed.split_at(head_end);
+    if !head.starts_with('/') {
+        return Some(expand_inline(cwd, text, project, taken));
+    }
+    let name = head[1..].to_lowercase();
     let args = rest.trim();
-    let found = available(cwd, project, taken)
-        .into_iter()
+    let commands = available(cwd, project, taken);
+    let found = commands
+        .iter()
         .find(|c| c.get("name").and_then(Value::as_str) == Some(name.as_str()))?;
     let kind = found
         .get("kind")
@@ -203,13 +211,21 @@ pub fn expand(cwd: &Path, text: &str, project: bool, taken: &[&str]) -> Option<S
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    if kind == "skill" {
+        // The leading skill's note first, then the words, then a note for each other skill
+        // named among them; no `$ARGUMENTS` template.
+        return Some(with_skills(
+            args,
+            &inline_names(text.trim()),
+            &commands,
+            &name,
+        ));
+    }
     let mut body = if kind == "builtin" {
         BUILTIN
             .iter()
             .find(|(n, _, _)| *n == name)
             .map(|(_, _, body)| body.to_string())?
-    } else if kind == "skill" {
-        format!("Use the `{name}` skill: read {path} first and follow it.\n\n$ARGUMENTS")
     } else {
         let bytes = std::fs::read(&path).ok()?;
         without_front_matter(&String::from_utf8_lossy(&bytes))
@@ -220,6 +236,188 @@ pub fn expand(cwd: &Path, text: &str, project: bool, taken: &[&str]) -> Option<S
         body = format!("{}\n\n{args}", body.trim_end());
     }
     Some(body.trim().to_string())
+}
+
+/// Hide code from both completion and expansion, including unfinished examples while typing:
+/// fenced blocks (backtick or tilde fences, the closing fence only the fence character)
+/// become empty lines, and inline code between backtick runs — unclosed, across lines too —
+/// is blanked, the backticks themselves kept.
+pub fn prose(text: &str) -> String {
+    if !text.contains('`') && !text.contains("~~~") {
+        return text.to_string();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut fence = String::new();
+    let mut ticks = String::new();
+    for line in text.split('\n') {
+        if !fence.is_empty() {
+            let marker = line.trim();
+            let fence_char = fence.chars().next().unwrap();
+            if marker.starts_with(&fence) && marker.chars().all(|c| c == fence_char) {
+                fence.clear();
+            }
+            lines.push(String::new());
+            continue;
+        }
+        // re.match(r"\s*(`{3,}|~{3,})", line)
+        let opener = {
+            let rest = line.trim_start();
+            let run = rest
+                .chars()
+                .take_while(|c| *c == '`' || *c == '~')
+                .take_while(|c| Some(*c) == rest.chars().next())
+                .count();
+            if run >= 3 {
+                rest[..run].to_string()
+            } else {
+                String::new()
+            }
+        };
+        if !opener.is_empty() {
+            fence = opener;
+            ticks.clear();
+            lines.push(String::new());
+            continue;
+        }
+        // re.split(r"(`+)", line): text and backtick runs alternate, runs at odd indices.
+        let mut out = String::new();
+        let mut rest = line;
+        let mut index = 0usize;
+        loop {
+            let run = rest.chars().take_while(|c| *c == '`').count();
+            if index % 2 == 1 {
+                // a backtick run: it closes an equal run, opens when none is open, and is
+                // part of the code otherwise
+                if ticks == rest[..run] {
+                    ticks.clear();
+                } else if ticks.is_empty() {
+                    ticks = rest[..run].to_string();
+                }
+                out.push_str(&rest[..run]);
+                rest = &rest[run..];
+            } else {
+                let end = rest.find('`').unwrap_or(rest.len());
+                if ticks.is_empty() {
+                    out.push_str(&rest[..end]);
+                }
+                rest = &rest[end..];
+            }
+            if rest.is_empty() {
+                break;
+            }
+            index += 1;
+        }
+        lines.push(out);
+    }
+    lines.join("\n")
+}
+
+/// Python's `\s` for one character (what `(?<!\S)` looks back for).
+fn py_is_space(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}')
+}
+
+/// The skill names a message mentions: `(?<!\S)/([a-z0-9][a-z0-9_-]{0,39})(?![\w/.-])`,
+/// case-insensitive, each once, code examples hidden by [`prose`]. A path (`/usr/bin`), a
+/// word glued to a slash (`a/deploy`) and an unknown shape name nothing. Hand-scanned: the
+/// lookahead can never be satisfied by backing the name off (every name character is itself
+/// forbidden after the name), so the greedy name either stands or the slash names nothing.
+pub fn inline_names(text: &str) -> Vec<String> {
+    inline_scan(&prose(text))
+}
+
+/// [`inline_names`] over text [`prose`] has already hidden the code in.
+pub(crate) fn inline_scan(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut names: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '/'
+            && (i == 0 || py_is_space(chars[i - 1]))
+            && chars.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            let mut end = i + 1;
+            while end < chars.len()
+                && end - (i + 1) < 40
+                && (chars[end].is_ascii_alphanumeric() || chars[end] == '_' || chars[end] == '-')
+            {
+                end += 1;
+            }
+            let after_ok = chars.get(end).is_none_or(|c| {
+                !(*c == '_' || *c == '/' || *c == '.' || *c == '-' || c.is_alphanumeric())
+            });
+            if after_ok {
+                let name: String = chars[i + 1..end].iter().collect::<String>().to_lowercase();
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    names
+}
+
+/// *text* with a note for each named skill: the leading skill's note first and the words
+/// after it, the others' notes after the whole text. A name that is no skill adds nothing.
+fn with_skills(
+    text: &str,
+    names: &[String],
+    commands: &[Map<String, Value>],
+    leading: &str,
+) -> String {
+    let note = |name: &str| -> Option<String> {
+        commands
+            .iter()
+            .find(|c| {
+                c.get("kind").and_then(Value::as_str) == Some("skill")
+                    && c.get("name").and_then(Value::as_str) == Some(name)
+            })
+            .map(|c| {
+                format!(
+                    "Use the `{name}` skill: read {} first and follow it.",
+                    c.get("path").and_then(Value::as_str).unwrap_or_default()
+                )
+            })
+    };
+    let notes: Vec<String> = names
+        .iter()
+        .filter(|n| n.as_str() != leading)
+        .filter_map(|n| note(n))
+        .collect();
+    let mut text = text.to_string();
+    if !leading.is_empty() {
+        if let Some(first) = note(leading) {
+            text = format!("{first}\n\n{text}").trim_end().to_string();
+        }
+    }
+    if notes.is_empty() {
+        text
+    } else {
+        format!("{}\n\n{}", text.trim_end(), notes.join("\n"))
+    }
+}
+
+/// A message with a note appended for each skill it names in the middle, or the message
+/// itself when it names none. An ordinary message — no `/`, or every mention inside code or
+/// a path — never reads the skill directories.
+pub fn expand_inline(cwd: &Path, text: &str, project: bool, taken: &[&str]) -> String {
+    expand_inline_from(text, || available(cwd, project, taken))
+}
+
+fn expand_inline_from(text: &str, load: impl FnOnce() -> Vec<Map<String, Value>>) -> String {
+    let names = if text.contains('/') {
+        inline_names(text)
+    } else {
+        Vec::new()
+    };
+    if names.is_empty() {
+        text.to_string()
+    } else {
+        with_skills(text, &names, &load(), "")
+    }
 }
 
 fn without_front_matter(text: &str) -> String {
@@ -354,7 +552,8 @@ mod tests {
         assert!(review.contains("Do not change any file."));
         assert!(review.ends_with("the parser"));
         assert_eq!(expand(&cwd, "/nothing here", false, &[]), None);
-        assert_eq!(expand(&cwd, "init", false, &[]), None);
+        // No leading slash: the message stands for itself (inline skills aside).
+        assert_eq!(expand(&cwd, "init", false, &[]).as_deref(), Some("init"));
         // Taken names keep their meaning: /review is not offered or expanded.
         let names: Vec<String> = available(&cwd, false, &["/review"])
             .iter()
@@ -427,6 +626,128 @@ mod tests {
         std::env::remove_var("FREEHAND_HOME");
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&project);
+    }
+
+    fn skill_home(tag: &str, names: &[&str]) -> PathBuf {
+        let home = tempdir(tag);
+        for name in names {
+            let skill = home.join("skills").join(name);
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(
+                skill.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: demo\n---\nSteps\n"),
+            )
+            .unwrap();
+        }
+        home
+    }
+
+    #[test]
+    fn a_skill_named_in_the_middle_of_a_message_is_expanded() {
+        let _guard = crate::session::test_env_lock();
+        let home = skill_home("inline-home", &["deploy"]);
+        std::env::set_var("FREEHAND_HOME", &home);
+        let cwd = tempdir("inline-cwd");
+        let out = expand(&cwd, "please /deploy staging", false, &[]).unwrap();
+        assert!(out.starts_with("please /deploy staging"), "{out}");
+        assert_eq!(out.matches("Use the `deploy` skill").count(), 1);
+        assert!(out.contains("deploy/SKILL.md first and follow it."));
+        // Unknown, glued to a word, and a path name nothing; the text stands as written.
+        for text in [
+            "see /nothing and a/deploy and /usr/bin",
+            "show `run /deploy now`",
+            "x\n```\n/deploy\n```",
+        ] {
+            assert_eq!(
+                expand(&cwd, text, false, &[]).as_deref(),
+                Some(text),
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            inline_names("a /deploy /Deploy\n`b` /x-y"),
+            ["deploy", "x-y"]
+        );
+        std::env::remove_var("FREEHAND_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn skill_combinations_and_code_examples() {
+        let _guard = crate::session::test_env_lock();
+        let home = skill_home("combo-home", &["audit", "deploy"]);
+        std::env::set_var("FREEHAND_HOME", &home);
+        let cwd = tempdir("combo-cwd");
+        for text in [
+            "/audit then /deploy and /audit",
+            "/audit\n/deploy",
+            "check /audit\n/deploy",
+        ] {
+            let out = expand(&cwd, text, false, &[]).unwrap();
+            assert_eq!(
+                out.matches("Use the `audit` skill").count(),
+                1,
+                "{text:?}: {out}"
+            );
+            assert_eq!(
+                out.matches("Use the `deploy` skill").count(),
+                1,
+                "{text:?}: {out}"
+            );
+        }
+        // Leading: its note first, the words after, the other skill's note last.
+        let out = expand(&cwd, "/audit then /deploy", false, &[]).unwrap();
+        assert!(out.starts_with("Use the `audit` skill"), "{out}");
+        assert!(
+            out.contains("\n\nthen /deploy\n\nUse the `deploy` skill"),
+            "{out}"
+        );
+        // No $ARGUMENTS template for a skill, with or without words.
+        let out = expand(&cwd, "/deploy staging", false, &[]).unwrap();
+        assert!(!out.contains("$ARGUMENTS"), "{out}");
+        assert!(out.ends_with("\n\nstaging"), "{out}");
+        assert_eq!(
+            expand(&cwd, "/deploy", false, &[])
+                .unwrap()
+                .matches('\n')
+                .count(),
+            0
+        );
+        // The first word splits on any whitespace, not only a space.
+        assert!(expand(&cwd, "/deploy\tstaging", false, &[])
+            .unwrap()
+            .ends_with("\n\nstaging"));
+        assert_eq!(inline_names("see /deploy. and /usr/bin"), Vec::<String>::new());
+        assert_eq!(inline_names(&format!("/{}", "a".repeat(40))), ["a".repeat(40)]);
+        assert_eq!(
+            inline_names(&format!("/{}", "a".repeat(41))),
+            Vec::<String>::new()
+        );
+        for text in [
+            "show `run /deploy now`",
+            "``code ` /deploy ` ``",
+            "example\n~~~~\n```\n /deploy\n~~~~",
+            "unclosed `code\n/deploy still code",
+            "example\n```sh\n/deploy",
+        ] {
+            assert_eq!(inline_names(text), Vec::<String>::new(), "{text:?}");
+        }
+        std::env::remove_var("FREEHAND_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn no_command_lookup_for_ordinary_messages() {
+        // The loader panics if called: no `/`, only a path, or only code never reads the
+        // skill directories.
+        for text in ["hello", "see /usr/bin", "`run /deploy now`", "a/deploy"] {
+            assert_eq!(
+                expand_inline_from(text, || panic!("ordinary messages read no directories")),
+                text
+            );
+        }
     }
 
     #[test]

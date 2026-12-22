@@ -32,6 +32,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_width::UnicodeWidthChar;
 
 use crate::meter::{self, Palette};
+use crate::usercommands;
 
 /// prompt_toolkit formatted text: `(style, text)` pairs, e.g. `("class:dim", "…")`,
 /// `("fg:#rrggbb bold", "…")`, `("", "…")`.
@@ -2112,6 +2113,7 @@ pub struct InputState {
     pub found: (usize, usize), // (which match, how many)
     pub left: String,      // what was in the input when Ctrl-R left it
     pub menu: Vec<(String, String, String)>, // (text to insert, label, description)
+    pub skills: Vec<String>, // "/name" of each skill, offered in the middle of a message
     pub menu_at: usize,
     pub menu_closed: bool,
     pub help: bool,
@@ -2125,6 +2127,17 @@ pub struct InputState {
     pub bar_origin: (usize, usize), // where the footer's bar is: (column, cells)
     pub slam: Option<meter::Slam>,
     pub vim_normal: bool, // vi normal mode, for the hints (the caller's editing mode)
+}
+
+/// What Enter did with an open menu; see [`InputState::accept_menu_enter`].
+#[derive(Debug, PartialEq)]
+pub enum MenuEnter {
+    /// Completed in place; the message is not sent.
+    Completed,
+    /// A command at the start: accepted, send it now.
+    Submit,
+    /// A file mention: accepted (the insert), the input stays open.
+    Accepted(String),
 }
 
 impl InputState {
@@ -2170,7 +2183,12 @@ impl InputState {
     pub fn suggest(&mut self, commands: &[(String, String)], file_matches: &[String]) {
         self.menu_closed = false;
         self.help = false;
-        self.menu = suggest_for(&self.buffer.text_before_cursor(), commands, file_matches);
+        self.menu = suggest_for(
+            &self.buffer.text_before_cursor(),
+            commands,
+            &self.skills,
+            file_matches,
+        );
         self.menu_at = 0;
     }
 
@@ -2195,15 +2213,42 @@ impl InputState {
         }
         let insert = self.menu[self.menu_at.min(self.menu.len() - 1)].0.clone();
         let before = self.buffer.text_before_cursor();
-        let token = if insert.starts_with('/') {
-            before.clone()
-        } else {
-            last_word(&before).to_string()
-        };
+        let token = last_word(&before).to_string();
         self.buffer.delete_before_cursor(char_len(&token));
         self.buffer.insert_text(&insert);
         self.menu_closed = !insert.ends_with('/');
         Some(insert)
+    }
+
+    /// Enter with the menu open: take the row it lands on. A command that needs its argument,
+    /// and a skill completed in the middle of a message, only complete — the message stays
+    /// editable, a space added unless one already follows — and Enter does not send it. A
+    /// command at the start is accepted and sent; anything else (a file mention) is accepted
+    /// and stays in the input. None when the menu is shut.
+    pub fn accept_menu_enter(&mut self, needs_arg: &[&str]) -> Option<MenuEnter> {
+        if !self.menu_visible() {
+            return None;
+        }
+        let insert = self.menu[self.menu_at.min(self.menu.len() - 1)].0.clone();
+        if insert.starts_with('/') {
+            let before = self.buffer.text_before_cursor();
+            if needs_arg.contains(&insert.as_str()) || before.len() > last_word(&before).len() {
+                self.accept_menu();
+                if !self
+                    .buffer
+                    .text_after_cursor()
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace)
+                {
+                    self.buffer.insert_text(" ");
+                }
+                return Some(MenuEnter::Completed);
+            }
+            self.accept_menu();
+            return Some(MenuEnter::Submit);
+        }
+        self.accept_menu().map(MenuEnter::Accepted)
     }
 
     /// Enter: the text to send, and the text to append to the history, if any. *kept* is the
@@ -2656,6 +2701,7 @@ impl InputState {
 fn suggest_for(
     before: &str,
     commands: &[(String, String)],
+    skills: &[String],
     file_matches: &[String],
 ) -> Vec<(String, String, String)> {
     if before.starts_with('/') && !before.contains(' ') && !before.contains('\n') {
@@ -2678,6 +2724,43 @@ fn suggest_for(
             .collect();
     }
     let word = last_word(before);
+    if word.starts_with('/') && before.len() > word.len() && !before.starts_with('!') {
+        let visible = usercommands::prose(before);
+        if !visible.ends_with(word) {
+            return Vec::new();
+        }
+        // In the middle of a message only skills complete, and one already named is not
+        // offered again; prefix matches first, substring matches after.
+        let named: Vec<String> = usercommands::inline_scan(&visible[..visible.len() - word.len()])
+            .iter()
+            .map(|n| format!("/{n}"))
+            .collect();
+        let starts: Vec<&String> = skills
+            .iter()
+            .filter(|c| c.starts_with(&word.to_lowercase()) && !named.contains(c))
+            .collect();
+        let inside: Vec<&String> = skills
+            .iter()
+            .filter(|c| {
+                word.len() > 1
+                    && c[1..].contains(&word[1..].to_lowercase())
+                    && !starts.contains(c)
+                    && !named.contains(c)
+            })
+            .collect();
+        return starts
+            .into_iter()
+            .chain(inside)
+            .map(|c| {
+                let desc = commands
+                    .iter()
+                    .find(|(name, _)| name == c)
+                    .map(|(_, desc)| desc.clone())
+                    .unwrap_or_default();
+                (c.clone(), c.clone(), desc)
+            })
+            .collect();
+    }
     if word.starts_with('@') {
         // a folder goes in without the space after it, and the menu stays open on what is inside it
         return file_matches
@@ -3292,6 +3375,85 @@ mod tests {
         );
         state.buffer.restore_document("  ", 2);
         assert_eq!(state.submit_text(None, None).1, None);
+    }
+
+    #[test]
+    fn menu_in_the_middle_of_a_message_offers_skills_only() {
+        let commands = vec![
+            ("/model".to_string(), "m".to_string()),
+            ("/deploy".to_string(), "ship".to_string()),
+            ("/debug".to_string(), "trace".to_string()),
+        ];
+        let mut state = InputState::new();
+        state.skills = vec!["/deploy".to_string(), "/debug".to_string()];
+        let offered = |state: &mut InputState, text: &str| -> Vec<String> {
+            state.buffer.restore_document(text, text.chars().count());
+            state.suggest(&commands, &[]);
+            state.menu.iter().map(|m| m.0.clone()).collect()
+        };
+        assert_eq!(offered(&mut state, "run /de"), ["/deploy", "/debug"]);
+        assert_eq!(offered(&mut state, "use /deploy then /de"), ["/debug"]);
+        assert_eq!(offered(&mut state, "run /mo"), Vec::<String>::new());
+        assert_eq!(offered(&mut state, "/mo"), ["/model"]);
+        assert_eq!(offered(&mut state, "/deploy then /de"), ["/debug"]);
+        assert_eq!(
+            offered(&mut state, "example `run /de"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            offered(&mut state, "example\n```sh\nrun /de"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            offered(&mut state, "`run /deploy` then /de"),
+            ["/deploy", "/debug"]
+        );
+        // Shell mode completes no skills; a substring match follows the prefix matches.
+        assert_eq!(offered(&mut state, "!run /de"), Vec::<String>::new());
+        assert_eq!(offered(&mut state, "run /bug"), ["/debug"]);
+        assert_eq!(offered(&mut state, "run /DE"), ["/deploy", "/debug"]);
+    }
+
+    #[test]
+    fn enter_completes_an_inline_skill_without_sending_the_message() {
+        let commands = vec![
+            ("/deploy".to_string(), "ship".to_string()),
+            ("/rename".to_string(), "title".to_string()),
+        ];
+        let mut state = InputState::new();
+        state.skills = vec!["/deploy".to_string()];
+        // In the middle: Enter only completes and adds the space; nothing is sent.
+        state.buffer.restore_document("Please /dep", 11);
+        state.suggest(&commands, &[]);
+        assert!(state.menu_visible());
+        assert_eq!(
+            state.accept_menu_enter(&["/rename"]),
+            Some(MenuEnter::Completed)
+        );
+        assert_eq!(state.buffer.text(), "Please /deploy ");
+        // With a space already after the cursor, no second one is added.
+        state.buffer.restore_document("Please /dep staging", 11);
+        state.suggest(&commands, &[]);
+        assert_eq!(
+            state.accept_menu_enter(&["/rename"]),
+            Some(MenuEnter::Completed)
+        );
+        assert_eq!(state.buffer.text(), "Please /deploy staging");
+        // At the start a command is accepted and sent; one needing its argument is not.
+        state.buffer.restore_document("/dep", 4);
+        state.suggest(&commands, &[]);
+        assert_eq!(
+            state.accept_menu_enter(&["/rename"]),
+            Some(MenuEnter::Submit)
+        );
+        assert_eq!(state.buffer.text(), "/deploy");
+        state.buffer.restore_document("/ren", 4);
+        state.suggest(&commands, &[]);
+        assert_eq!(
+            state.accept_menu_enter(&["/rename"]),
+            Some(MenuEnter::Completed)
+        );
+        assert_eq!(state.buffer.text(), "/rename ");
     }
 
     #[test]
