@@ -321,6 +321,7 @@ pub fn default_config() -> Map<String, Value> {
         "reasoning_effort": "high",
         "reasoning_summary": null,
         "service_tier": null,
+        "user_agent": null,
         "progress_updates": false,
         "max_output_tokens": null,
         "parallel_tool_calls": true,
@@ -1937,11 +1938,20 @@ impl Agent {
     }
 
     pub fn user_agent(&self) -> String {
-        if self.user_agent.is_empty() {
-            format!("freehand/{VERSION}")
-        } else {
-            self.user_agent.clone()
+        if !self.user_agent.is_empty() {
+            return self.user_agent.clone();
         }
+        // The connection's own User-Agent (Settings → Models), when set.
+        if let Some(ua) = self
+            .cfg
+            .get("user_agent")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|ua| !ua.is_empty())
+        {
+            return ua.to_string();
+        }
+        format!("freehand/{VERSION}")
     }
 
     pub fn set_observer(&self, observer: Option<Observer>) {
@@ -6815,6 +6825,18 @@ impl Drop for SessionLock {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn user_agent_prefers_connection_config_over_default() {
+        let mut agent = Agent::default();
+        assert_eq!(agent.user_agent(), format!("freehand/{VERSION}"));
+        agent
+            .cfg
+            .insert("user_agent".into(), json!("my-client/1.0"));
+        assert_eq!(agent.user_agent(), "my-client/1.0");
+        agent.cfg.insert("user_agent".into(), json!("  "));
+        assert_eq!(agent.user_agent(), format!("freehand/{VERSION}"));
+    }
+
     #[test]
     fn text_size_counts_without_building_the_stripped_tree() {
         // Reference: the old strip-then-serialize implementation.

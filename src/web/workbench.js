@@ -1788,6 +1788,10 @@
         // Vertex AI: no key; requests are signed with the Google Cloud sign-in Google's own tools keep
         if (config.auth === "google") rows.push(card(tr("Google Cloud sign-in", "Google Cloud 登录"),
           preset.signin || tr("Found on this computer; requests are signed with it.", "已在本机找到，请求将用它签名。")));
+        const userAgent = textBox("", "text", "freehand");
+        userAgent.setAttribute("aria-label", "User-Agent");
+        rows.push(card("User-Agent", tr("Sent with this connection's requests. Empty uses the default.",
+          "随此连接的请求发送；留空使用默认值。"), userAgent));
         let asDefault = true;
         rows.push(card(tr("Use for new conversations", "用于新会话"), "", toggle(true, (on) => { asDefault = on; },
           tr("Use for new conversations", "用于新会话"))));
@@ -1816,6 +1820,7 @@
           if (preset.id === "custom" && !config.api_base) throw new Error(tr("Enter the service's address.",
             "请填写服务地址。"));
           if (preset.id === "custom") config.auth = key.value.trim() ? "api_key" : "none";
+          if (userAgent.value.trim()) config.user_agent = userAgent.value.trim();
           // a connection to this service that never worked (a new install's own) is finished, not doubled
           const unfinished = preset.id !== "custom" && data.items.find((p) => serviceOf(p)?.id === preset.id
             && !p.credential?.ready);
@@ -2166,6 +2171,8 @@
           + "Use a separate variable for a custom service to avoid reusing another service's key.",
         "优先读取环境变量，其次读取已保存的凭据。自定义服务请使用独立变量名，避免误用其他服务的密钥。"),
         "CUSTOM_API_KEY"),
+        entry("user_agent", "User-Agent", tr("Sent with this connection's requests. Empty uses the default.",
+          "随此连接的请求发送；留空使用默认值。"), "freehand"),
       ];
       const keyState = { environment: tr("From the environment variable", "来自环境变量"),
         saved: tr("Saved on this computer. Paste a new one to replace it.", "已保存在本机。粘贴新密钥即可替换。") };
@@ -2319,7 +2326,7 @@
       modelOptions.append(addOverride);
       for (const [id, config] of Object.entries(values.model_options || {})) addModel(id, config);
       const connectionState = () => JSON.stringify([provider.value, authentication.value, fields.api_base.value,
-        fields.api_key_env.value, fields.gateway.value, key.value, removeKey]);
+        fields.api_key_env.value, fields.gateway.value, fields.user_agent.value, key.value, removeKey]);
       let savedConnection = connectionState(), saving = false;
       const choices = select([["", tr("Choose a model…", "选择模型…")]], "", (picked) => {
         if (picked) {
@@ -2335,7 +2342,8 @@
       const checkCard = profile?.id ? connectionCheckCard(profile.id, view.session,
         () => !saving && connectionState() === savedConnection) : null;
       const forgetChoices = () => { available.remove(); checkCard?.updateCheck(); };
-      for (const node of [provider, authentication, fields.api_base, fields.api_key_env, fields.gateway, key]) {
+      for (const node of [provider, authentication, fields.api_base, fields.api_key_env, fields.gateway,
+        fields.user_agent, key]) {
         node.addEventListener("input", forgetChoices);
         node.addEventListener("change", forgetChoices);
       }

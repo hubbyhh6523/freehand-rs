@@ -33,7 +33,7 @@ pub const DISPLAY_NOTE: &str = "\n## Displaying images\n\n\
 pub const INTERACTIVE_NOTE: &str = "\nThis is an interactive session with a person. A reply \
     without a tool call ends your turn and is shown to them; their next message continues the \
     session.\n";
-pub const USER_SETTINGS: [&str; 28] = [
+pub const USER_SETTINGS: [&str; 29] = [
     "model",
     "reasoning_effort",
     "api_base",
@@ -58,13 +58,14 @@ pub const USER_SETTINGS: [&str; 28] = [
     "max_output_tokens",
     "model_options",
     "service_tier",
+    "user_agent",
     "subagents_enabled",
     "subagent_max_total",
     "subagent_max_concurrent",
     "subagent_model",
 ];
 pub const RETRY_BUDGET_S: Option<f64> = None;
-pub const PROVIDER_SETTINGS: [&str; 10] = [
+pub const PROVIDER_SETTINGS: [&str; 11] = [
     "model",
     "api_base",
     "auth",
@@ -75,8 +76,9 @@ pub const PROVIDER_SETTINGS: [&str; 10] = [
     "image_max_bytes",
     "model_options",
     "service_tier",
+    "user_agent",
 ];
-pub const CONNECTION_SETTINGS: [&str; 13] = [
+pub const CONNECTION_SETTINGS: [&str; 14] = [
     "provider",
     "gateway",
     "reasoning_effort",
@@ -90,6 +92,7 @@ pub const CONNECTION_SETTINGS: [&str; 13] = [
     "image_max_bytes",
     "model_options",
     "service_tier",
+    "user_agent",
 ];
 pub const PROJECT_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"]; // per directory, the first that exists
 pub const MODELS_TTL_S: f64 = 24.0 * 3600.0;

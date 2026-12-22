@@ -393,6 +393,15 @@ pub fn validate_advanced(values: &Map<String, Value>) -> Result<()> {
                     "Choose the environment variable containing the API key.",
                 )?;
             }
+            "user_agent" => {
+                require(
+                    value.as_str().is_some_and(|ua| {
+                        (1..=512).contains(&ua.chars().count())
+                            && !ua.chars().any(|c| (c as u32) < 32 || c as u32 == 127)
+                    }),
+                    "User-Agent must be a nonempty header value, or null for the default.",
+                )?;
+            }
             "service_tier" => {
                 require(
                     value.as_str().is_some_and(|tier| {
@@ -893,7 +902,7 @@ pub fn save_scripts(project: &str, items: &Value) -> Result<Vec<Map<String, Valu
     Ok(clean)
 }
 
-pub const ADVANCED: [&str; 23] = [
+pub const ADVANCED: [&str; 24] = [
     "provider",
     "model",
     "api_base",
@@ -917,6 +926,7 @@ pub const ADVANCED: [&str; 23] = [
     "image_max_bytes",
     "model_options",
     "service_tier",
+    "user_agent",
 ];
 
 fn locked(path: &Path) -> bool {
