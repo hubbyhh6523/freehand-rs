@@ -42,6 +42,8 @@ mod hooks;
 #[allow(dead_code)]
 mod html_preview;
 #[allow(dead_code)]
+mod imagefiles;
+#[allow(dead_code)]
 mod inputs;
 #[allow(dead_code)]
 mod judge;

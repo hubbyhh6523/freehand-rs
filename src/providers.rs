@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::Agent;
 use crate::auth::AuthError;
 use crate::calltrace::mark_cache_points;
+use crate::imagefiles;
 use crate::wsclient::{self, WsError};
 
 pub const COPILOT: &str = "copilot";
@@ -650,21 +651,7 @@ pub fn stall_timeout(cfg: &Map<String, Value>) -> f64 {
     response_timeout(cfg) * KEEPALIVE_GRACE
 }
 
-/// Supported image MIME sniffed from the leading bytes, or "" when the payload is not one. The extension is
-/// not evidence: a bad file kept in the transcript would fail every later turn the same way.
-pub fn image_mime(data: &[u8]) -> &'static str {
-    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "image/png"
-    } else if data.starts_with(b"\xff\xd8\xff") {
-        "image/jpeg"
-    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
-        "image/gif"
-    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-        "image/webp"
-    } else {
-        ""
-    }
-}
+pub use crate::imagefiles::image_mime;
 
 /// (media type, base64 data) from a data: URL.
 pub fn data_url(url: &str) -> Option<(&str, &str)> {
@@ -958,20 +945,21 @@ impl Responses {
     pub fn body(agent: &Agent, plan: bool) -> Value {
         let cfg = &agent.cfg;
         let projected = agent.request_items();
-        let items: Vec<Value> = Self::sendable(&projected)
-            .into_iter()
-            .map(|it| {
-                if get_str(&it, "type").is_some_and(|t| Self::UNSENT_ID.contains(&t))
-                    && it.as_object().is_some_and(|o| o.contains_key("id"))
-                {
-                    let mut obj = it.as_object().unwrap().clone();
-                    obj.remove("id");
-                    Value::Object(obj)
-                } else {
-                    it
-                }
-            })
-            .collect();
+        let items: Vec<Value> =
+            Self::sendable(&imagefiles::outgoing(&projected, RESPONSES, &agent.h))
+                .into_iter()
+                .map(|it| {
+                    if get_str(&it, "type").is_some_and(|t| Self::UNSENT_ID.contains(&t))
+                        && it.as_object().is_some_and(|o| o.contains_key("id"))
+                    {
+                        let mut obj = it.as_object().unwrap().clone();
+                        obj.remove("id");
+                        Value::Object(obj)
+                    } else {
+                        it
+                    }
+                })
+                .collect();
         let effort = if truthy(cfg_get(cfg, "reasoning_effort")) {
             cfg["reasoning_effort"].clone()
         } else {
@@ -1810,7 +1798,7 @@ impl Chat {
             host.ends_with("mistral.ai") || MISTRAL_MODELS.iter().any(|p| slug.starts_with(p));
         let mut id_map: HashMap<String, String> = HashMap::new();
         let mut messages: Vec<Value> = vec![json!({"role": "system", "content": agent.prompt})];
-        for it in Self::normalize_parts(&projected) {
+        for it in Self::normalize_parts(&imagefiles::outgoing(&projected, CHAT, &agent.h)) {
             let role = get_str(&it, "role").map(str::to_string);
             if role.as_deref() == Some("assistant") {
                 let mut m = if send_reasoning {
@@ -2645,39 +2633,16 @@ impl Anthropic {
                     return unavailable("missing or invalid source and no local image path.".into())
                 }
             };
-            if raw.contains('\0') {
-                return unavailable("local image path contains a NUL byte.".into());
-            }
-            let expanded = expand_user(&raw);
-            let path = if expanded.is_absolute() {
-                expanded
-            } else {
-                std::path::Path::new(workdir).join(expanded)
-            };
-            // Pipes and devices can block a model call indefinitely; only regular files are attachments.
-            if !path.is_file() {
-                return unavailable(format!(
-                    "{} does not exist or is not a regular file.",
-                    py_repr(&raw)
-                ));
-            }
-            let data = match std::fs::read(&path) {
+            let data = match imagefiles::local_data(
+                &raw,
+                std::path::Path::new(workdir),
+                None,
+                imagefiles::MAX_BYTES,
+            ) {
                 Ok(d) => d,
-                Err(e) => {
-                    return unavailable(format!(
-                        "could not read {}: {}",
-                        py_repr(&raw),
-                        py_os_error(&e, &path)
-                    ))
-                }
+                Err(reason) => return unavailable(reason),
             };
-            let mime = image_mime(&data[..data.len().min(12)]);
-            if mime.is_empty() {
-                return unavailable(format!(
-                    "{} is not a supported PNG, JPEG, GIF or WEBP image.",
-                    py_repr(&raw)
-                ));
-            }
+            let mime = image_mime(&data);
             use base64::Engine;
             let mut out = json!({"type": "image",
                                  "source": {"type": "base64", "media_type": mime,
@@ -2749,8 +2714,12 @@ impl Anthropic {
             None => "/app".to_string(),
         };
         let projected = agent.request_items();
-        let messages =
-            Self::materialize_images(&Self::joined_results(&Self::sendable(&projected)), &workdir);
+        let messages = Self::materialize_images(
+            &Self::joined_results(&Self::sendable(&imagefiles::outgoing(
+                &projected, ANTHROPIC, &agent.h,
+            ))),
+            &workdir,
+        );
         let system = takes_system(&py_str(model));
         // A system message must precede an assistant message or end the list. One that does not (the person's
         // next message, or an item the model appended to its transcript, follows it), and every one on a model
@@ -2932,49 +2901,6 @@ impl Anthropic {
     }
 }
 
-/// `Path(raw).expanduser()` for the common `~` / `~/...` forms (`~user` is left as-is and will not be a file).
-fn expand_user(raw: &str) -> std::path::PathBuf {
-    if raw == "~" || raw.starts_with("~/") {
-        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-            let mut path = std::path::PathBuf::from(home);
-            if raw.len() > 1 {
-                path.push(&raw[2..]);
-            }
-            return path;
-        }
-    }
-    std::path::PathBuf::from(raw)
-}
-
-/// Python `repr` of a string, for the image-not-sent reasons that quote the path.
-fn py_repr(s: &str) -> String {
-    let mut out = String::from("'");
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32))
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('\'');
-    out
-}
-
-/// Python `str(OSError)`: `[Errno n] message: 'path'`.
-fn py_os_error(e: &std::io::Error, path: &std::path::Path) -> String {
-    match e.raw_os_error() {
-        Some(n) => format!("[Errno {n}] {}: {}", e, py_repr(&path.to_string_lossy()))
-            .replace(&format!(" (os error {n})"), ""),
-        None => e.to_string(),
-    }
-}
-
 // ---- Copilot ---------------------------------------------------------------------------------------------------- //
 
 /// Official SDK inference, using Chat-shaped editable history and Freehand-owned tool execution. The transcript
@@ -3056,7 +2982,7 @@ impl Copilot {
         json!({
             "model": cfg_get(&agent.cfg, "model").cloned().unwrap_or(Value::Null),
             "prompt": agent.prompt,
-            "items": projected.as_ref(),
+            "items": imagefiles::outgoing(&projected, COPILOT, &agent.h),
             "tools": agent.tools,
             "effort": cfg_get(&agent.cfg, "reasoning_effort").cloned().unwrap_or(Value::Null),
         })
@@ -3247,6 +3173,13 @@ pub fn anthropic_parts(content: Option<&Value>) -> Vec<Value> {
                             Some(Value::Object(_)) => py_str(raw_url.and_then(|u| get(u, "url"))),
                             _ => py_str(raw_url),
                         };
+                        if url.starts_with(imagefiles::PREFIX) {
+                            out.push(json!({
+                                "type": "image",
+                                "source": {"type": "url", "url": url},
+                            }));
+                            continue;
+                        }
                         out.push(match data_url(&url) {
                             Some((media, data)) => json!({
                                 "type": "image",
@@ -3355,7 +3288,14 @@ pub fn responses_parts(blocks: &[Value]) -> Vec<Value> {
             }
             Some("image") => {
                 let src = get(b, "source").cloned().unwrap_or_else(|| json!({}));
-                if get_str(&src, "type") == Some("base64") {
+                if get_str(&src, "type") == Some("url")
+                    && get_str(&src, "url").is_some_and(|u| u.starts_with(imagefiles::PREFIX))
+                {
+                    out.push(json!({
+                        "type": "input_image",
+                        "image_url": get(&src, "url").cloned().unwrap(),
+                    }));
+                } else if get_str(&src, "type") == Some("base64") {
                     out.push(json!({
                         "type": "input_image",
                         "image_url": format!(
@@ -6521,7 +6461,7 @@ mod tests {
         assert!(content[1]["text"]
             .as_str()
             .unwrap()
-            .contains("is not a supported PNG"));
+            .contains("not a supported PNG"));
         assert!(content[2]["text"]
             .as_str()
             .unwrap()

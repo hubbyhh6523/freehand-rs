@@ -28,6 +28,7 @@ use crate::auth::{self, AuthError};
 use crate::calltrace::{trace_dir, Trace};
 use crate::compaction;
 use crate::forget;
+use crate::imagefiles;
 use crate::judge;
 use crate::judgebackend;
 use crate::memory;
@@ -2401,7 +2402,9 @@ impl Agent {
     ) -> Result<(), String> {
         self.load_transcript_if_edited("between turns");
         let old = self.provider.name();
-        let items = providers::convert(&self.items, old, provider).ok_or_else(|| {
+        let captured = imagefiles::capture(&self.items, old, &self.cfg, &self.h);
+        let items = providers::convert(captured.as_deref().unwrap_or(&self.items), old, provider)
+            .ok_or_else(|| {
             format!("a session cannot move from {old} to {provider}; start a new one with /new")
         })?;
         let before = self.items.len();
@@ -2538,6 +2541,11 @@ impl Agent {
     /// event is the user-visible report.
     pub fn save_transcript(&mut self, good: bool) -> bool {
         self.ensure_items();
+        if let Some(frozen) =
+            imagefiles::capture(&self.items, self.provider.name(), &self.cfg, &self.h)
+        {
+            self.items = frozen;
+        }
         self.meta
             .insert("transcript_edit_pending".into(), json!(self.edited_pending));
         let path = self.h.join("transcript.json");
@@ -6018,6 +6026,13 @@ impl Agent {
             }
             self.check_cancel()?;
             self.load_transcript_if_edited("before the call");
+            // Older histories and offline edits may still refer to local files. Freeze them before the first send.
+            if let Some(frozen) =
+                imagefiles::capture(&self.items, self.provider.name(), &self.cfg, &self.h)
+            {
+                self.items = frozen;
+                self.save_transcript(true);
+            }
             self.flush_notes();
             for (text, images) in self.take_pending(None) {
                 self.gate.start_user(text.clone());
@@ -8486,6 +8501,44 @@ mod tests {
         agent.load_config();
         assert_eq!(agent.cfg["model"], "gpt-6-astra");
         assert!(agent.notes[0].contains("config.json is not valid JSON"));
+    }
+
+    #[test]
+    fn local_image_snapshot_survives_save_switch_and_bodies() {
+        let (h, work) = session("image-snapshot", json!({"provider": "openai-chat"}));
+        let png = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0u0AAAAASUVORK5CYII=")
+            .unwrap();
+        std::fs::write(work.join("plot.png"), &png).unwrap();
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = vec![json!({"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "plot.png", "detail": "low"}}]})];
+        agent.save_transcript(true);
+        let stored = std::fs::read_to_string(h.join("transcript.json")).unwrap();
+        assert!(stored.contains("freehand-image:"), "{stored}");
+        assert!(!stored.contains("base64"), "{stored}");
+        let blobs: Vec<_> = std::fs::read_dir(h.join("image-blobs")).unwrap().collect();
+        assert_eq!(blobs.len(), 1);
+        std::fs::remove_file(work.join("plot.png")).unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
+        for target in ["openai-responses", "anthropic", "openai-chat", "copilot"] {
+            agent
+                .switch_api("demo", target, Map::new())
+                .unwrap_or_else(|e| panic!("switch to {target}: {e}"));
+            let body = match target {
+                "openai-responses" => Responses::body(&agent, false),
+                "anthropic" => Anthropic::params(&agent),
+                "openai-chat" => Chat::body(&agent),
+                _ => Copilot::request_body(&agent),
+            };
+            assert!(
+                serde_json::to_string(&body).unwrap().contains(&encoded),
+                "{target}: {body}"
+            );
+            let stored = std::fs::read_to_string(h.join("transcript.json")).unwrap();
+            assert!(!stored.contains("base64"), "{target}: {stored}");
+        }
     }
 
     #[test]

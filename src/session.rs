@@ -2969,7 +2969,7 @@ pub fn fork(
             copy2(&d.join(name), &new.join(name)).map_err(|e| e.to_string())?;
         }
     }
-    for name in ["images", "snapshots.git"] {
+    for name in ["images", crate::imagefiles::DIRECTORY, "snapshots.git"] {
         if d.join(name).is_dir() {
             copy_tree(&d.join(name), &new.join(name)).map_err(|e| e.to_string())?;
         }
@@ -4937,7 +4937,13 @@ mod tests {
             "{\"kind\": \"user\", \"text\": \"hello\"}\n",
         )
         .unwrap();
+        std::fs::create_dir_all(saved.join("image-blobs")).unwrap();
+        std::fs::write(saved.join("image-blobs").join("abc"), b"blob").unwrap();
         let branch = fork(&saved, None, None, Some(0)).unwrap();
+        assert_eq!(
+            std::fs::read(branch.join("image-blobs").join("abc")).unwrap(),
+            b"blob"
+        );
         let journal = std::fs::read_to_string(branch.join("log").join("journal.jsonl")).unwrap();
         assert!(
             journal.contains("\"kind\": \"rewind\", \"users\": 0"),

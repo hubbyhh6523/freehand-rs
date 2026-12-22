@@ -3085,7 +3085,7 @@ impl Controller {
                 let _ = std::fs::copy(inner.dir.join(name), d.join(name));
             }
         }
-        for name in ["images", "snapshots.git"] {
+        for name in ["images", crate::imagefiles::DIRECTORY, "snapshots.git"] {
             if inner.dir.join(name).is_dir() {
                 copy_tree(&inner.dir.join(name), &d.join(name));
             }
