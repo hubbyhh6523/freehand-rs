@@ -614,12 +614,19 @@ pub struct ForgetGate {
     pub candidates: Vec<forget::Candidate>,
     pub original_chars: usize,
     pub saved_chars: usize,
+    /// CCR entry-storage candidates (any tool, size-gated), disjoint from
+    /// `candidates`: a result selected for storage is not also tombstoned.
+    pub ccr_candidates: Vec<forget::Candidate>,
+    pub ccr_saved_chars: usize,
 }
 
-/// Decide which old bash results to tombstone in the outgoing request. `off` does nothing;
-/// `shadow` runs the same rules as `active` and records what would happen without changing the
-/// request. `remembered` are call ids already forgotten by earlier active requests; they stay
-/// selected even when usage or age no longer crosses the rules thresholds.
+/// Decide which results to shrink in the outgoing request: old bash results
+/// become tombstones (age/usage-gated) and large results from any tool
+/// become CCR stored placeholders (size-gated at entry). `off` does nothing;
+/// `shadow` runs the same rules as `active` and records what would happen
+/// without changing the request or writing archives. `remembered` /
+/// `remembered_ccr` are call ids already shrunk by earlier active requests;
+/// they stay selected even when the rules thresholds no longer cross.
 pub fn context_forget(
     mode: Mode,
     items: &[Value],
@@ -627,10 +634,13 @@ pub fn context_forget(
     context_window: Option<i64>,
     compaction_threshold: Option<i64>,
     remembered: &HashSet<String>,
+    remembered_ccr: &HashSet<String>,
 ) -> Option<ForgetGate> {
     if mode == Mode::Off {
         return None;
     }
+    let ccr_candidates = forget::analyze_ccr(items, remembered_ccr);
+    let ccr_ids: HashSet<&str> = ccr_candidates.iter().map(|c| c.call_id.as_str()).collect();
     let analysis = forget::analyze(
         items,
         last_context_tokens,
@@ -638,7 +648,15 @@ pub fn context_forget(
         compaction_threshold,
         remembered,
     );
-    let (outcome, applied) = if analysis.candidates.is_empty() {
+    let candidates: Vec<forget::Candidate> = analysis
+        .candidates
+        .into_iter()
+        .filter(|c| !ccr_ids.contains(c.call_id.as_str()))
+        .collect();
+    let original_chars = candidates.iter().map(|c| c.original_chars).sum();
+    let saved_chars = candidates.iter().map(|c| c.saved_chars).sum();
+    let ccr_saved_chars = ccr_candidates.iter().map(|c| c.saved_chars).sum();
+    let (outcome, applied) = if candidates.is_empty() && ccr_candidates.is_empty() {
         (analysis.reason, false)
     } else if mode == Mode::Active {
         ("applied", true)
@@ -651,9 +669,11 @@ pub fn context_forget(
         applied,
         reason: analysis.reason,
         usage_percent: analysis.usage_percent,
-        candidates: analysis.candidates,
-        original_chars: analysis.original_chars,
-        saved_chars: analysis.saved_chars,
+        candidates,
+        original_chars,
+        saved_chars,
+        ccr_candidates,
+        ccr_saved_chars,
     })
 }
 
@@ -1178,16 +1198,41 @@ mod tests {
                    "content": [{"type": "input_text", "text": "two"}]}),
         ];
         let remembered = HashSet::new();
-        assert!(context_forget(Mode::Off, &items, 7500, Some(10000), None, &remembered).is_none());
+        assert!(context_forget(
+            Mode::Off,
+            &items,
+            7500,
+            Some(10000),
+            None,
+            &remembered,
+            &remembered
+        )
+        .is_none());
 
-        let below =
-            context_forget(Mode::Shadow, &items, 7000, Some(10000), None, &remembered).unwrap();
+        let below = context_forget(
+            Mode::Shadow,
+            &items,
+            7000,
+            Some(10000),
+            None,
+            &remembered,
+            &remembered,
+        )
+        .unwrap();
         assert_eq!(below.outcome, "below-usage-threshold");
         assert!(!below.applied);
         assert!(below.candidates.is_empty());
 
-        let shadow =
-            context_forget(Mode::Shadow, &items, 7500, Some(10000), None, &remembered).unwrap();
+        let shadow = context_forget(
+            Mode::Shadow,
+            &items,
+            7500,
+            Some(10000),
+            None,
+            &remembered,
+            &remembered,
+        )
+        .unwrap();
         assert_eq!(shadow.outcome, "would-forget");
         assert!(!shadow.applied);
         assert_eq!(shadow.reason, "old-tool-results");
@@ -1196,10 +1241,47 @@ mod tests {
         assert_eq!(shadow.original_chars, 6100);
         assert!(shadow.saved_chars > 0);
 
-        let active =
-            context_forget(Mode::Active, &items, 7500, Some(10000), None, &remembered).unwrap();
+        let active = context_forget(
+            Mode::Active,
+            &items,
+            7500,
+            Some(10000),
+            None,
+            &remembered,
+            &remembered,
+        )
+        .unwrap();
         assert_eq!(active.outcome, "applied");
         assert!(active.applied);
+    }
+
+    #[test]
+    fn context_forget_ccr_shadow_records_without_applying() {
+        // A fresh large result: no age/usage gate for CCR, but shadow still
+        // changes nothing and the candidate is disjoint from tombstones.
+        let output = "y".repeat(forget::CCR_MIN_CHARS + 100);
+        let items = vec![
+            json!({"type": "message", "role": "user",
+                   "content": [{"type": "input_text", "text": "Start"}]}),
+            json!({"type": "function_call", "call_id": "c1", "name": "spawn_subagent"}),
+            json!({"type": "function_call_output", "call_id": "c1", "output": output}),
+        ];
+        let remembered = HashSet::new();
+        let shadow = context_forget(
+            Mode::Shadow,
+            &items,
+            10,
+            Some(10000),
+            None,
+            &remembered,
+            &remembered,
+        )
+        .unwrap();
+        assert_eq!(shadow.outcome, "would-forget");
+        assert!(!shadow.applied);
+        assert!(shadow.candidates.is_empty());
+        assert_eq!(shadow.ccr_candidates.len(), 1);
+        assert!(shadow.ccr_saved_chars > 0);
     }
 
     #[test]
