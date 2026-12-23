@@ -30,6 +30,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 
+use crate::fold;
 use crate::forget;
 use crate::testlog;
 use crate::turngate;
@@ -44,6 +45,12 @@ pub const CONTINUE: &str = "turn.continue";
 pub const FORGET: &str = "context.forget";
 /// The decision that suggests compacting at a logical boundary before the hard threshold.
 pub const COMPACT_SUGGEST: &str = "compact.suggest";
+/// The decision that accounts foldable old ranges (billion-context borrow P0).
+/// Shadow-only for now: no fold tool exists yet (P2 needs a wording
+/// exception), so `active` records the same would-nudge rows and applies
+/// nothing. Absent from `defaults()` like `compact.suggest`, so it follows
+/// the configured `default` mode.
+pub const FOLD: &str = "context.fold";
 /// The decision that keeps a user correction/standing preference as a reusable lesson.
 pub const MEMORY_CAPTURE: &str = "memory.capture";
 /// The decision that selects stored lessons to bring into the current turn.
@@ -765,6 +772,72 @@ pub fn compact_suggest(
     })
 }
 
+/// In-session accounting state for `context.fold`. Not persisted: a restart
+/// resets the growth baseline, which at worst repeats one ledger row.
+#[derive(Debug, Clone, Default)]
+pub struct FoldState {
+    pub last_recorded_tokens: Option<i64>,
+}
+
+/// The outcome of the context-fold accounting decision for one request.
+#[derive(Debug, Clone)]
+pub struct FoldGate {
+    pub mode: Mode,
+    /// "would-nudge" (a foldable range exists), "no-candidates", or
+    /// "below-growth-step" (not enough growth since the last row).
+    pub outcome: &'static str,
+    /// Always false in P0: no fold tool is offered, nothing is injected.
+    pub applied: bool,
+    pub record: bool,
+    pub context_tokens: i64,
+    pub analysis: fold::Analysis,
+}
+
+/// Account what a model-driven fold could save, on a growth trigger: one row
+/// per `fold::GROWTH_STEP_TOKENS` of context growth (the nudge cadence the
+/// mechanism would use), never per model call. Deterministic, no model call,
+/// no model-visible change in any mode.
+pub fn context_fold(
+    mode: Mode,
+    state: &mut FoldState,
+    items: &[Value],
+    context_tokens: i64,
+) -> Option<FoldGate> {
+    if mode == Mode::Off {
+        return None;
+    }
+    let tokens = context_tokens.max(0);
+    let due = tokens >= fold::GROWTH_STEP_TOKENS
+        && state
+            .last_recorded_tokens
+            .is_none_or(|last| tokens >= last + fold::GROWTH_STEP_TOKENS);
+    if !due {
+        return Some(FoldGate {
+            mode,
+            outcome: "below-growth-step",
+            applied: false,
+            record: false,
+            context_tokens: tokens,
+            analysis: fold::analyze(&[]),
+        });
+    }
+    state.last_recorded_tokens = Some(tokens);
+    let analysis = fold::analyze(items);
+    let outcome = if analysis.would_save_tokens > 0 {
+        "would-nudge"
+    } else {
+        "no-candidates"
+    };
+    Some(FoldGate {
+        mode,
+        outcome,
+        applied: false,
+        record: true,
+        context_tokens: tokens,
+        analysis,
+    })
+}
+
 /// Append one decision to `<session>/log/judge.jsonl`. A write failure is ignored: the
 /// ledger never changes what the model sees.
 pub fn append(log_dir: &Path, record: &Value) {
@@ -1248,5 +1321,35 @@ mod tests {
             "tool.admission.test-log: 3 (would-trim 2, trimmed 1), applied 1, saved_chars 2000"
         );
         assert_eq!(lines[1], "turn.continue: 1 (end 1)");
+    }
+
+    #[test]
+    fn context_fold_accounts_on_growth_steps_and_never_applies() {
+        let big = "x".repeat(40_000);
+        let mut items = vec![json!({"role": "user", "content": "goal"})];
+        for _ in 0..6 {
+            items.push(json!({"role": "assistant", "content": big}));
+            items.push(json!({"role": "user", "content": "next"}));
+        }
+        let mut state = FoldState::default();
+        assert!(context_fold(Mode::Off, &mut state, &items, 200_000).is_none());
+        // Below the first growth step: no row.
+        let below = context_fold(Mode::Shadow, &mut state, &items, 49_999).unwrap();
+        assert_eq!(below.outcome, "below-growth-step");
+        assert!(!below.record);
+        // First crossing records would-nudge with a saving estimate.
+        let first = context_fold(Mode::Shadow, &mut state, &items, 60_000).unwrap();
+        assert_eq!(first.outcome, "would-nudge");
+        assert!(first.record);
+        assert!(!first.applied);
+        assert!(first.analysis.would_save_tokens > 0);
+        // Growth under one step: suppressed.
+        let again = context_fold(Mode::Shadow, &mut state, &items, 100_000).unwrap();
+        assert_eq!(again.outcome, "below-growth-step");
+        assert!(!again.record);
+        // Active is accounting-only in P0 too (no fold tool yet).
+        let active = context_fold(Mode::Active, &mut state, &items, 110_000).unwrap();
+        assert_eq!(active.outcome, "would-nudge");
+        assert!(!active.applied);
     }
 }

@@ -1902,6 +1902,8 @@ pub struct Agent {
     /// `compact.suggest`: in-session reminder spacing (not persisted; a restart
     /// resets it, at worst repeating one suggestion).
     pub compact_suggest_state: judge::CompactSuggestState,
+    /// `context.fold`: growth-step accounting baseline (not persisted).
+    pub fold_state: judge::FoldState,
     /// `memory.*`: the last user turn prepared (item index + text), and the lessons brought into
     /// the current turn (read by `memory.applied` when the turn ends).
     pub memory_processed_user: Option<(usize, String)>,
@@ -1993,6 +1995,7 @@ impl Agent {
             gate: turngate::GateState::default(),
             forget_selected: HashSet::new(),
             compact_suggest_state: judge::CompactSuggestState::default(),
+            fold_state: judge::FoldState::default(),
             memory_processed_user: None,
             memory_recalled: Vec::new(),
             state_loaded: false,
@@ -3483,6 +3486,7 @@ impl Agent {
         self.prepare_memory_gate().await;
         self.prepare_forget_gate().await;
         self.prepare_compact_suggest_gate();
+        self.prepare_fold_gate();
         // The last failure, for _gave_up: a ModelError or a network error.
         enum Last {
             Model(ModelError),
@@ -4572,6 +4576,44 @@ impl Agent {
                  loses as little as possible. No action is required right now.",
             );
         }
+    }
+
+    /// Evaluate `context.fold` once per model call (billion-context borrow
+    /// P0): shadow accounting only. Records, per 50K tokens of growth, the
+    /// foldable old range and its estimated saving; injects nothing and
+    /// offers no tool in any mode.
+    fn prepare_fold_gate(&mut self) {
+        let mode = judge::mode_for(self.cfg.get("judge"), judge::FOLD);
+        if mode == judge::Mode::Off || self.compacting {
+            return;
+        }
+        let tokens = self.meta_i64("last_context_tokens");
+        let Some(gate) = judge::context_fold(mode, &mut self.fold_state, &self.items, tokens)
+        else {
+            return;
+        };
+        if !gate.record {
+            return;
+        }
+        let a = &gate.analysis;
+        let mut rec = Map::new();
+        rec.insert("mode".into(), json!(gate.mode.as_str()));
+        rec.insert("outcome".into(), json!(gate.outcome));
+        rec.insert("applied".into(), json!(gate.applied));
+        rec.insert("backend".into(), json!("rules"));
+        rec.insert("context_tokens".into(), json!(gate.context_tokens));
+        rec.insert("range_start".into(), json!(a.range_start));
+        rec.insert("range_end".into(), json!(a.range_end));
+        rec.insert("range_items".into(), json!(a.range_items));
+        rec.insert("foldable_tokens_est".into(), json!(a.foldable_tokens));
+        rec.insert("would_save_tokens_est".into(), json!(a.would_save_tokens));
+        rec.insert("anchor_tokens_est".into(), json!(a.anchor_tokens));
+        rec.insert("total_tokens_est".into(), json!(a.total_tokens));
+        rec.insert(
+            "summary_ratio_percent".into(),
+            json!(crate::fold::SUMMARY_RATIO_PERCENT),
+        );
+        self.judge_record(judge::FOLD, rec);
     }
 
     fn session_model(&self) -> String {

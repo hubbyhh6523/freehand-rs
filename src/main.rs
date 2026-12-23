@@ -32,6 +32,8 @@ mod daemon;
 #[allow(dead_code)]
 mod export;
 #[allow(dead_code)]
+mod fold;
+#[allow(dead_code)]
 mod forget;
 #[allow(dead_code)]
 mod gitflow;
