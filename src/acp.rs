@@ -2,6 +2,7 @@
 //! loop. Parity port of `acp.py`.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(any(not(unix), test))]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -223,7 +224,7 @@ impl Conversation {
     }
 
     fn start_tool(&self, event: &Map<String, Value>) {
-        let tool = uuid_hex();
+        let tool = next_tool_id();
         let args = event
             .get("args")
             .and_then(Value::as_object)
@@ -590,14 +591,19 @@ fn canonicalize_path(path: &Path) -> PathBuf {
     normalize_windows_path(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
-fn uuid_hex() -> String {
-    let mut bytes = [0u8; 16];
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-        let _ = file.read_exact(&mut bytes);
-    }
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+// Tool IDs correlate updates, not credentials. A process-wide sequence also
+// distinguishes concurrent sessions and tools started in the same clock tick.
+fn next_tool_id() -> String {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let tick = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "tool-{}-{tick}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 pub struct Server {
@@ -1548,6 +1554,12 @@ mod tests {
         fn close(&self) {
             self.server.close();
         }
+    }
+
+    #[test]
+    fn distinct_tool_ids_for_rapid_calls() {
+        let ids: HashSet<_> = (0..128).map(|_| next_tool_id()).collect();
+        assert_eq!(ids.len(), 128);
     }
 
     #[test]
