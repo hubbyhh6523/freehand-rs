@@ -152,6 +152,45 @@ struct ConversationState {
     not_sent: bool, // the turn ended before the prompt was recorded
     tool: Option<String>,
     output: String,
+    context_window: Option<i64>,
+    reasoning_efforts: Option<Vec<String>>,
+    usage_before: UsageTotals,
+}
+
+#[derive(Clone, Copy, Default)]
+struct UsageTotals {
+    input: i64,
+    output: i64,
+    thought: i64,
+    cached_read: i64,
+    cached_write: i64,
+}
+impl UsageTotals {
+    fn from_meta(meta: &Map<String, Value>) -> Self {
+        let get = |key: &str| meta.get(key).and_then(Value::as_i64).unwrap_or(0).max(0);
+        Self {
+            input: get("input_tokens"),
+            output: get("output_tokens"),
+            thought: get("reasoning_tokens"),
+            cached_read: get("cached_tokens"),
+            cached_write: get("cache_write_tokens"),
+        }
+    }
+    fn since(self, before: Self) -> Value {
+        let input = self.input.saturating_sub(before.input);
+        let output = self.output.saturating_sub(before.output);
+        let thought = self.thought.saturating_sub(before.thought);
+        let cached_read = self.cached_read.saturating_sub(before.cached_read);
+        let cached_write = self.cached_write.saturating_sub(before.cached_write);
+        json!({
+            "totalTokens": input + output,
+            "inputTokens": input,
+            "outputTokens": output,
+            "thoughtTokens": thought,
+            "cachedReadTokens": cached_read,
+            "cachedWriteTokens": cached_write,
+        })
+    }
 }
 
 pub struct Conversation {
@@ -178,6 +217,9 @@ impl Conversation {
                 not_sent: false,
                 tool: None,
                 output: String::new(),
+                context_window: None,
+                reasoning_efforts: None,
+                usage_before: UsageTotals::default(),
             }),
             cancel_done: Mutex::new(true),
             cancel_cvar: std::sync::Condvar::new(),
@@ -220,6 +262,51 @@ impl Conversation {
                 "content": {"type": "text", "text": text},
             })));
         }
+    }
+
+    fn set_model_capabilities(&self, window: Option<i64>, efforts: Option<Vec<String>>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.context_window = window.filter(|value| *value > 0);
+        state.reasoning_efforts = efforts;
+    }
+
+    fn supports_reasoning_effort(&self, effort: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reasoning_efforts
+            .as_ref()
+            .is_none_or(|efforts| efforts.iter().any(|value| value == effort))
+    }
+
+    fn publish_usage(&self) {
+        let meta = self.ctl.agent_meta();
+        let used = meta
+            .get("last_context_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let size = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .context_window;
+        let Some(size) = size.filter(|value| *value > 0) else {
+            return;
+        };
+        if used <= 0 {
+            return;
+        }
+        let mut update = obj(json!({
+            "sessionUpdate": "usage_update",
+            "used": used,
+            "size": size,
+        }));
+        if meta.get("cost_known") != Some(&Value::Bool(false)) {
+            if let Some(amount) = meta.get("cost_usd").and_then(Value::as_f64) {
+                update.insert("cost".into(), json!({"amount": amount, "currency": "USD"}));
+            }
+        }
+        self.update(update);
     }
 
     fn start_tool(&self, event: &Map<String, Value>) {
@@ -294,6 +381,7 @@ impl Conversation {
                         .unwrap_or_default(),
                 );
             }
+            "usage" => self.publish_usage(),
             "retry" | "transport_fallback" => {
                 // ACP chunks cannot be retracted; separate a restarted response from its
                 // partial predecessor.
@@ -301,6 +389,15 @@ impl Conversation {
                     "agent_message_chunk",
                     "\n\n[Retrying the model request; partial output may repeat.]\n\n",
                 );
+            }
+            "compaction_start" => {
+                self.text("agent_message_chunk", "Compacting context...\n");
+            }
+            "compaction" => {
+                self.publish_usage();
+                if let Some(note) = event.get("note").and_then(Value::as_str) {
+                    self.text("agent_message_chunk", &format!("\n{note}\n"));
+                }
             }
             "tool_start" => self.start_tool(event),
             "tool_output" => {
@@ -369,6 +466,7 @@ impl Conversation {
         finish: Arc<dyn Fn(Value, Map<String, Value>) + Send + Sync>,
     ) -> Result<(), RpcError> {
         let (text, images) = content(blocks)?;
+        let usage_before = UsageTotals::from_meta(&self.ctl.agent_meta());
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.active {
@@ -386,6 +484,7 @@ impl Conversation {
                     "Authentication required. Run `freehand login` in a terminal first.",
                 ));
             }
+            state.usage_before = usage_before;
             state.active = true;
             state.cancelled = false;
             state.status = "error".into();
@@ -411,6 +510,8 @@ impl Conversation {
                                 .unwrap_or_else(|e| e.into_inner());
                         }
                     }
+                    let usage_after = UsageTotals::from_meta(&conv.ctl.agent_meta());
+                    conv.publish_usage();
                     let (reply, tool_output) = {
                         let mut state = conv.state.lock().unwrap_or_else(|e| e.into_inner());
                         let tool_output = if state.tool.is_some() {
@@ -438,7 +539,10 @@ impl Conversation {
                         } else if state.cancelled || state.status == "interrupted" {
                             obj(json!({"result": {"stopReason": "cancelled"}}))
                         } else if let Some(reason) = reasons.get(state.status.as_str()) {
-                            obj(json!({"result": {"stopReason": reason}}))
+                            obj(json!({"result": {
+                                "stopReason": reason,
+                                "usage": usage_after.since(state.usage_before),
+                            }}))
                         } else {
                             obj(json!({"error": {
                                 "code": -32603,
@@ -584,6 +688,236 @@ fn normalize_windows_path(path: PathBuf) -> PathBuf {
         }
     }
     path
+}
+
+/// ACP model IDs can carry an effort suffix, while the session config stores the base ID.
+fn base_model_id(value: &str) -> Option<String> {
+    if value.is_empty() || value.trim() != value || value.chars().any(char::is_control) {
+        return None;
+    }
+    let model = if value.ends_with(']') {
+        value
+            .rsplit_once('[')
+            .map(|(base, _)| base)
+            .unwrap_or(value)
+    } else {
+        value
+    };
+    (!model.is_empty()).then(|| model.to_string())
+}
+
+fn model_context_window(item: &Map<String, Value>) -> Option<i64> {
+    [
+        "context_window",
+        "contextWindow",
+        "input_token_limit",
+        "context_length",
+    ]
+    .into_iter()
+    .find_map(|key| item.get(key).and_then(Value::as_i64).filter(|n| *n > 0))
+    .or_else(|| {
+        item.get("limit")
+            .and_then(|v| v.get("context"))
+            .and_then(Value::as_i64)
+            .filter(|n| *n > 0)
+    })
+}
+
+fn model_reasoning_efforts(item: &Map<String, Value>) -> Option<Vec<String>> {
+    let levels = item
+        .get("supported_reasoning_levels")
+        .and_then(Value::as_array)
+        .or_else(|| item.get("reasoning_levels").and_then(Value::as_array));
+    if let Some(levels) = levels {
+        let efforts: Vec<String> = levels
+            .iter()
+            .filter_map(|level| {
+                level.as_str().map(str::to_string).or_else(|| {
+                    level
+                        .get("effort")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+            })
+            .filter(|effort| crate::modelmetadata::LEVELS.contains(&effort.as_str()))
+            .collect();
+        return Some(efforts);
+    }
+    if item.get("reasoning") == Some(&Value::Bool(false)) {
+        return Some(Vec::new());
+    }
+    None
+}
+
+fn effort_option(
+    config: &Map<String, Value>,
+    current: &str,
+    advertised: Option<&[String]>,
+) -> Option<Value> {
+    let efforts: Vec<String> = advertised
+        .map(|efforts| efforts.to_vec())
+        .unwrap_or_else(|| session::model_efforts(config, Some(current)))
+        .into_iter()
+        .filter(|effort| effort != "none")
+        .collect();
+    if efforts.is_empty() {
+        return None;
+    }
+    let configured = config
+        .get("reasoning_effort")
+        .filter(|value| value.is_string())
+        .cloned()
+        .unwrap_or_else(|| json!("high"));
+    let current_effort = session::fit_effort(&configured, &efforts)
+        .as_str()
+        .map(str::to_string)?;
+    let options: Vec<Value> = efforts
+        .iter()
+        .map(|effort| {
+            let mut chars = effort.chars();
+            let name = chars
+                .next()
+                .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+                .unwrap_or_default();
+            json!({"value": effort, "name": name})
+        })
+        .collect();
+    Some(json!({
+        "id": "thinkingEffort",
+        "name": "Thinking effort",
+        "description": "Controls the reasoning effort used for this session.",
+        "category": "thought_level",
+        "type": "select",
+        "currentValue": current_effort,
+        "options": options,
+    }))
+}
+
+/// Discover selectable models from this session's configured provider, like ACP clients expect.
+/// A broken or unavailable models endpoint must not prevent the configured model from appearing
+/// or stop a session from opening.
+fn models_for(config: &Map<String, Value>) -> Map<String, Value> {
+    let current = config
+        .get("model")
+        .and_then(Value::as_str)
+        .and_then(base_model_id)
+        .unwrap_or_default();
+    let mut available: Vec<Map<String, Value>> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut current_window = session::context_window(&current, None);
+    let mut current_efforts = None;
+    let base = config
+        .get("api_base")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let provider = config
+        .get("provider")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .and_then(|name| crate::providers::get_provider(Some(name)).ok());
+    if let (Some(base), Some(provider)) = (base, provider) {
+        if let Some(token) = crate::providers::key_env(config, provider)
+            .and_then(|name| crate::providers::api_key(Some(&name)))
+        {
+            if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                if let Ok(data) = runtime.block_on(crate::auth::get_json(
+                    &format!("{}/models", base.trim_end_matches('/')),
+                    Some(&token),
+                    5.0,
+                )) {
+                    let rows = data
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .or_else(|| data.get("data").and_then(Value::as_array));
+                    for item in rows.into_iter().flatten().filter_map(Value::as_object) {
+                        if item.get("visibility").is_some_and(|visibility| {
+                            !visibility.is_null() && visibility.as_str() != Some("list")
+                        }) {
+                            continue;
+                        }
+                        let slug = item
+                            .get("slug")
+                            .filter(|value| crate::mcp::truthy(Some(value)))
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                            .and_then(base_model_id);
+                        let Some(slug) = slug else { continue };
+                        if !seen.insert(slug.clone()) {
+                            continue;
+                        }
+                        if slug == current {
+                            current_window = model_context_window(item).or(current_window);
+                            current_efforts = model_reasoning_efforts(item);
+                        }
+                        let name = item
+                            .get("display_name")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                            .or_else(|| {
+                                item.get("name")
+                                    .and_then(Value::as_str)
+                                    .filter(|value| !value.is_empty())
+                            })
+                            .unwrap_or(&slug);
+                        if name.contains("【隐藏】") {
+                            seen.remove(&slug);
+                            continue;
+                        }
+                        available.push(obj(json!({
+                            "modelId": slug, "name": name, "description": slug,
+                        })));
+                    }
+                }
+            }
+        }
+    }
+    if !current.is_empty() && seen.insert(current.clone()) {
+        available.insert(
+            0,
+            obj(json!({
+                "modelId": current, "name": current, "description": current,
+            })),
+        );
+    }
+    let options: Vec<Value> = available
+        .iter()
+        .map(|item| {
+            json!({
+                "value": item.get("modelId"),
+                "name": item.get("name"),
+                "description": item.get("description"),
+            })
+        })
+        .collect();
+    let models = json!({
+        "availableModels": available,
+        "currentModelId": current,
+    });
+    let mut config_options = Vec::new();
+    if !current.is_empty() {
+        config_options.push(json!({
+            "id": "model",
+            "name": "Model",
+            "description": "Choose the model used for this session.",
+            "category": "model",
+            "type": "select",
+            "currentValue": current,
+            "options": options,
+        }));
+        if let Some(effort) = effort_option(config, &current, current_efforts.as_deref()) {
+            config_options.push(effort);
+        }
+    }
+    obj(json!({
+        "models": models,
+        "configOptions": config_options,
+        "contextWindow": current_window,
+        "reasoningEfforts": current_efforts,
+    }))
 }
 
 fn canonicalize_path(path: &Path) -> PathBuf {
@@ -776,6 +1110,106 @@ impl Server {
         if method == "session/new" || method == "session/load" {
             return self.open(params, method == "session/load");
         }
+        if method == "session/set_model" || method == "session/set_config_option" {
+            let sid = string(params, "sessionId")?;
+            let conv = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sessions
+                .get(&sid)
+                .cloned()
+                .ok_or_else(|| {
+                    RpcError::new(
+                        -32602,
+                        "Unknown sessionId; create or load the session first.",
+                    )
+                })?;
+            let (setting, selected_model, selected_effort) = if method == "session/set_model" {
+                let selected = params
+                    .get("modelId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| params.get("model").and_then(Value::as_str))
+                    .and_then(base_model_id)
+                    .ok_or_else(|| RpcError::new(-32602, "A valid model id is required."))?;
+                ("model", Some(selected), None)
+            } else {
+                let option = params
+                    .get("configId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| params.get("id").and_then(Value::as_str));
+                let value = params
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        RpcError::new(-32602, "A non-empty configuration value is required.")
+                    })?;
+                match option {
+                    Some("model") => (
+                        "model",
+                        Some(base_model_id(value).ok_or_else(|| {
+                            RpcError::new(-32602, "A valid model id is required.")
+                        })?),
+                        None,
+                    ),
+                    Some("thinkingEffort" | "reasoning_effort" | "thought_level") => {
+                        ("reasoning_effort", None, Some(value.to_string()))
+                    }
+                    _ => return Err(RpcError::new(-32602, "Unknown configuration option.").into()),
+                }
+            };
+            if conv.active() || conv.ctl.busy() || conv.ctl.locked_elsewhere() {
+                return Err(
+                    RpcError::new(-32000, "Cannot switch models during an active turn.").into(),
+                );
+            }
+            if let Some(effort) = selected_effort.as_deref() {
+                if !conv.supports_reasoning_effort(effort) {
+                    return Err(RpcError::new(
+                        -32602,
+                        "The selected model does not advertise this reasoning effort.",
+                    )
+                    .into());
+                }
+            }
+            // Explicit ACP clients may supply a model that the optional discovery endpoint omits.
+            let value = selected_model
+                .map(|model| json!(model))
+                .or_else(|| selected_effort.map(|effort| json!(effort)))
+                .ok_or_else(|| RpcError::new(-32602, "A valid configuration value is required."))?;
+            conv.ctl
+                .configure(setting, value)
+                .map_err(|exc| RpcError::new(-32000, exc.message))?;
+            let result = models_for(&conv.ctl.agent_cfg());
+            if setting == "model" {
+                conv.set_model_capabilities(
+                    result.get("contextWindow").and_then(Value::as_i64),
+                    result
+                        .get("reasoningEfforts")
+                        .and_then(Value::as_array)
+                        .map(|values| {
+                            values
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        }),
+                );
+            }
+            if let Some(options) = result.get("configOptions") {
+                conv.update(obj(json!({
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": options,
+                })));
+            }
+            return Ok(obj(json!({
+                "models": result.get("models"),
+                "configOptions": result.get("configOptions"),
+            })));
+        }
         if method != "session/prompt" && method != "session/cancel" {
             return Err(RpcError::new(-32601, "Method not found").into());
         }
@@ -893,7 +1327,22 @@ impl Server {
             }
             directory
         } else {
-            session::create(Some(&cwd), true, Some(&self.overrides), true, None, false)
+            let mut overrides = self.overrides.clone();
+            if let Some(requested) = params
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|model| !model.is_empty())
+                .or_else(|| {
+                    params
+                        .get("modelId")
+                        .and_then(Value::as_str)
+                        .filter(|model| !model.is_empty())
+                })
+                .and_then(base_model_id)
+            {
+                overrides.insert("model".into(), json!(requested));
+            }
+            session::create(Some(&cwd), true, Some(&overrides), true, None, false)
                 .map_err(|_| DispatchError::Other)?
         };
         let broker = Arc::new(
@@ -950,16 +1399,36 @@ impl Server {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let catalog = models_for(&conv.ctl.agent_cfg());
+        conv.set_model_capabilities(
+            catalog.get("contextWindow").and_then(Value::as_i64),
+            catalog
+                .get("reasoningEfforts")
+                .and_then(Value::as_array)
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                }),
+        );
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .sessions
-            .insert(sid.clone(), conv);
-        Ok(if load {
-            Map::new()
-        } else {
-            obj(json!({"sessionId": sid}))
-        })
+            .insert(sid.clone(), Arc::clone(&conv));
+        if load {
+            conv.publish_usage();
+        }
+        let mut result = obj(json!({
+            "models": catalog.get("models"),
+            "configOptions": catalog.get("configOptions"),
+        }));
+        if !load {
+            result.insert("sessionId".into(), json!(sid));
+        }
+        Ok(result)
     }
 
     pub fn close(&self) {
@@ -1318,6 +1787,8 @@ mod tests {
     struct FakeResponses {
         url: String,
         requests: Arc<Mutex<Vec<Value>>>,
+        model_requests: Arc<AtomicUsize>,
+        model_status: Arc<AtomicUsize>,
     }
 
     fn say(text: &str) -> Value {
@@ -1337,17 +1808,27 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+            let model_requests = Arc::new(AtomicUsize::new(0));
+            let model_status = Arc::new(AtomicUsize::new(200));
             let script = Arc::new(Mutex::new(std::collections::VecDeque::from(script)));
             {
                 let requests = Arc::clone(&requests);
+                let model_requests = Arc::clone(&model_requests);
+                let model_status = Arc::clone(&model_status);
                 std::thread::spawn(move || {
                     for stream in listener.incoming() {
                         let Ok(mut stream) = stream else { break };
                         let requests = Arc::clone(&requests);
+                        let model_requests = Arc::clone(&model_requests);
+                        let model_status = Arc::clone(&model_status);
                         let script = Arc::clone(&script);
                         std::thread::spawn(move || {
                             let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut request_line = String::new();
+                            let _ = reader.read_line(&mut request_line);
+                            let path = request_line.split_whitespace().nth(1).unwrap_or_default();
                             let mut length = 0usize;
+                            let mut authorized = false;
                             loop {
                                 let mut line = String::new();
                                 if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
@@ -1357,7 +1838,42 @@ mod tests {
                                     if name.trim().eq_ignore_ascii_case("content-length") {
                                         length = value.trim().parse().unwrap_or(0);
                                     }
+                                    if name.trim().eq_ignore_ascii_case("authorization")
+                                        && value.trim() == "Bearer offline-test"
+                                    {
+                                        authorized = true;
+                                    }
                                 }
+                            }
+                            if path.ends_with("/models") {
+                                model_requests.fetch_add(1, Ordering::SeqCst);
+                                let status = if authorized {
+                                    model_status.load(Ordering::SeqCst)
+                                } else {
+                                    401
+                                };
+                                let payload = if status == 200 {
+                                    json!({"data": [
+                                        {"id": "fixture/current", "name": "fixture/current", "context_window": 150000},
+                                        {"id": "fixture/two", "name": "Second"},
+                                        {"id": "fixture/two[low]", "name": "Duplicate"},
+                                        {"id": "fixture/hidden", "visibility": "hidden"},
+                                        {"id": "fixture/hidden-label", "name": "【隐藏】hidden"},
+                                        {"id": "fixture/one", "name": "First",
+                                         "reasoning_levels": ["low", "medium", "high"]},
+                                        {"id": "", "name": "Empty"},
+                                        "not a model",
+                                    ]})
+                                } else {
+                                    json!({"error": "synthetic provider failure"})
+                                };
+                                let body = payload.to_string();
+                                let _ = write!(
+                                    stream,
+                                    "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len(),
+                                );
+                                return;
                             }
                             let mut body = vec![0u8; length];
                             let _ = reader.read_exact(&mut body);
@@ -1437,10 +1953,28 @@ mod tests {
             FakeResponses {
                 url: format!("http://127.0.0.1:{port}"),
                 requests,
+                model_requests,
+                model_status,
             }
         }
 
+        fn configure_models(&self) {
+            std::env::set_var("ACP_TEST_KEY", "offline-test");
+            session::write_settings(
+                &json!({
+                    "api_base": format!("{}/v1", self.url), "provider": "openai-responses",
+                    "api_key_env": "ACP_TEST_KEY", "model": "fixture/current",
+                    "session_titles": "off",
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap();
+        }
+
         fn configure(&self) {
+            self.model_status.store(503, Ordering::SeqCst);
             std::env::set_var("ACP_TEST_KEY", "offline-test");
             session::write_settings(
                 &json!({
@@ -1534,6 +2068,16 @@ mod tests {
             )
         }
 
+        fn complete(&mut self, sid: &str, text: &str) -> Map<String, Value> {
+            let rid = self.prompt(sid, text);
+            self.response(rid)
+        }
+
+        fn attempt(&mut self, method: &str, params: Value) -> Map<String, Value> {
+            let rid = self.send(method, params);
+            self.response(rid)
+        }
+
         fn updates(&self, kind: &str) -> Vec<Value> {
             self.out
                 .lock()
@@ -1597,12 +2141,13 @@ mod tests {
     #[test]
     fn prompt_bash_stream_and_reload() {
         let (root, _guard) = home_root("prompt");
+        let command = if cfg!(windows) {
+            "echo acp-demo > result.txt & type result.txt"
+        } else {
+            "printf acp-demo > result.txt; printf running"
+        };
         let srv = FakeResponses::new(vec![
-            vec![call(
-                "bash",
-                1,
-                json!({"command": "printf acp-demo > result.txt; printf running"}),
-            )],
+            vec![call("bash", 1, json!({"command": command}))],
             vec![say("Done ✓")],
             vec![say("Resumed")],
         ]);
@@ -1610,13 +2155,16 @@ mod tests {
         let mut peer = Peer::new();
         peer.initialize();
         let sid = peer.new_session(&root, json!([]));
+        assert!(srv.model_requests.load(Ordering::SeqCst) > 0);
         let reply = {
             let rid = peer.prompt(&sid, "write a file");
             peer.response(rid)
         };
-        assert_eq!(reply["result"], json!({"stopReason": "end_turn"}));
+        assert_eq!(reply["result"]["stopReason"], json!("end_turn"));
         assert_eq!(
-            std::fs::read_to_string(root.join("result.txt")).unwrap(),
+            std::fs::read_to_string(root.join("result.txt"))
+                .unwrap()
+                .trim(),
             "acp-demo"
         );
         let chunks: String = peer
@@ -1757,7 +2305,7 @@ mod tests {
             let rid = peer.prompt(&sid, "write a file");
             peer.response(rid)
         };
-        assert_eq!(reply["result"], json!({"stopReason": "end_turn"}));
+        assert_eq!(reply["result"]["stopReason"], json!("end_turn"));
         assert_eq!(
             std::fs::read_to_string(root.join("hello.txt"))
                 .unwrap()
@@ -1915,7 +2463,12 @@ mod tests {
             "session/load",
             json!({"sessionId": sid, "cwd": root.to_string_lossy(), "mcpServers": []}),
         );
-        assert_eq!(result, json!({}));
+        assert_eq!(
+            result["models"]["currentModelId"],
+            json!(session::DEFAULT_MODEL)
+        );
+        assert_eq!(result["configOptions"][0]["id"], json!("model"));
+        assert_eq!(result["configOptions"][1]["id"], json!("thinkingEffort"));
         let asked: Vec<String> = resumed
             .updates("user_message_chunk")
             .iter()
@@ -1939,6 +2492,235 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         resumed.close();
+    }
+
+    #[test]
+    fn model_picker_discovers_switches_reloads_and_falls_back() {
+        let (root, _guard) = home_root("model-picker");
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        session::_atomic_write_json(
+            &home.join("models.json"),
+            &json!({"models": {
+                "fixture/current": {"context_window": 120000},
+                "fixture/two": {"context_window": 90000},
+                "fixture/one": {"context_window": 60000},
+            }}),
+        )
+        .unwrap();
+        let srv = FakeResponses::new(vec![
+            vec![say("Original")],
+            vec![say("Switched with the legacy method")],
+            vec![say("Switched with the config option")],
+            vec![say("Configured effort")],
+            vec![say("Independent session")],
+            vec![say("Restored session")],
+            vec![say("Catalog unavailable")],
+        ]);
+        srv.configure_models();
+
+        let mut peer = Peer::new();
+        peer.initialize();
+        let created = peer.request(
+            "session/new",
+            json!({"cwd": root.to_string_lossy(), "mcpServers": []}),
+        );
+        let sid = created["sessionId"].as_str().unwrap().to_string();
+        let expected_models = json!({
+            "availableModels": [
+                {"modelId": "fixture/current", "name": "fixture/current", "description": "fixture/current"},
+                {"modelId": "fixture/two", "name": "Second", "description": "fixture/two"},
+                {"modelId": "fixture/one", "name": "First", "description": "fixture/one"},
+            ],
+            "currentModelId": "fixture/current",
+        });
+        assert_eq!(created["models"], expected_models);
+        let option = &created["configOptions"][0];
+        assert_eq!(option["id"], json!("model"));
+        assert_eq!(option["category"], json!("model"));
+        assert_eq!(option["type"], json!("select"));
+        assert_eq!(option["currentValue"], json!("fixture/current"));
+        assert_eq!(option["options"][0]["name"], json!("fixture/current"));
+        assert_eq!(option["options"][1]["name"], json!("Second"));
+        let effort_option = &created["configOptions"][1];
+        assert_eq!(effort_option["id"], json!("thinkingEffort"));
+        assert_eq!(effort_option["category"], json!("thought_level"));
+        assert!(effort_option["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|option| option["value"] == json!("medium")));
+
+        let reply = peer.complete(&sid, "original model");
+        assert_eq!(reply["result"]["stopReason"], json!("end_turn"));
+        assert_eq!(
+            reply["result"]["usage"],
+            json!({
+                "totalTokens": 1000 + 50,
+                "inputTokens": 1000,
+                "outputTokens": 50,
+                "thoughtTokens": 20,
+                "cachedReadTokens": 900,
+                "cachedWriteTokens": 0,
+            })
+        );
+        let usage = peer.updates("usage_update").last().unwrap().clone();
+        assert_eq!(usage["used"], json!(1000));
+        assert_eq!(usage["size"], json!(150000));
+        let changed = peer.request(
+            "session/set_model",
+            json!({"sessionId": sid, "modelId": "fixture/two[low]"}),
+        );
+        assert_eq!(changed["models"]["currentModelId"], json!("fixture/two"));
+        let updates = peer.updates("config_option_update");
+        assert_eq!(
+            updates.last().unwrap()["configOptions"][0]["currentValue"],
+            json!("fixture/two")
+        );
+        let reply = peer.complete(&sid, "legacy method model");
+        assert_eq!(reply["result"]["stopReason"], json!("end_turn"));
+        let changed = peer.request(
+            "session/set_config_option",
+            json!({"sessionId": sid, "configId": "model", "value": "fixture/one[high]"}),
+        );
+        assert_eq!(changed["models"]["currentModelId"], json!("fixture/one"));
+        assert_eq!(
+            peer.updates("config_option_update").last().unwrap()["configOptions"][0]
+                ["currentValue"],
+            json!("fixture/one")
+        );
+        assert_eq!(
+            peer.complete(&sid, "config option model")["result"]["stopReason"],
+            json!("end_turn")
+        );
+        let effort = peer.request(
+            "session/set_config_option",
+            json!({"sessionId": sid, "configId": "thinkingEffort", "value": "medium"}),
+        );
+        assert_eq!(effort["configOptions"][1]["currentValue"], json!("medium"));
+        assert_eq!(
+            peer.complete(&sid, "configured effort")["result"]["stopReason"],
+            json!("end_turn")
+        );
+        let request = srv.requests.lock().unwrap().last().unwrap().clone();
+        assert_eq!(request["reasoning"]["effort"], json!("medium"));
+        let error = peer.attempt(
+            "session/set_config_option",
+            json!({"sessionId": sid, "configId": "thinkingEffort", "value": "xhigh"}),
+        );
+        assert_eq!(error["error"]["code"], json!(-32602));
+
+        for invalid in [json!(""), json!(" fixture/two"), json!(4)] {
+            let error = peer.attempt(
+                "session/set_model",
+                json!({"sessionId": sid, "modelId": invalid}),
+            );
+            assert_eq!(error["error"]["code"], json!(-32602), "{error:?}");
+        }
+        let error = peer.attempt(
+            "session/set_config_option",
+            json!({"sessionId": sid, "configId": "unsupported", "value": "fixture/two"}),
+        );
+        assert_eq!(error["error"]["code"], json!(-32602));
+        let error = peer.attempt(
+            "session/set_config_option",
+            json!({"sessionId": sid, "configId": "thinkingEffort", "value": "impossible"}),
+        );
+        assert_eq!(error["error"]["code"], json!(-32602));
+        let error = peer.attempt(
+            "session/set_model",
+            json!({"sessionId": "unknown", "modelId": "fixture/two"}),
+        );
+        assert_eq!(error["error"]["code"], json!(-32602));
+        let conv = peer.server.state.lock().unwrap().sessions[&sid].clone();
+        conv.state.lock().unwrap().active = true;
+        let error = peer.attempt(
+            "session/set_model",
+            json!({"sessionId": sid, "modelId": "fixture/two"}),
+        );
+        conv.state.lock().unwrap().active = false;
+        assert_eq!(error["error"]["code"], json!(-32000));
+
+        let second = peer.request(
+            "session/new",
+            json!({"cwd": root.to_string_lossy(), "mcpServers": [], "model": "fixture/two[low]"}),
+        );
+        let second_sid = second["sessionId"].as_str().unwrap().to_string();
+        assert_eq!(second["models"]["currentModelId"], json!("fixture/two"));
+        assert_eq!(
+            peer.complete(&second_sid, "independent model")["result"]["stopReason"],
+            json!("end_turn")
+        );
+        assert_eq!(
+            srv.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| request["model"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "fixture/current",
+                "fixture/two",
+                "fixture/one",
+                "fixture/one",
+                "fixture/two"
+            ]
+        );
+        peer.close();
+
+        let mut resumed = Peer::new();
+        resumed.initialize();
+        let loaded = resumed.request(
+            "session/load",
+            json!({"sessionId": sid, "cwd": root.to_string_lossy(), "mcpServers": []}),
+        );
+        assert_eq!(loaded["models"]["currentModelId"], json!("fixture/one"));
+        assert!(loaded.get("sessionId").is_none());
+        assert!(!resumed.updates("user_message_chunk").is_empty());
+        assert_eq!(
+            resumed.complete(&sid, "after restart")["result"]["stopReason"],
+            json!("end_turn")
+        );
+        resumed.close();
+        assert_eq!(
+            srv.requests.lock().unwrap().last().unwrap()["model"],
+            json!("fixture/one")
+        );
+        assert!(srv.model_requests.load(Ordering::SeqCst) >= 5);
+
+        srv.model_status.store(503, Ordering::SeqCst);
+        let mut offline = Peer::new();
+        offline.initialize();
+        let failed = offline.request(
+            "session/new",
+            json!({"cwd": root.to_string_lossy(), "mcpServers": []}),
+        );
+        assert_eq!(
+            failed["models"],
+            json!({
+                "availableModels": [{"modelId": "fixture/current", "name": "fixture/current", "description": "fixture/current"}],
+                "currentModelId": "fixture/current",
+            })
+        );
+        assert_eq!(
+            failed["configOptions"][0]["currentValue"],
+            json!("fixture/current")
+        );
+        let sid = failed["sessionId"].as_str().unwrap();
+        let changed = offline.request(
+            "session/set_model",
+            json!({"sessionId": sid, "modelId": "fixture/two"}),
+        );
+        assert_eq!(changed["models"]["currentModelId"], json!("fixture/two"));
+        assert_eq!(
+            offline.complete(sid, "catalog offline")["result"]["stopReason"],
+            json!("end_turn")
+        );
+        assert_eq!(
+            srv.requests.lock().unwrap().last().unwrap()["model"],
+            json!("fixture/two")
+        );
+        offline.close();
     }
 
     #[test]

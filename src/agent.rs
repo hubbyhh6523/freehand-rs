@@ -7617,6 +7617,7 @@ impl SessionLock {
     fn acquire(path: &Path, root: &Path) -> AgentResult<Self> {
         let file = std::fs::OpenOptions::new()
             .create(true)
+            .read(cfg!(windows))
             .append(true)
             .open(path)?;
         if crate::osutil::can_lock() {
@@ -7838,6 +7839,21 @@ mod tests {
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())
             .collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_session_lock_is_exclusive_until_dropped() {
+        let dir = temp_dir("session-lock");
+        let path = dir.join("session.lock");
+        let first = SessionLock::acquire(&path, &dir).unwrap();
+        assert!(matches!(
+            SessionLock::acquire(&path, &dir),
+            Err(AgentError::SessionBusy(_))
+        ));
+        drop(first);
+        drop(SessionLock::acquire(&path, &dir).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(windows)]
