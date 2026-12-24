@@ -1436,41 +1436,37 @@ pub fn merge_stream_list(acc: &mut Vec<Value>, incoming: Option<&Value>) {
 }
 
 /// OpenRouter forwards Anthropic `cache_control` breakpoints on `anthropic/*` models.
-pub fn chat_mark_anthropic_cache(messages: &[Value]) -> Vec<Value> {
-    let mut out: Vec<Value> = messages.to_vec();
-    if out.is_empty() {
-        return out;
+pub fn chat_mark_anthropic_cache(mut messages: Vec<Value>) -> Vec<Value> {
+    if messages.is_empty() {
+        return messages;
     }
     let mut targets = vec![0usize];
-    if out.len() > 1 {
-        targets.push(out.len() - 1);
+    if messages.len() > 1 {
+        targets.push(messages.len() - 1);
     }
     for idx in targets {
-        match get(&out[idx], "content").cloned() {
+        let Some(obj) = messages[idx].as_object_mut() else {
+            continue;
+        };
+        match obj.get_mut("content") {
             Some(Value::String(c)) if !c.is_empty() => {
-                if let Some(obj) = out[idx].as_object_mut() {
-                    obj.insert(
-                        "content".into(),
-                        json!([{"type": "text", "text": c, "cache_control": {"type": "ephemeral"}}]),
-                    );
-                }
+                let c = std::mem::take(c);
+                obj.insert(
+                    "content".into(),
+                    json!([{"type": "text", "text": c, "cache_control": {"type": "ephemeral"}}]),
+                );
             }
             Some(Value::Array(blocks)) if !blocks.is_empty() => {
-                let last = blocks.last().unwrap();
-                if last.is_object() && get(last, "cache_control").is_none() {
-                    let mut blocks = blocks;
-                    if let Some(last_obj) = blocks.last_mut().and_then(Value::as_object_mut) {
+                if let Some(last_obj) = blocks.last_mut().and_then(Value::as_object_mut) {
+                    if !last_obj.contains_key("cache_control") {
                         last_obj.insert("cache_control".into(), json!({"type": "ephemeral"}));
-                    }
-                    if let Some(obj) = out[idx].as_object_mut() {
-                        obj.insert("content".into(), Value::Array(blocks));
                     }
                 }
             }
             _ => {}
         }
     }
-    out
+    messages
 }
 
 /// Check the image source schema, not the payload (Anthropic.valid_image_source; Chat.normalize_parts uses it).
@@ -1680,53 +1676,54 @@ impl Chat {
 
     /// Repair known content-part wrappers on send; the editable transcript keeps the original attachments
     /// and block names.
-    pub fn normalize_parts(items: &[Value]) -> Vec<Value> {
-        fn part(block: &Value) -> Value {
+    pub fn normalize_parts(mut items: Vec<Value>) -> Vec<Value> {
+        fn part(block: Value) -> Value {
             if !block.is_object() {
-                return block.clone();
+                return block;
             }
-            let kind = get_str(block, "type");
-            let cache: Vec<(&str, Value)> = match get(block, "cache_control") {
-                Some(c) => vec![("cache_control", c.clone())],
-                None => Vec::new(),
+            let kind = get_str(&block, "type").map(str::to_string);
+            // Decide before consuming: unchanged blocks move through untouched,
+            // so their key order (cache_control included) is preserved.
+            let transform = match kind.as_deref() {
+                Some("input_text" | "output_text") => get_str(&block, "text").is_some(),
+                Some("image_url") => !matches!(
+                    get(&block, "image_url"),
+                    Some(raw) if raw.is_object()
+                        && get_str(raw, "url").is_some_and(|u| !u.is_empty())
+                ),
+                Some("input_image" | "image") => true,
+                _ => false,
             };
+            if !transform {
+                return block;
+            }
+            let Value::Object(mut obj) = block else {
+                unreachable!()
+            };
+            let cache = obj.remove("cache_control");
             let with_cache = |mut obj: Map<String, Value>| {
-                for (k, v) in &cache {
-                    obj.insert((*k).to_string(), v.clone());
+                if let Some(c) = cache {
+                    obj.insert("cache_control".into(), c);
                 }
                 Value::Object(obj)
             };
-            if matches!(kind, Some("input_text" | "output_text")) {
-                if let Some(text) = get_str(block, "text") {
-                    return with_cache(effort_obj(&[
-                        ("type", json!("text")),
-                        ("text", json!(text)),
-                    ]));
-                }
+            if matches!(kind.as_deref(), Some("input_text" | "output_text")) {
+                let text = obj.remove("text").unwrap_or(Value::Null);
+                return with_cache(effort_obj(&[("type", json!("text")), ("text", text)]));
             }
-            if !matches!(kind, Some("image_url" | "input_image" | "image")) {
-                return block.clone();
-            }
-            let mut raw = get(block, "image_url").cloned();
-            if kind == Some("image_url") {
-                if let Some(raw_obj) = raw.as_ref().filter(|r| r.is_object()) {
-                    if get_str(raw_obj, "url").is_some_and(|u| !u.is_empty()) {
-                        return block.clone();
-                    }
-                }
-            }
-            let mut detail = get(block, "detail").cloned();
-            if kind == Some("image") {
-                let source = get(block, "source");
-                raw = if valid_image_source(source) {
+            let mut raw = obj.remove("image_url");
+            let mut detail = obj.remove("detail");
+            if kind.as_deref() == Some("image") {
+                let source = obj.remove("source");
+                raw = if valid_image_source(source.as_ref()) {
                     let source = source.unwrap();
-                    Some(json!(if get_str(source, "type") == Some("url") {
-                        get_str(source, "url").unwrap_or("").to_string()
+                    Some(json!(if get_str(&source, "type") == Some("url") {
+                        get_str(&source, "url").unwrap_or("").to_string()
                     } else {
                         format!(
                             "data:{};base64,{}",
-                            get_str(source, "media_type").unwrap_or(""),
-                            get_str(source, "data").unwrap_or("")
+                            get_str(&source, "media_type").unwrap_or(""),
+                            get_str(&source, "data").unwrap_or("")
                         )
                     }))
                 } else {
@@ -1734,26 +1731,30 @@ impl Chat {
                 };
             }
             // Models sometimes paste an entire image block into its own image_url field.
-            while let Some(raw_obj) = raw.clone().filter(|r| r.is_object()) {
-                if let Some(d) = get(&raw_obj, "detail") {
-                    detail = Some(d.clone());
+            while matches!(raw, Some(Value::Object(_))) {
+                let Some(Value::Object(mut raw_obj)) = raw.take() else {
+                    unreachable!()
+                };
+                if let Some(d) = raw_obj.remove("detail") {
+                    detail = Some(d);
                 }
-                if get_str(&raw_obj, "url").is_some_and(|u| !u.is_empty()) {
-                    raw = get(&raw_obj, "url").cloned();
+                if raw_obj
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| !u.is_empty())
+                {
+                    raw = raw_obj.remove("url");
                     break;
                 }
-                raw = get(&raw_obj, "image_url").cloned();
+                raw = raw_obj.remove("image_url");
             }
-            if let Some(url) = raw
-                .as_ref()
-                .and_then(Value::as_str)
-                .filter(|u| !u.is_empty())
-            {
-                let mut url_obj = effort_obj(&[("url", json!(url))]);
-                if let Some(d) = detail.as_ref().and_then(Value::as_str) {
-                    if ["auto", "low", "high"].contains(&d) {
-                        url_obj.insert("detail".into(), json!(d));
-                    }
+            if let Some(url) = raw.filter(|u| u.as_str().is_some_and(|u| !u.is_empty())) {
+                let mut url_obj = effort_obj(&[("url", url)]);
+                if let Some(d) = detail.filter(|d| {
+                    d.as_str()
+                        .is_some_and(|d| ["auto", "low", "high"].contains(&d))
+                }) {
+                    url_obj.insert("detail".into(), d);
                 }
                 return with_cache(effort_obj(&[
                     ("type", json!("image_url")),
@@ -1769,20 +1770,16 @@ impl Chat {
             ]))
         }
 
-        items
-            .iter()
-            .map(|m| match get(m, "content") {
-                Some(Value::Array(blocks)) => {
-                    let mut obj = m.as_object().cloned().unwrap_or_default();
-                    obj.insert(
-                        "content".into(),
-                        Value::Array(blocks.iter().map(part).collect()),
-                    );
-                    Value::Object(obj)
+        for m in &mut items {
+            if let Some(Value::Array(blocks)) = m.as_object_mut().and_then(|o| o.get_mut("content"))
+            {
+                for block in blocks.iter_mut() {
+                    let old = std::mem::take(block);
+                    *block = part(old);
                 }
-                _ => m.clone(),
-            })
-            .collect()
+            }
+        }
+        items
     }
 
     pub fn body(agent: &Agent) -> Value {
@@ -1798,24 +1795,20 @@ impl Chat {
             host.ends_with("mistral.ai") || MISTRAL_MODELS.iter().any(|p| slug.starts_with(p));
         let mut id_map: HashMap<String, String> = HashMap::new();
         let mut messages: Vec<Value> = vec![json!({"role": "system", "content": agent.prompt})];
-        for it in Self::normalize_parts(&imagefiles::outgoing(&projected, CHAT, &agent.h)) {
+        for it in
+            Self::normalize_parts(imagefiles::outgoing(&projected, CHAT, &agent.h).into_owned())
+        {
             let role = get_str(&it, "role").map(str::to_string);
             if role.as_deref() == Some("assistant") {
-                let mut m = if send_reasoning {
-                    it.as_object().cloned().unwrap_or_default()
-                } else {
-                    it.as_object()
-                        .map(|o| {
-                            o.iter()
-                                .filter(|(k, _)| {
-                                    !["reasoning_content", "reasoning", "reasoning_details"]
-                                        .contains(&k.as_str())
-                                })
-                                .map(|(k, v)| (k.clone(), v.clone()))
-                                .collect()
-                        })
-                        .unwrap_or_default()
+                let mut m = match it {
+                    Value::Object(m) => m,
+                    _ => Map::new(),
                 };
+                if !send_reasoning {
+                    for key in ["reasoning_content", "reasoning", "reasoning_details"] {
+                        m.remove(key);
+                    }
+                }
                 let has_reasoning = ["reasoning_content", "reasoning", "reasoning_details"]
                     .iter()
                     .any(|k| truthy(m.get(*k)));
@@ -1838,22 +1831,24 @@ impl Chat {
                     m.insert("reasoning_content".into(), json!(fill));
                 }
                 if mistral && truthy(m.get("tool_calls")) {
-                    if let Some(Value::Array(calls)) = m.get("tool_calls").cloned() {
-                        let calls: Vec<Value> = calls
-                            .into_iter()
-                            .map(|tc| {
-                                let mut obj = tc.as_object().cloned().unwrap_or_default();
-                                let id = mistral_id(obj.get("id"), &mut id_map);
-                                obj.insert("id".into(), json!(id));
-                                Value::Object(obj)
-                            })
-                            .collect();
-                        m.insert("tool_calls".into(), Value::Array(calls));
+                    if let Some(Value::Array(calls)) = m.get_mut("tool_calls") {
+                        for tc in calls.iter_mut() {
+                            let id = mistral_id(get(tc, "id"), &mut id_map);
+                            match tc.as_object_mut() {
+                                Some(obj) => {
+                                    obj.insert("id".into(), json!(id));
+                                }
+                                None => *tc = json!({"id": id}),
+                            }
+                        }
                     }
                 }
                 messages.push(Value::Object(m));
             } else if role.as_deref() == Some("tool") && mistral {
-                let mut obj = it.as_object().cloned().unwrap_or_default();
+                let mut obj = match it {
+                    Value::Object(obj) => obj,
+                    _ => Map::new(),
+                };
                 let id = mistral_id(obj.get("tool_call_id"), &mut id_map);
                 obj.insert("tool_call_id".into(), json!(id));
                 messages.push(Value::Object(obj));
@@ -1869,8 +1864,12 @@ impl Chat {
                 // A tool result the model wrote as content parts is refused by a gateway that wants a
                 // string there; the transcript keeps what the model wrote.
                 if role.as_deref() == Some("tool") {
-                    let mut obj = it.as_object().cloned().unwrap_or_default();
-                    obj.insert("content".into(), json!(plain(get(&it, "content"))));
+                    let mut obj = match it {
+                        Value::Object(obj) => obj,
+                        _ => Map::new(),
+                    };
+                    let text = plain(obj.get("content"));
+                    obj.insert("content".into(), json!(text));
                     messages.push(Value::Object(obj));
                 } else {
                     messages.push(it);
@@ -1880,7 +1879,7 @@ impl Chat {
         if host.contains("openrouter.ai")
             && (raw.contains("anthropic/") || slug.starts_with("claude-"))
         {
-            messages = chat_mark_anthropic_cache(&messages);
+            messages = chat_mark_anthropic_cache(messages);
         }
         let stream = match cfg_get(cfg, "stream") {
             None => true,
@@ -2946,7 +2945,7 @@ impl Copilot {
     pub fn tools(specs: &[Value]) -> Vec<Value> {
         Chat::tools(specs)
     }
-    pub fn normalize_parts(items: &[Value]) -> Vec<Value> {
+    pub fn normalize_parts(items: Vec<Value>) -> Vec<Value> {
         Chat::normalize_parts(items)
     }
 
@@ -6217,7 +6216,7 @@ mod tests {
             {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QQ=="}},
             {"type": "input_image", "image_url": ""},
         ]})];
-        let out = Chat::normalize_parts(&items);
+        let out = Chat::normalize_parts(items);
         let content = out[0]["content"].as_array().unwrap();
         assert_eq!(content[0], json!({"type": "text", "text": "look"}));
         assert_eq!(
@@ -6230,6 +6229,90 @@ mod tests {
             json!("data:image/png;base64,QQ==")
         );
         assert_eq!(content[3]["type"], json!("text"));
+    }
+
+    /// The consuming Chat pipeline edits its one owned copy in place; the bytes
+    /// must stay exactly what the cloning pipeline produced, key order included.
+    #[test]
+    fn chat_consuming_pipeline_is_byte_identical() {
+        let items = vec![
+            json!({"role": "user", "content": [
+                {"cache_control": {"type": "ephemeral"}, "type": "text",
+                 "text": "hi \" \\ \t \u{1f980}"},
+                {"type": "input_text", "text": "look", "extra": 1,
+                 "cache_control": {"type": "ephemeral"}},
+                {"type": "image_url",
+                 "image_url": {"url": "data:image/png;base64,QQ==", "detail": "low"},
+                 "cache_control": {"type": "ephemeral"}},
+                {"type": "input_image", "image_url": "https://example.com/y.png",
+                 "detail": "high"},
+                {"type": "image", "source": {"type": "base64",
+                 "media_type": "image/png", "data": "QQ=="}},
+                {"type": "input_image", "image_url": "",
+                 "cache_control": {"type": "ephemeral"}},
+                "plain", 42], "x": 1}),
+            json!({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "bash",
+                 "arguments": "{\"command\":\"echo \u{1f980}\"}"}}],
+                "reasoning_content": "r"}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": [
+                {"type": "output_text", "text": "done"}]}),
+            json!({"role": "user", "content": []}),
+            json!({"role": "user", "content": ""}),
+        ];
+        let expected = vec![
+            json!({"role": "user", "content": [
+                {"cache_control": {"type": "ephemeral"}, "type": "text",
+                 "text": "hi \" \\ \t \u{1f980}"},
+                {"type": "text", "text": "look",
+                 "cache_control": {"type": "ephemeral"}},
+                {"type": "image_url",
+                 "image_url": {"url": "data:image/png;base64,QQ==", "detail": "low"},
+                 "cache_control": {"type": "ephemeral"}},
+                {"type": "image_url",
+                 "image_url": {"url": "https://example.com/y.png", "detail": "high"}},
+                {"type": "image_url",
+                 "image_url": {"url": "data:image/png;base64,QQ=="}},
+                {"type": "text",
+                 "text": "[harness] image not sent: missing or invalid image URL or source.",
+                 "cache_control": {"type": "ephemeral"}},
+                "plain", 42], "x": 1}),
+            json!({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "bash",
+                 "arguments": "{\"command\":\"echo \u{1f980}\"}"}}],
+                "reasoning_content": "r"}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": [
+                {"type": "text", "text": "done"}]}),
+            json!({"role": "user", "content": []}),
+            json!({"role": "user", "content": ""}),
+        ];
+        assert_eq!(
+            serde_json::to_string(&Chat::normalize_parts(items)).unwrap(),
+            serde_json::to_string(&expected).unwrap()
+        );
+        let marked = chat_mark_anthropic_cache(vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}),
+        ]);
+        assert_eq!(
+            serde_json::to_string(&marked).unwrap(),
+            serde_json::to_string(&vec![
+                json!({"role": "system", "content": [
+                    {"type": "text", "text": "sys",
+                     "cache_control": {"type": "ephemeral"}}]}),
+                json!({"role": "user", "content": [
+                    {"type": "text", "text": "a"},
+                    {"type": "text", "text": "b",
+                     "cache_control": {"type": "ephemeral"}}]}),
+            ])
+            .unwrap()
+        );
+        // Empty content is left alone.
+        assert_eq!(
+            chat_mark_anthropic_cache(vec![json!({"role": "user", "content": ""})]),
+            vec![json!({"role": "user", "content": ""})]
+        );
     }
 
     #[test]
