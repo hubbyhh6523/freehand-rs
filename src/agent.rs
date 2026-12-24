@@ -7614,9 +7614,13 @@ struct SessionLock {
 
 impl SessionLock {
     fn acquire(path: &Path, root: &Path) -> AgentResult<Self> {
+        // read+write, not append: LockFileEx needs GENERIC_READ or GENERIC_WRITE,
+        // and append only grants FILE_APPEND_DATA on Windows (os error 5).
         let file = std::fs::OpenOptions::new()
             .create(true)
-            .append(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
             .open(path)?;
         if crate::osutil::can_lock() {
             match crate::osutil::lock_file(&file, true, false) {

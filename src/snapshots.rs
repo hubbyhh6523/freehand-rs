@@ -657,7 +657,8 @@ impl Snapshots {
         let mut flocked = false;
         let mut file = None;
         let mut options = std::fs::OpenOptions::new();
-        options.create(true).append(true);
+        // read+write, not append: LockFileEx needs GENERIC_READ/WRITE on Windows.
+        options.create(true).read(true).write(true).truncate(false);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;

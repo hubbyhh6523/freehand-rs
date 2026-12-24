@@ -805,9 +805,12 @@ struct SettingsLock {
 fn settings_lock() -> std::io::Result<SettingsLock> {
     let home = auth::home();
     std::fs::create_dir_all(&home)?;
+    // read+write, not append: LockFileEx needs GENERIC_READ/WRITE on Windows.
     let file = std::fs::OpenOptions::new()
         .create(true)
-        .append(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
         .open(home.join("config.lock"))?;
     // Closing the file (dropping the guard) releases it, as leaving the Python `with` does.
     let _ = crate::osutil::lock_file(&file, true, true);
