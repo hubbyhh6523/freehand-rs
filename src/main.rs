@@ -38,6 +38,8 @@ mod forget;
 #[allow(dead_code)]
 mod gitflow;
 #[allow(dead_code)]
+mod handoff;
+#[allow(dead_code)]
 mod harbor;
 #[allow(dead_code)]
 mod hooks;
