@@ -535,6 +535,48 @@ fn is_progress_line(l: &str) -> bool {
     false
 }
 
+/// Cargo build-progress lines (`   Compiling foo v1.2.3`, `  Downloaded bar v0.4.0`,
+/// ` Downloading crates ...`, `    Updating 'tuna' index`). In the 2026-12-23/24 shadow
+/// ledger these were the bulk of recognized cargo logs (21,262 of 31,988 chars in one
+/// would-fold row) yet stayed protected, and a compile killed before the test summary
+/// (17,964 of 18,172 chars) was not recognized at all. The shape is kept tight — a
+/// version token for crate lines — so test stdout merely mentioning "Compiling" stays.
+/// `Finished` (build timing), `Running` (suite identity) and `Blocking` (lock
+/// contention) carry signal and are deliberately not progress.
+fn is_cargo_progress_line(l: &str) -> bool {
+    for kw in [
+        "Compiling",
+        "Checking",
+        "Documenting",
+        "Fresh",
+        "Downloaded",
+    ] {
+        if let Some(rest) = l.strip_prefix(kw).and_then(|r| r.strip_prefix(' ')) {
+            let mut parts = rest.split_whitespace();
+            let name_ok = parts
+                .next()
+                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| is_word_char(c) || c == '-'));
+            let version_ok = parts.next().is_some_and(|v| {
+                v.strip_prefix('v')
+                    .is_some_and(|d| d.chars().next().is_some_and(|c| c.is_ascii_digit()))
+            });
+            return name_ok && version_ok;
+        }
+    }
+    if l == "Downloading crates ..." {
+        return true;
+    }
+    if let Some(rest) = l.strip_prefix("Updating ") {
+        return rest.ends_with(" index") || rest.starts_with("git repository ");
+    }
+    false
+}
+
+/// Cargo progress lines needed before a summary-less compile log counts as a test log
+/// (a `cargo test` killed or timed out during the build). Below this the plan's
+/// net-saving floor would refuse the fold anyway.
+const MIN_CARGO_PROGRESS_LINES: usize = 10;
+
 fn is_notice_line(l: &str) -> bool {
     let low = l.to_ascii_lowercase();
     word_prefix(&low, "npm warn")
@@ -1031,6 +1073,17 @@ fn segment(output: &str) -> Vec<Item> {
             index += 1;
             continue;
         }
+        if is_cargo_progress_line(line) {
+            items.push(Item {
+                start: index,
+                end: index + 1,
+                kind: Kind::Progress,
+                label: "cargo build progress".to_string(),
+                source: None,
+            });
+            index += 1;
+            continue;
+        }
         if is_notice_line(line) {
             let repeated = !seen_notices.insert(line.to_string());
             if repeated {
@@ -1304,11 +1357,18 @@ pub fn is_test_log(command: &str, output: &str) -> bool {
     if !is_test_command(command) {
         return false;
     }
+    let mut cargo_progress = 0usize;
     for raw in split_lines(output) {
         let plain = strip_ansi(raw);
         let l = plain.trim();
         if is_summary_line(l) || is_pytest_summary(l) || is_go_summary(l) {
             return true;
+        }
+        if is_cargo_progress_line(l) {
+            cargo_progress += 1;
+            if cargo_progress >= MIN_CARGO_PROGRESS_LINES {
+                return true;
+            }
         }
     }
     false
@@ -1718,6 +1778,78 @@ mod tests {
         assert!(folded.contains("assertion failed: left == right"));
         assert!(folded.contains("test result: FAILED. 558 passed; 1 failed"));
         assert!(!folded.contains("case_100 ... ok"), "{folded}");
+    }
+
+    fn cargo_compile_block(n: usize) -> String {
+        let mut s = String::from("    Updating `tuna` index\n Downloading crates ...\n");
+        for i in 0..n {
+            s.push_str(&format!("  Downloaded crate-{i} v1.0.{i}\n"));
+            s.push_str(&format!("   Compiling crate-{i} v1.0.{i}\n"));
+        }
+        s
+    }
+
+    #[test]
+    fn cargo_build_progress_folds_and_signal_lines_survive() {
+        let mut output = cargo_compile_block(60);
+        output.push_str("    Blocking waiting for file lock on build directory\n");
+        output.push_str("    Finished `release` profile [optimized] target(s) in 1m 02s\n");
+        output.push_str("     Running unittests src/main.rs (target/release/deps/freehand-abc)\n\nrunning 2 tests\ntest a::one ... ok\ntest a::two ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; finished in 0.01s\n");
+        let result = plan("cargo test --release", &output, "/tmp/out/t001_c1.txt");
+        let folded = result
+            .text
+            .as_ref()
+            .expect("cargo build progress should fold");
+        assert!(result.net_saved_chars > 3_000, "{result:?}");
+        assert!(
+            folded.contains("[test-log: omitted 122 lines: cargo build progress]"),
+            "{folded}"
+        );
+        assert!(!folded.contains("Compiling crate-30"), "{folded}");
+        assert!(
+            folded.contains("Blocking waiting for file lock"),
+            "{folded}"
+        );
+        assert!(folded.contains("Finished `release` profile"), "{folded}");
+        assert!(folded.contains("Running unittests src/main.rs"), "{folded}");
+        assert!(folded.contains("test result: ok. 2 passed"), "{folded}");
+    }
+
+    #[test]
+    fn summary_less_cargo_compile_log_is_recognized_and_folds() {
+        // A cargo test killed during the build: no summary line ever arrives.
+        let mut output = cargo_compile_block(80);
+        output.push_str("error[E0308]: mismatched types\n  --> src/main.rs:10:5\nerror: could not compile `freehand` (bin \"freehand\") due to 1 previous error\n");
+        assert!(is_test_log("cargo test --release", &output));
+        let result = plan("cargo test --release", &output, "/tmp/out/t001_c1.txt");
+        let folded = result
+            .text
+            .as_ref()
+            .expect("compile progress should fold without a summary");
+        assert!(
+            folded.contains("error[E0308]: mismatched types"),
+            "{folded}"
+        );
+        assert!(
+            folded.contains("error: could not compile `freehand`"),
+            "{folded}"
+        );
+        assert!(!folded.contains("Compiling crate-40"), "{folded}");
+        // A handful of progress lines is not a log, and lookalikes never count.
+        assert!(!is_test_log("cargo test", &cargo_compile_block(2)));
+        assert!(!is_cargo_progress_line("Compiling the report now"));
+        assert!(!is_cargo_progress_line("Downloaded the file v2"));
+        assert!(!is_cargo_progress_line(
+            "Finished `release` profile [optimized] target(s) in 6.74s"
+        ));
+        assert!(!is_cargo_progress_line(
+            "Blocking waiting for file lock on build directory"
+        ));
+        assert!(is_cargo_progress_line(
+            "Compiling freehand v0.1.6 (/home/x)"
+        ));
+        assert!(is_cargo_progress_line("Checking tokio-macros v2.7.2"));
+        assert!(is_cargo_progress_line("Updating crates.io index"));
     }
 
     #[test]
