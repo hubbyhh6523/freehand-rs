@@ -2987,7 +2987,7 @@ impl Copilot {
         json!({
             "model": cfg_get(&agent.cfg, "model").cloned().unwrap_or(Value::Null),
             "prompt": agent.prompt,
-            "items": imagefiles::outgoing(&projected, COPILOT, &agent.h),
+            "items": imagefiles::outgoing(&projected, COPILOT, &agent.h).into_owned(),
             "tools": agent.tools,
             "effort": cfg_get(&agent.cfg, "reasoning_effort").cloned().unwrap_or(Value::Null),
         })
