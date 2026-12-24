@@ -694,7 +694,7 @@ fn file_stat(path: &Path) -> Option<(u64, i128)> {
 
 pub(crate) fn sha_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    crate::osutil::hex_lower(&digest)
 }
 
 fn uuid_hex() -> String {
@@ -4014,8 +4014,7 @@ impl Agent {
         })])];
         replacement.extend(kept);
         if summary.is_empty()
-            || compaction::estimate(&Value::Array(replacement.clone()))
-                >= compaction::estimate(&Value::Array(original.clone()))
+            || compaction::estimate_slice(&replacement) >= compaction::estimate_slice(&original)
         {
             self.compaction_event(
                 "compaction_failed",
@@ -4111,8 +4110,8 @@ impl Agent {
             {
                 cap = cap.min(
                     py_int(Some(window), 0)
-                        - compaction::estimate(&Value::Array(self.items.clone()))
-                        - compaction::estimate(&Value::String(self.prompt.clone()))
+                        - compaction::estimate_slice(&self.items)
+                        - compaction::estimate_text(&self.prompt)
                         - 1024,
                 );
             }

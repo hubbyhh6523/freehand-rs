@@ -125,7 +125,7 @@ pub fn store_for(workdir: &Path) -> PathBuf {
     let root = crate::auth::home();
     let resolved = resolve(workdir);
     let digest = Sha256::digest(resolved.to_string_lossy().as_bytes());
-    let key: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let key = crate::osutil::hex_lower(&digest[..8]);
     let name = resolved
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

@@ -1416,16 +1416,13 @@ pub async fn models(request: &Map<String, Value>, cwd: &Path) -> Result<Map<Stri
     let cfg = picker_config(request.get("id").and_then(Value::as_str), cwd)?;
     match list_models(&cfg).await {
         Ok(names) => {
-            let cache = session::models_cache()
-                .get("models")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
+            let cache = session::models_cache();
+            let known = cache.get("models").and_then(Value::as_object);
             let mut metadata = Map::new();
             for name in &names {
                 metadata.insert(
                     name.clone(),
-                    Value::Object(session::model_metadata(name, Some(&cache))),
+                    Value::Object(session::model_metadata(name, known)),
                 );
             }
             let mut out = Map::new();

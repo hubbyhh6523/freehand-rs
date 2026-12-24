@@ -495,7 +495,7 @@ pub fn project_id_for_cwd(cwd: &str) -> String {
 
 fn hash_id(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
-    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+    crate::osutil::hex_lower(&digest[..8])
 }
 
 /// The first remote URL in a `.git` dir's config (origin preferred), following a
