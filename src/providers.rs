@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::Agent;
 use crate::auth::AuthError;
-use crate::calltrace::mark_cache_points;
+use crate::calltrace::mark_cache_points_in_place;
 use crate::imagefiles;
 use crate::wsclient::{self, WsError};
 
@@ -2724,22 +2724,25 @@ impl Anthropic {
         // A system message must precede an assistant message or end the list. One that does not (the person's
         // next message, or an item the model appended to its transcript, follows it), and every one on a model
         // that takes none, goes as user text on the wire; the transcript keeps it as it is.
-        let messages: Vec<Value> = messages
-            .iter()
-            .enumerate()
-            .map(|(i, m)| {
-                let keep = system
+        // The messages are already owned here, so renaming moves them instead of cloning
+        // the whole list again; only the keep decision needs the next role up front.
+        let keep: Vec<bool> = (0..messages.len())
+            .map(|i| {
+                system
                     && (i + 1 == messages.len()
-                        || get_str(&messages[i + 1], "role") == Some("assistant"));
-                if get_str(m, "role") == Some("system") && !keep {
-                    let mut out = m.clone();
-                    if let Some(o) = out.as_object_mut() {
+                        || get_str(&messages[i + 1], "role") == Some("assistant"))
+            })
+            .collect();
+        let messages: Vec<Value> = messages
+            .into_iter()
+            .zip(keep)
+            .map(|(mut m, keep)| {
+                if get_str(&m, "role") == Some("system") && !keep {
+                    if let Some(o) = m.as_object_mut() {
                         o.insert("role".into(), json!("user"));
                     }
-                    out
-                } else {
-                    m.clone()
                 }
+                m
             })
             .collect();
         let mut params = Map::new();
@@ -5101,21 +5104,24 @@ impl Anthropic {
         let google = cfg_get(&agent.cfg, "auth").and_then(Value::as_str) == Some("google");
         let plan = anthropic_client_plan(&base_url, google).map_err(ProviderError::Other)?;
         let params = Self::params(agent);
-        let messages = match get(&params, "messages") {
-            Some(Value::Array(messages)) => messages.clone(),
-            _ => Vec::new(),
+        let (points, messages_len) = match get(&params, "messages") {
+            Some(Value::Array(messages)) => (
+                Self::cache_points(&agent.request_ends, messages),
+                messages.len(),
+            ),
+            _ => (Vec::new(), 0),
         };
-        let points = Self::cache_points(&agent.request_ends, &messages);
         // The wire serialization may differ from the recorded params; the trace keeps the
-        // params and the points beside them.
+        // params and the points beside them. The trace records synchronously, so once it
+        // has seen the params the wire copy is the params themselves, marked in place —
+        // no clone of the messages (or the system prompt and tools) per request.
         ctx.sending(&params, "messages", Some(&points));
-        let mut wire = params.clone();
+        let mut wire = params;
         if let Some(obj) = wire.as_object_mut() {
             if !points.is_empty() {
-                obj.insert(
-                    "messages".into(),
-                    Value::Array(mark_cache_points(&messages, &points)),
-                );
+                if let Some(Value::Array(messages)) = obj.get_mut("messages") {
+                    mark_cache_points_in_place(messages, &points);
+                }
             }
             obj.insert("stream".into(), json!(true));
         }
@@ -5167,7 +5173,7 @@ impl Anthropic {
                 });
             }
         };
-        agent.request_ends.push(messages.len() as i64);
+        agent.request_ends.push(messages_len as i64);
         let keep_from = agent.request_ends.len().saturating_sub(3);
         agent.request_ends.drain(..keep_from);
         // Keep the exact cached prefix for a zero-output refresh while the
