@@ -201,50 +201,345 @@ fn test_word(token: &str) -> bool {
             .is_some_and(|c| !is_word_char(c))
 }
 
-/// Whether a shell command line looks like a test-runner invocation.
-pub fn is_test_command(command: &str) -> bool {
-    let cleaned: String = command
-        .chars()
-        .map(|c| {
-            if matches!(c, ';' | '|' | '&' | '(' | ')' | '\n' | '\r') {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    let tokens: Vec<&str> = cleaned
-        .split_whitespace()
-        .map(|t| t.trim_matches(|c| matches!(c, '"' | '\'' | '`' | ',')))
-        .filter(|t| !t.is_empty())
-        .collect();
-    for (i, token) in tokens.iter().enumerate() {
-        if is_runner_token(token) {
-            return true;
+/// Drop heredoc bodies: text fed to `cat > file <<'EOF' … EOF` or
+/// `python3 - <<'PY' … PY` is data, not commands, even when it mentions a
+/// test runner. The operator line itself is kept, and anything after the
+/// terminator line is parsed normally.
+fn strip_heredocs(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut pending: Vec<String> = Vec::new();
+    for line in command.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if let Some(pos) = pending.iter().position(|d| d == trimmed) {
+            pending.drain(..=pos);
+            continue;
         }
-        let base = basename(token);
-        if base == "node"
-            && tokens.iter().skip(i + 1).any(|t| {
-                t.strip_prefix("--test")
-                    .is_some_and(|r| r.chars().next().is_none_or(|c| !is_word_char(c)))
-            })
-        {
-            return true;
+        if !pending.is_empty() {
+            continue;
         }
-        if matches!(
-            base.as_str(),
-            "npm" | "pnpm" | "yarn" | "bun" | "deno" | "cargo" | "go"
-        ) {
-            let mut j = i + 1;
-            if tokens.get(j).is_some_and(|t| *t == "run") {
-                j += 1;
+        out.push_str(line);
+        // Collect heredoc delimiters on this line, outside quotes.
+        let bytes = line.as_bytes();
+        let mut quote: Option<u8> = None;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match quote {
+                Some(q) => {
+                    if b == q {
+                        quote = None;
+                    }
+                }
+                None => match b {
+                    b'\'' | b'"' => quote = Some(b),
+                    b'<' if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) != Some(&b'<') => {
+                        let mut j = i + 2;
+                        if bytes.get(j) == Some(&b'-') {
+                            j += 1;
+                        }
+                        while bytes.get(j).is_some_and(|c| c.is_ascii_whitespace()) {
+                            j += 1;
+                        }
+                        if matches!(bytes.get(j), Some(b'\'' | b'"')) {
+                            j += 1;
+                        }
+                        let start = j;
+                        while bytes
+                            .get(j)
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                        {
+                            j += 1;
+                        }
+                        if j > start && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_')
+                        {
+                            pending.push(line[start..j].to_string());
+                        }
+                        i = j;
+                        continue;
+                    }
+                    _ => {}
+                },
             }
-            if tokens.get(j).is_some_and(|t| test_word(t)) {
-                return true;
-            }
+            i += 1;
         }
     }
-    false
+    out
+}
+
+/// Split a command line into pipeline/sequence segments. Separators inside
+/// quotes do not split, so `grep -E 'cargo test|rustc'` stays one segment
+/// whose head is `grep`.
+fn command_segments(command: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                cur.push(c);
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    cur.push(c);
+                }
+                '\\' => {
+                    cur.push(c);
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                ';' | '|' | '&' | '\n' | '\r' | '(' | ')' | '`' => {
+                    segments.push(std::mem::take(&mut cur));
+                }
+                _ => cur.push(c),
+            },
+        }
+    }
+    segments.push(cur);
+    segments
+}
+
+/// Whitespace tokenisation that keeps quoted text as one token (quotes
+/// stripped), so an argument mentioning a runner is never mistaken for the
+/// command head.
+fn segment_tokens(segment: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = segment.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                }
+                _ => cur.push(c),
+            },
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_redirect(token: &str) -> bool {
+    let rest = token.trim_start_matches(|c: char| c.is_ascii_digit());
+    rest.starts_with('>') || rest.starts_with('<')
+}
+
+/// Whether one pipeline segment actually executes a test runner: the runner
+/// must be in command position, after any env assignments or wrappers
+/// (`timeout`, `env`, `nohup`, …). Mentions in arguments (`grep 'cargo
+/// test'`, `ps … | grep cargo`, `echo cargo test`) do not count.
+fn segment_is_test_command(tokens: &[String]) -> bool {
+    let mut i = 0;
+    // Skip prefixes that wrap the real command.
+    loop {
+        let Some(token) = tokens.get(i) else {
+            return false;
+        };
+        if is_env_assignment(token) || is_redirect(token) {
+            i += 1;
+            continue;
+        }
+        match basename(token).as_str() {
+            "env" => {
+                i += 1;
+                while let Some(t) = tokens.get(i) {
+                    if t == "-u" || t == "--unset" {
+                        i += 2;
+                    } else if t.starts_with('-') || is_env_assignment(t) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "timeout" => {
+                i += 1;
+                while let Some(t) = tokens.get(i) {
+                    if matches!(t.as_str(), "-k" | "--kill-after" | "-s" | "--signal") {
+                        i += 2;
+                    } else if t.starts_with('-') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                // The duration operand.
+                if tokens
+                    .get(i)
+                    .is_some_and(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()))
+                {
+                    i += 1;
+                }
+            }
+            "nice" => {
+                i += 1;
+                if tokens.get(i).is_some_and(|t| t == "-n") {
+                    i += 2;
+                } else if tokens.get(i).is_some_and(|t| {
+                    t.starts_with('-') && t[1..].chars().all(|c| c.is_ascii_digit())
+                }) {
+                    i += 1;
+                }
+            }
+            "stdbuf" => {
+                i += 1;
+                while tokens.get(i).is_some_and(|t| t.starts_with('-')) {
+                    // `-oL` is attached; a bare `-o` takes the next token.
+                    i += if tokens[i].len() <= 2 { 2 } else { 1 };
+                }
+            }
+            "sudo" => {
+                i += 1;
+                while let Some(t) = tokens.get(i) {
+                    if matches!(t.as_str(), "-u" | "-g" | "-h" | "-p") {
+                        i += 2;
+                    } else if t.starts_with('-') || is_env_assignment(t) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "nohup" | "time" | "command" | "builtin" | "exec" => i += 1,
+            _ => break,
+        }
+    }
+    let Some(head) = tokens.get(i) else {
+        return false;
+    };
+    let base = basename(head);
+    let rest = &tokens[i + 1..];
+    if is_runner_token(head) {
+        return true;
+    }
+    match base.as_str() {
+        // `bash -c 'cargo test …'` really executes its argument.
+        "bash" | "sh" | "zsh" | "dash" => {
+            if let Some(pos) = rest
+                .iter()
+                .position(|t| t.starts_with('-') && !t.starts_with("--") && t[1..].contains('c'))
+            {
+                return rest.get(pos + 1).is_some_and(|cmd| is_test_command(cmd));
+            }
+            // `bash test.sh` / `sh run_tests`.
+            rest.iter()
+                .find(|t| !t.starts_with('-'))
+                .is_some_and(|t| is_runner_token(t))
+        }
+        "npx" | "bunx" => rest
+            .iter()
+            .find(|t| !t.starts_with('-'))
+            .is_some_and(|t| is_runner_token(t) || test_word(t)),
+        "uv" | "poetry" | "pdm" => {
+            if rest.first().is_some_and(|t| t == "run") {
+                let mut j = 1;
+                while let Some(t) = rest.get(j) {
+                    if matches!(t.as_str(), "--with" | "--python" | "-p") {
+                        j += 2;
+                    } else if t.starts_with('-') {
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                return segment_is_test_command(&rest[j..]);
+            }
+            false
+        }
+        "python" | "python3" | "py" => {
+            rest.first().is_some_and(|t| t == "-m")
+                && rest
+                    .get(1)
+                    .is_some_and(|t| matches!(basename(t).as_str(), "pytest" | "unittest"))
+        }
+        "node" => rest.iter().any(|t| {
+            t.strip_prefix("--test")
+                .is_some_and(|r| r.chars().next().is_none_or(|c| !is_word_char(c)))
+        }),
+        "npm" | "pnpm" | "yarn" | "bun" | "deno" | "cargo" | "go" => {
+            let mut j = 0;
+            // `cargo +stable test`, `pnpm --filter x test` style prefixes.
+            while rest
+                .get(j)
+                .is_some_and(|t| t.starts_with('+') || t == "--color")
+            {
+                j += if rest[j] == "--color" { 2 } else { 1 };
+            }
+            if rest.get(j).is_some_and(|t| t == "run") {
+                j += 1;
+            }
+            if rest.get(j).is_some_and(|t| t == "dlx") {
+                return rest
+                    .get(j + 1)
+                    .is_some_and(|t| is_runner_token(t) || test_word(t));
+            }
+            if base == "cargo" && rest.get(j).is_some_and(|t| t == "nextest") {
+                return true;
+            }
+            rest.get(j).is_some_and(|t| test_word(t))
+        }
+        "make" | "just" | "task" => rest
+            .iter()
+            .find(|t| !t.starts_with('-') && !is_env_assignment(t))
+            .is_some_and(|t| test_word(t)),
+        _ => false,
+    }
+}
+
+/// Whether a shell command line looks like a test-runner invocation. Only a
+/// runner in command position counts: heredoc bodies, quoted strings, and
+/// mentions in `grep`/`ps`/`echo`-style arguments are not executions (they
+/// previously flooded the shadow ledger with unsupported-log noise, and
+/// would risk mis-folding if test-log ever goes active).
+pub fn is_test_command(command: &str) -> bool {
+    let stripped = strip_heredocs(command);
+    command_segments(&stripped)
+        .iter()
+        .any(|segment| segment_is_test_command(&segment_tokens(segment)))
 }
 
 // ---- line grammar ------------------------------------------------------------------------------------------------- //
@@ -1729,6 +2024,63 @@ mod tests {
         assert!(!is_test_command("cargo build"));
         assert!(!is_test_command("git commit -m test"));
         assert!(!is_test_command("cat test"));
+    }
+
+    #[test]
+    fn command_recognition_requires_command_position() {
+        // Real executions, in the shapes the ledger actually contains.
+        assert!(is_test_command(
+            "cd /home/hatch/workspace/freehand-rs && cargo test --release -j 1 2>&1 | tail -20"
+        ));
+        assert!(is_test_command(
+            "export PATH=/home/hatch/.cargo/bin:$PATH; cd /root/workspace/orbien-latest && cargo --version && cargo test --workspace"
+        ));
+        assert!(is_test_command(
+            "cd x && HOME=/home/hatch PATH=/home/hatch/.cargo/bin:$PATH cargo test --release 2>&1"
+        ));
+        assert!(is_test_command(
+            "cd x && /home/hatch/.cargo/bin/cargo test --bin freehand fold::tests -j 1"
+        ));
+        assert!(is_test_command("timeout 600 cargo test --release"));
+        assert!(is_test_command("timeout -k 5 600 cargo test"));
+        assert!(is_test_command("env CARGO_TERM_COLOR=never cargo test"));
+        assert!(is_test_command("nohup cargo test > /tmp/t.log 2>&1 &"));
+        assert!(is_test_command("cargo +stable test"));
+        assert!(is_test_command("cargo nextest run"));
+        assert!(is_test_command("bash -c 'cargo test --release'"));
+        assert!(is_test_command("uv run pytest -q"));
+        assert!(is_test_command(
+            "cargo test --release 2>&1 | grep -E '^test result'"
+        ));
+
+        // Mentions are not executions: heredoc bodies, quoted strings, and
+        // grep/ps/echo arguments flooded the shadow ledger before this.
+        assert!(!is_test_command(
+            "cat > /tmp/run-checks.sh <<'EOF'\n#!/usr/bin/env bash\ncargo test --release\nEOF"
+        ));
+        assert!(!is_test_command(
+            "cd x && python3 - <<'PY'\ns = open('review.md').read()\ns = s.replace('- `cargo test --workspace -j 2`', '- done')\nPY"
+        ));
+        assert!(!is_test_command(
+            "ps -eo pid,args | grep -E 'cargo test|rustc --crate-name'"
+        ));
+        assert!(!is_test_command(
+            "sleep 20; printf '%s\\n' '--- test process ---'; ps -p 98104 -o pid,cmd"
+        ));
+        assert!(!is_test_command(
+            "cd orbien-review-latest; rg -n 'cargo|test|pnpm|clippy' .github/workflows/test-job.yml; cat tests/e2e/run_all.sh"
+        ));
+        assert!(!is_test_command("echo cargo test"));
+        assert!(!is_test_command(": npm test"));
+        assert!(!is_test_command("grep -rn \"cargo test\" review/"));
+        assert!(!is_test_command("cargo --version && rustc --version"));
+        assert!(!is_test_command(
+            "cat > review.md <<'EOF'\n# Review\n- `cargo test --workspace -j 2` passed\nEOF"
+        ));
+        // A real run after a heredoc still counts.
+        assert!(is_test_command(
+            "cat > /tmp/notes.md <<'EOF'\ncargo test mentioned here\nEOF\ncargo test --release"
+        ));
     }
 
     #[test]

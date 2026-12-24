@@ -8218,7 +8218,7 @@ mod tests {
 
     #[tokio::test]
     async fn judge_test_log_folds_only_in_active_mode_and_records_each_decision() {
-        let command = "printf 'Tests: 2 passed, 2 total\\n'; i=0; while [ $i -lt 40 ]; do i=$((i+1)); echo \"Progress: $i%\"; done; : npm test";
+        let command = "npm() { :; }; printf 'Tests: 2 passed, 2 total\\n'; i=0; while [ $i -lt 40 ]; do i=$((i+1)); echo \"Progress: $i%\"; done; npm test";
         let extra = |mode: &str| {
             json!({
                 "shell": "bash",
@@ -10734,7 +10734,7 @@ mod tests {
 
     #[tokio::test]
     async fn judge_test_log_model_arm_selects_candidates_in_active_and_shadow() {
-        let command = "i=0; while [ $i -lt 30 ]; do i=$((i+1)); echo \"PASS panel-case-$i (15ms)\"; done; echo 'Tests: 30 passed, 30 total'; : npm test";
+        let command = "npm() { :; }; i=0; while [ $i -lt 30 ]; do i=$((i+1)); echo \"PASS panel-case-$i (15ms)\"; done; echo 'Tests: 30 passed, 30 total'; npm test";
         let judge_cfg = |mode: &str| {
             json!({
                 "shell": "bash",
@@ -10830,7 +10830,7 @@ mod tests {
 
     #[tokio::test]
     async fn judge_test_log_model_failure_falls_back_to_the_rules_arm() {
-        let command = "i=0; while [ $i -lt 40 ]; do i=$((i+1)); echo \"Progress: $i%\"; done; echo 'PASS panel-case-1 (15ms)'; echo 'Tests: 1 passed, 1 total'; : npm test";
+        let command = "npm() { :; }; i=0; while [ $i -lt 40 ]; do i=$((i+1)); echo \"Progress: $i%\"; done; echo 'PASS panel-case-1 (15ms)'; echo 'Tests: 1 passed, 1 total'; npm test";
         let (h, _work) = session(
             "testlog-model-fallback",
             json!({
