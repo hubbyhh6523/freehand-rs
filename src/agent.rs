@@ -8814,7 +8814,9 @@ mod tests {
         assert_eq!(records.len(), 1, "{records:?}");
         assert_eq!(records[0]["outcome"], "would-forget");
         assert_eq!(records[0]["ccr_candidates"], 1);
-        assert!(records[0]["ccr_saved_chars"].as_u64().unwrap() > 15000);
+        assert!(
+            records[0]["ccr_saved_chars"].as_u64().unwrap() > (forget::CCR_MIN_CHARS - 300) as u64
+        );
         let outputs = h.join("log").join("outputs");
         let ccr_files: Vec<_> = std::fs::read_dir(&outputs)
             .map(|entries| {

@@ -35,9 +35,9 @@ pub const USAGE_THRESHOLD_PERCENT: i64 = 75;
 /// window, so without this the forget gate would never trigger before compaction shrinks
 /// the context; the effective trigger is whichever of the two is lower.
 pub const COMPACTION_THRESHOLD_PERCENT: i64 = 70;
-/// CCR entry-storage floor: results at least this long (about 4000 tokens)
+/// CCR entry-storage floor: results at least this long (about 2000 tokens)
 /// are stored and placeholder-projected regardless of tool, age or usage.
-pub const CCR_MIN_CHARS: usize = 16_000;
+pub const CCR_MIN_CHARS: usize = 8_000;
 /// Head excerpt length carried in a CCR placeholder so the model can judge
 /// whether retrieving the stored original is worthwhile.
 pub const CCR_HEAD_CHARS: usize = 96;
