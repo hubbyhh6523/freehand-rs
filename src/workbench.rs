@@ -1920,46 +1920,6 @@ impl Workbench {
                     .collect();
                 Ok(obj(json!({"items": items})))
             }
-            "csv" => {
-                let path = inside(
-                    &cwd,
-                    data.get("path").and_then(Value::as_str).unwrap_or_default(),
-                    true,
-                )?;
-                require(
-                    path.is_file()
-                        && std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) <= 2_000_000,
-                    "CSV preview is limited to 2 MB.",
-                )?;
-                let bytes = std::fs::read(&path).unwrap_or_default();
-                let text = String::from_utf8(
-                    bytes
-                        .strip_prefix(b"\xef\xbb\xbf")
-                        .unwrap_or(&bytes)
-                        .to_vec(),
-                )
-                .map_err(|_| WorkbenchError::new("CSV must be UTF-8 encoded."))?;
-                let delimiter = if path
-                    .extension()
-                    .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("tsv"))
-                {
-                    '\t'
-                } else {
-                    ','
-                };
-                let mut rows: Vec<Vec<String>> = Vec::new();
-                for row in csv_rows(&text, delimiter) {
-                    rows.push(row.into_iter().take(100).collect());
-                    if rows.len() > 1000 {
-                        break;
-                    }
-                }
-                let cut = rows.len() > 1000;
-                rows.truncate(1000);
-                Ok(obj(json!({
-                    "rows": rows, "cut": cut, "path": path.to_string_lossy(),
-                })))
-            }
             _ => Err(WorkbenchError::with_status("Not found.", 404).into()),
         }
     }

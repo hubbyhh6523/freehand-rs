@@ -2027,30 +2027,6 @@ impl Hub {
         Ok(())
     }
 
-    /// Make an already-configured built-in service (or chatgpt) the default for new
-    /// sessions.
-    fn use_service(&self, service: &str) -> RouteResult<()> {
-        if service == "copilot" {
-            session::set_default_provider(providers::COPILOT, None)
-                .map_err(|e| Failure::Refused(ControlError::new(e)))?;
-            return Ok(());
-        }
-        if service == "chatgpt" {
-            let preset = Self::preset(service)?;
-            session::set_default_provider(providers::RESPONSES, Some(&preset))
-                .map_err(|e| Failure::Refused(ControlError::new(e)))?;
-            return Ok(());
-        }
-        let Some((_, _, provider, _)) = keys().into_iter().find(|(name, _, _, _)| name == service)
-        else {
-            return Err(ApiError::new(400, format!("Unknown service '{service}'.")).into());
-        };
-        let preset = Self::preset(service)?;
-        session::set_default_provider(&provider, Some(&preset))
-            .map_err(|e| Failure::Refused(ControlError::new(e)))?;
-        Ok(())
-    }
-
     /// The settings that pick *service* out of the others on its provider. The sign-in
     /// and an OpenAI key share one provider, and auth says which of the two signs
     /// (without it the sign-in always would).
@@ -2064,29 +2040,6 @@ impl Hub {
         // An Azure resource's name: asked for where a connection is added.
         session::service_settings(service, None, None)
             .map_err(|exc| ApiError::new(400, format!("{exc} Add it in Settings → Models.")))
-    }
-
-    fn sign_out(&self, service: &str) -> RouteResult<()> {
-        let store = auth::Store::new(None);
-        if let Some((_, _, _, env)) = keys().into_iter().find(|(name, _, _, _)| name == service) {
-            store
-                .set_api_key(&env, None)
-                .map_err(|e| unexpected(format!("OSError: {e}")))?;
-        } else if service == "copilot" {
-            copilot::invoke("logout", None, &mut |_| {}, 120.0)
-                .map_err(|exc| ApiError::new(400, exc.to_string()))?;
-        } else if service == "chatgpt" {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| unexpected(format!("RuntimeError: {e}")))?;
-            runtime
-                .block_on(auth::logout(&store))
-                .map_err(|exc| unexpected(format!("AuthError: {exc}")))?;
-        } else {
-            return Err(ApiError::new(400, "There is no such credential.").into());
-        }
-        Ok(())
     }
 
     fn sign_in_copilot(&self, allow_plaintext: bool) -> RouteResult<Map<String, Value>> {
@@ -3244,16 +3197,6 @@ impl Hub {
                 &py_str(data.get("key")),
                 truthy(data.get("default")),
             )?;
-            let cwd = self.location(data)?;
-            return Ok(json_reply(self.settings(cwd.as_deref())?));
-        }
-        if parts == ["api", "provider"] {
-            self.use_service(&py_str(data.get("service")))?;
-            let cwd = self.location(data)?;
-            return Ok(json_reply(self.settings(cwd.as_deref())?));
-        }
-        if parts == ["api", "logout"] {
-            self.sign_out(&py_str(data.get("service")))?;
             let cwd = self.location(data)?;
             return Ok(json_reply(self.settings(cwd.as_deref())?));
         }
@@ -5118,7 +5061,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_save_key_and_provider() {
+    fn settings_save_key() {
         let fx = fixture("settings");
         let (status, body) = fx.get("/api/settings");
         assert_eq!(status, 200, "{body}");
@@ -5144,18 +5087,6 @@ mod tests {
         assert_eq!(row["source"], json!("saved"));
         // The only credential becomes the default for new sessions.
         assert_eq!(body["current"], json!("anthropic"));
-        let (status, body) = fx.post("/api/logout", json!({"service": "anthropic"}));
-        assert_eq!(status, 200, "{body}");
-        let row = body["credentials"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["id"] == json!("anthropic"))
-            .unwrap()
-            .clone();
-        assert_eq!(row["present"], json!(false));
-        let (status, _) = fx.post("/api/provider", json!({"service": "nope"}));
-        assert_eq!(status, 400);
     }
 
     #[test]
