@@ -1406,6 +1406,25 @@ mod tests {
     }
 
     #[test]
+    fn summarize_tolerates_mixed_old_and_envelope_ledger_rows() {
+        // Pre-envelope rows (no eseq/boot/session/n) beside envelope rows:
+        // the summary is identical to the same rows without the envelope.
+        let old = [
+            json!({"ts": 1.0, "turn": 1, "decision": FORGET, "outcome": "applied",
+                   "applied": true, "saved_chars": 10}),
+            json!({"ts": 2.0, "turn": 2, "decision": CONTINUE, "outcome": "end"}),
+        ];
+        let mixed = [
+            old[0].clone(),
+            json!({"ts": 3.0, "turn": 2, "eseq": 7, "boot": "abc123", "session": "s1",
+                   "n": 4, "decision": CONTINUE, "outcome": "end"}),
+        ];
+        let before = summarize(old.iter());
+        let after = summarize(mixed.iter());
+        assert_eq!(before, after);
+    }
+
+    #[test]
     fn context_fold_accounts_on_growth_steps_and_never_applies() {
         let big = "x".repeat(40_000);
         let mut items = vec![json!({"role": "user", "content": "goal"})];

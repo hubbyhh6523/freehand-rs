@@ -858,6 +858,9 @@ struct State {
     doing: Option<Map<String, Value>>,
     transport_notice: Option<Map<String, Value>>,
     seq: i64,
+    /// Event envelope: the last model-call turn seen, stamped onto events
+    /// that carry no turn of their own (text/tool/turn_end/...).
+    last_turn: Option<i64>,
     buffer: VecDeque<Map<String, Value>>,
     titling: bool,
     asked_at: f64,
@@ -976,6 +979,25 @@ impl Inner {
             } else if kind == "turn_end" {
                 state.said = String::new();
             }
+            // Event envelope: turn/session/boot beside the untouched seq
+            // replay cursor. An event's own turn wins; otherwise the last
+            // model-call turn is stamped (none before the first call).
+            if let Some(turn) = event.get("turn").and_then(Value::as_i64) {
+                state.last_turn = Some(turn);
+            } else if !event.contains_key("turn") {
+                if let Some(turn) = state.last_turn {
+                    event.insert("turn".into(), json!(turn));
+                }
+            }
+            event.insert(
+                "session".into(),
+                json!(self
+                    .dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()),
+            );
+            event.insert("boot".into(), json!(self.shared.boot()));
             state.seq += 1;
             event.insert("seq".into(), json!(state.seq));
             state.buffer.push_back(event.clone());
@@ -1583,6 +1605,7 @@ impl Controller {
                 doing: None,
                 transport_notice: None,
                 seq: 0,
+                last_turn: None,
                 buffer: VecDeque::new(),
                 titling: false,
                 asked_at: 0.0,
@@ -4884,6 +4907,36 @@ mod tests {
             json!({"type": "turn_end", "status": "error", "summary": "no connection"}),
         ));
         assert_eq!(ctl.opening_history(true).unwrap()["said"], json!(""));
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn emitted_events_carry_the_envelope_beside_seq() {
+        let root = temp_root("envelope");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let directory = session::create(Some(&root), true, None, true, None, false).unwrap();
+        let ctl = Controller::new(&directory, &root).unwrap();
+        ctl.inner.observe("model_call", &json!({"turn": 5}));
+        ctl.inner.observe(
+            "stream",
+            &json!({"event": "response.output_text.delta", "data": {"delta": "hi"}}),
+        );
+        ctl.emit(obj(
+            json!({"type": "turn_end", "status": "ok", "summary": "done"}),
+        ));
+        let events = ctl.replay_after(0).unwrap();
+        assert_eq!(events.len(), 3);
+        // seq keeps its replay-cursor meaning: 1, 2, 3 from zero.
+        let seqs: Vec<i64> = events.iter().map(|e| e["seq"].as_i64().unwrap()).collect();
+        assert_eq!(seqs, [1, 2, 3]);
+        let boot = events[0]["boot"].as_str().unwrap().to_string();
+        assert!(!boot.is_empty());
+        for event in &events {
+            assert_eq!(event["turn"], json!(5));
+            assert_eq!(event["session"], json!(ctl.dir_name()));
+            assert_eq!(event["boot"], json!(boot));
+        }
         ctl.set_closed();
         let _ = std::fs::remove_dir_all(&root);
     }

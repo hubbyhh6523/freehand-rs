@@ -38,6 +38,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
@@ -393,6 +395,10 @@ pub struct Trace {
     /// The last request's number and item hashes.
     pub n: i64,
     pub last: Vec<String>,
+    /// Event envelope (P2 borrow), injected by the agent after creation:
+    /// (boot, session, shared eseq counter). `None` in tests that build a
+    /// bare Trace — those records carry no envelope fields, as before.
+    envelope: Option<(String, String, Arc<AtomicI64>)>,
 }
 
 impl Trace {
@@ -436,7 +442,15 @@ impl Trace {
             pending_blobs: Vec::new(),
             n,
             last,
+            envelope: None,
         }
+    }
+
+    /// Inject the event envelope: every record written after this carries
+    /// `eseq` (from the agent's shared counter, so trace records merge
+    /// with journal/judge into one total order), `boot` and `session`.
+    pub(crate) fn set_envelope(&mut self, boot: String, session: String, eseq: Arc<AtomicI64>) {
+        self.envelope = Some((boot, session, eseq));
     }
 
     /// Store *value* once, keyed by the sha256 of its JSON; returns the hash.
@@ -532,7 +546,7 @@ impl Trace {
         if let Some(points) = points {
             rec.insert("cache_points".into(), json!(points));
         }
-        self.write(&Value::Object(rec));
+        self.write(rec);
         self.last = hs;
         self.n
     }
@@ -551,7 +565,7 @@ impl Trace {
         rec.insert("ts".into(), ts());
         rec.insert("ok".into(), json!(ok));
         rec.extend(fields);
-        self.write(&Value::Object(rec));
+        self.write(rec);
     }
 
     /// Something else about request *n*, e.g. a streamed reasoning summary ("summary",
@@ -562,7 +576,7 @@ impl Trace {
         rec.insert("kind".into(), json!(kind));
         rec.insert("ts".into(), ts());
         rec.extend(fields);
-        self.write(&Value::Object(rec));
+        self.write(rec);
     }
 
     /// A context edit: the items before it (`old`, without this turn's tail) and after it
@@ -582,17 +596,25 @@ impl Trace {
         rec.insert("removed".into(), json!(removed));
         rec.insert("added".into(), json!(added));
         rec.insert("after".into(), json!(after));
-        self.write(&Value::Object(rec));
+        self.write(rec);
     }
 
-    fn write(&mut self, rec: &Value) {
+    fn write(&mut self, mut rec: Map<String, Value>) {
+        if let Some((boot, session, eseq)) = &self.envelope {
+            rec.insert(
+                "eseq".into(),
+                json!(eseq.fetch_add(1, Ordering::SeqCst) + 1),
+            );
+            rec.insert("boot".into(), json!(boot));
+            rec.insert("session".into(), json!(session));
+        }
         if !self.pending_blobs.is_empty() {
             let mut text = self.pending_blobs.join("\n");
             text.push('\n');
             self.pending_blobs.clear();
             append_text(&self.blobs, &text);
         }
-        append_line(&self.requests, &json_compact(rec));
+        append_line(&self.requests, &json_compact(&Value::Object(rec)));
     }
 }
 
@@ -824,7 +846,7 @@ mod tests {
         assert_ne!(trace.put(&json!({"x": 2})), a);
         assert_eq!(a.len(), 64);
         // Blobs append in one batch when the referencing record is written.
-        trace.write(&json!({"kind": "note"}));
+        trace.write(fields(vec![("kind", json!("note"))]));
         let blobs = std::fs::read_to_string(dir.join("blobs.jsonl")).unwrap();
         assert_eq!(blobs.lines().count(), 2);
         std::fs::remove_dir_all(&dir).unwrap();

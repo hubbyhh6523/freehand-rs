@@ -17,7 +17,7 @@ use std::future::Future;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1717,6 +1717,16 @@ pub struct Shared {
     req: Mutex<Option<i64>>,
     accounted: Mutex<Vec<Value>>,
     proc_pid: Mutex<Option<i32>>,
+    /// Event envelope (P2 borrow): this Agent instance's id, stamped as
+    /// `boot` on journal/judge/calltrace records so a restart's records
+    /// never collide with the previous instance's.
+    boot: String,
+    /// Event envelope sequence, shared with the call trace so journal,
+    /// judge and calltrace records merge into one total order by `eseq`.
+    eseq: Arc<AtomicI64>,
+    /// The turn of the request currently streaming (for trace notes made
+    /// from the stream callback, which has no Agent handle).
+    current_turn: AtomicI64,
 }
 
 impl Shared {
@@ -1731,7 +1741,19 @@ impl Shared {
             req: Mutex::new(None),
             accounted: Mutex::new(Vec::new()),
             proc_pid: Mutex::new(None),
+            boot: uuid_hex()[..12].to_string(),
+            eseq: Arc::new(AtomicI64::new(0)),
+            current_turn: AtomicI64::new(0),
         }
+    }
+
+    /// Next event-envelope sequence number (from 1, per Agent instance).
+    pub(crate) fn next_eseq(&self) -> i64 {
+        self.eseq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub(crate) fn boot(&self) -> &str {
+        &self.boot
     }
 
     fn token(&self) -> CancellationToken {
@@ -2061,7 +2083,12 @@ impl Agent {
         for d in [&agent.log_dir, &agent.state_dir, &agent.out_dir] {
             let _ = std::fs::create_dir_all(d);
         }
-        let trace = Trace::new(&trace_dir(&agent.h));
+        let mut trace = Trace::new(&trace_dir(&agent.h));
+        trace.set_envelope(
+            agent.shared.boot.clone(),
+            agent.session_name(),
+            Arc::clone(&agent.shared.eseq),
+        );
         *agent.shared.trace.lock().unwrap() = Some(trace);
         agent
     }
@@ -2117,10 +2144,27 @@ impl Agent {
         self.shared.observe(kind, &data);
     }
 
+    /// The session directory name: the envelope's `session` value (the key
+    /// server/control/exports already use, not the meta uuid).
+    pub(crate) fn session_name(&self) -> String {
+        self.h
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// Stamp the event envelope (eseq/boot/session) on a local record.
+    fn stamp_envelope(&self, rec: &mut Map<String, Value>) {
+        rec.insert("eseq".into(), json!(self.shared.next_eseq()));
+        rec.insert("boot".into(), json!(self.shared.boot));
+        rec.insert("session".into(), json!(self.session_name()));
+    }
+
     pub fn journal(&self, kind: &str, fields: Map<String, Value>) {
         let mut rec = Map::new();
         rec.insert("ts".into(), json!((now() * 1000.0).round() / 1000.0));
         rec.insert("turn".into(), json!(self.meta_i64("turn")));
+        self.stamp_envelope(&mut rec);
         rec.insert("kind".into(), json!(kind));
         rec.extend(fields);
         if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -2139,6 +2183,12 @@ impl Agent {
         let mut rec = Map::new();
         rec.insert("ts".into(), json!((now() * 1000.0).round() / 1000.0));
         rec.insert("turn".into(), json!(self.meta_i64("turn")));
+        self.stamp_envelope(&mut rec);
+        // The calltrace request this decision belongs to, when there is one:
+        // (turn, n) joins the verdict to the exact model call.
+        if let Some(n) = *self.shared.req.lock().unwrap() {
+            rec.insert("n".into(), json!(n));
+        }
         rec.insert("decision".into(), json!(decision));
         rec.extend(fields);
         judge::append(&self.log_dir, &Value::Object(rec));
@@ -2269,7 +2319,12 @@ fn on_stream_shared(shared: &Shared, kind: &str, data: &Value) {
             let summary = std::mem::take(&mut stream.summary);
             if let Some(trace) = shared.trace.lock().unwrap().as_mut() {
                 let req = *shared.req.lock().unwrap();
-                trace.note(req, "summary", obj(json!({"text": summary})));
+                trace.note(
+                    req,
+                    "summary",
+                    obj(json!({"text": summary,
+                               "turn": shared.current_turn.load(Ordering::SeqCst)})),
+                );
             }
             // A failed attempt's thoughts must not reappear after reloading the conversation.
             stream
@@ -5027,7 +5082,8 @@ impl Agent {
             trace.note(
                 req,
                 "refusal",
-                obj(json!({"category": category, "discarded_blocks": discarded})),
+                obj(json!({"category": category, "discarded_blocks": discarded,
+                           "turn": self.meta_i64("turn")})),
             );
         }
         self.log(&format!(
@@ -5649,15 +5705,19 @@ impl Agent {
 
     pub fn sending(&self, body: &Value, key: &str, cache_points: Option<&[usize]>) {
         let turn = self.meta_i64("turn");
+        self.shared.current_turn.store(turn, Ordering::SeqCst);
         if let Some(trace) = self.shared.trace.lock().unwrap().as_mut() {
             let n = trace.request(body, key, turn, cache_points);
             *self.shared.req.lock().unwrap() = Some(n);
         }
     }
 
-    fn outcome(&self, ok: bool, fields: Map<String, Value>) {
+    fn outcome(&self, ok: bool, mut fields: Map<String, Value>) {
         let req = *self.shared.req.lock().unwrap();
         if let (Some(n), Some(trace)) = (req, self.shared.trace.lock().unwrap().as_mut()) {
+            fields
+                .entry("turn".to_string())
+                .or_insert_with(|| json!(self.meta_i64("turn")));
             trace.response(n, ok, fields);
         }
     }
@@ -5696,6 +5756,7 @@ impl Agent {
             let mut sending = {
                 let shared = shared.clone();
                 move |body: &Value, key: &str, points: Option<&[usize]>| {
+                    shared.current_turn.store(turn, Ordering::SeqCst);
                     if let Some(trace) = shared.trace.lock().unwrap().as_mut() {
                         let n = trace.request(body, key, turn, points);
                         *shared.req.lock().unwrap() = Some(n);
@@ -10545,6 +10606,69 @@ mod tests {
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())
             .collect()
+    }
+
+    #[test]
+    fn event_envelope_aligns_journal_judge_and_calltrace() {
+        let (h, _work) = session("envelope", json!({}));
+        let mut agent = agent_at(&h);
+        agent.meta.insert("turn".into(), json!(3));
+        agent.journal("user", obj(json!({"text": "hi"})));
+        agent.sending(
+            &json!({"input": [{"role": "user", "content": "hi"}]}),
+            "input",
+            None,
+        );
+        agent.judge_record(judge::CONTINUE, obj(json!({"outcome": "end"})));
+        agent.outcome(true, Map::new());
+
+        let journal: Vec<Value> = std::fs::read_to_string(h.join("log").join("journal.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let judge = judge_records(&h);
+        let trace: Vec<Value> = std::fs::read_to_string(trace_dir(&h).join("requests.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(journal.len(), 1);
+        assert_eq!(judge.len(), 1);
+        assert_eq!(trace.len(), 2);
+        // One shared counter: eseq 1..=4 across the three files, no repeats.
+        let mut eseqs: Vec<i64> = journal
+            .iter()
+            .chain(judge.iter())
+            .chain(trace.iter())
+            .map(|rec| rec["eseq"].as_i64().unwrap())
+            .collect();
+        eseqs.sort_unstable();
+        assert_eq!(eseqs, [1, 2, 3, 4]);
+        let boot = journal[0]["boot"].as_str().unwrap().to_string();
+        assert!(!boot.is_empty());
+        for rec in journal.iter().chain(judge.iter()).chain(trace.iter()) {
+            assert_eq!(rec["boot"], json!(boot));
+            assert_eq!(rec["session"], json!("session"));
+            assert_eq!(rec["turn"], json!(3));
+        }
+        // The judge row joins to its calltrace request by (turn, n).
+        assert_eq!(trace[0]["kind"], json!("request"));
+        assert_eq!(judge[0]["n"], trace[0]["n"]);
+        assert_eq!(trace[1]["kind"], json!("response"));
+
+        // A new Agent instance (restart) gets a fresh boot and eseq from 1,
+        // so (boot, eseq) never collides with the previous instance.
+        let agent2 = agent_at(&h);
+        agent2.journal("user", obj(json!({"text": "again"})));
+        let journal: Vec<Value> = std::fs::read_to_string(h.join("log").join("journal.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(journal.len(), 2);
+        assert_ne!(journal[1]["boot"], json!(boot));
+        assert_eq!(journal[1]["eseq"], json!(1));
     }
 
     #[cfg(windows)]
