@@ -3027,6 +3027,16 @@ pub fn fork(
     messages: Option<Value>,
     rewind_users: Option<i64>,
 ) -> Result<PathBuf, String> {
+    // A migrated parent's mirror may lag a committed revision (crash
+    // after HEAD, before mirror refresh): recover first so the fork
+    // reads the committed view, not the stale mirror. External edits
+    // are left for seed_fork_handoff's prefix check to refuse.
+    if items.is_none() && crate::handoff::FsHandoffStore::head_revision(d).is_some() {
+        match crate::handoff::FsHandoffStore::recover(d) {
+            Ok(_) | Err(crate::handoff::HandoffIoError::ExternalEdit(_)) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
     let items =
         items.unwrap_or_else(|| transcript_items(d).into_iter().map(Value::Object).collect());
     let src = info(d);
@@ -3106,6 +3116,9 @@ pub fn fork(
     copy.items = items;
     copy.save_transcript(true);
     copy.save_meta();
+    // A migrated parent forks its authoritative history, not just the
+    // working view; an unmigrated parent seeds nothing.
+    Agent::seed_fork_handoff(d, &new, &copy.items)?;
     let title = src
         .get("title")
         .filter(|v| truthy(Some(v)))

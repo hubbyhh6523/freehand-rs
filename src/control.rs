@@ -3122,6 +3122,9 @@ impl Controller {
         copy.items = items;
         copy.save_transcript(true);
         copy.save_meta();
+        // A migrated parent branches its authoritative history, not
+        // just the working view; unmigrated parents seed nothing.
+        Agent::seed_fork_handoff(&inner.dir, &d, &copy.items).map_err(ControlError::new)?;
         let title = session::info(&inner.dir)
             .get("title")
             .and_then(Value::as_str)

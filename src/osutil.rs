@@ -306,6 +306,97 @@ pub fn read_text(path: &Path) -> std::io::Result<String> {
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.utf8_error()))
 }
 
+/// Flush a directory entry change (create/rename inside *dir*) to storage.
+/// Unix: open the directory and `sync_all` it. Windows has no equivalent
+/// directory flush — this is a no-op there, so rename durability rests on
+/// the file's own `sync_all` (FlushFileBuffers) plus NTFS journaling; that
+/// degradation is deliberate and documented rather than faked. Platforms
+/// with neither mechanism report `Unsupported` instead of pretending.
+pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(windows)]
+    {
+        let _ = dir;
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "directory sync is not supported on this platform",
+        ))
+    }
+}
+
+/// Durable atomic write: a uniquely named temp file in the destination's
+/// directory, written and `sync_all`ed, then renamed over *path* (the
+/// [`replace`] retry rules apply) and the parent directory synced. A crash
+/// leaves either the old bytes or the new bytes, never a torn file; on
+/// Windows the directory step degrades per [`sync_dir`]. The parent
+/// directory must already exist. Existing non-durable writers keep their
+/// semantics — this is for commit-protocol files (handoff HEAD/manifest/
+/// mirrors) that must survive power loss in a defined order.
+pub fn write_atomic_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let mut tmp = PathBuf::new();
+    let mut file = None;
+    for _ in 0..16 {
+        let unique = format!(
+            "{}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        tmp = parent.join(format!(".{name}.tmp-{unique}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(opened) => {
+                file = Some(opened);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let mut file = file.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate a unique temp file",
+        )
+    })?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = replace(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    sync_dir(&parent)
+}
+
 // ---- command lines ----------------------------------------------------------------------------------------- //
 
 /// A command line a person wrote ($EDITOR, an MCP server) as arguments. POSIX rules
@@ -763,6 +854,26 @@ mod tests {
         replace(&src, &dst).unwrap();
         assert_eq!(read_text(&dst).unwrap(), "new");
         assert_eq!(read_bytes(&dst).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_durable_round_trip_and_overwrite() {
+        let dir = tempdir("durable");
+        let dst = dir.join("HEAD");
+        write_atomic_durable(&dst, b"one").unwrap();
+        assert_eq!(read_bytes(&dst).unwrap(), b"one");
+        write_atomic_durable(&dst, b"two-two").unwrap();
+        assert_eq!(read_bytes(&dst).unwrap(), b"two-two");
+        sync_dir(&dir).unwrap();
+        // No temp residue.
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["HEAD"]);
+        // A missing parent is an error, not a silent create.
+        assert!(write_atomic_durable(&dir.join("nope").join("x"), b"y").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

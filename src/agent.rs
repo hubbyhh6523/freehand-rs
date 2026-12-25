@@ -30,6 +30,7 @@ use crate::auth::{self, AuthError};
 use crate::calltrace::{trace_dir, Trace};
 use crate::compaction;
 use crate::forget;
+use crate::handoff;
 use crate::imagefiles;
 use crate::judge;
 use crate::judgebackend;
@@ -864,14 +865,19 @@ pub fn write_json(path: &Path, data: &Value) -> std::io::Result<Vec<u8>> {
     Ok(raw)
 }
 
+/// The exact bytes [`write_transcript_json`] writes for *items*:
 /// `{"items": [...]}` pretty-printed exactly as write_json of the wrapped
 /// value, but serialized from the borrowed slice: wrapping first cloned the
 /// whole transcript tree on every save.
-pub fn write_transcript_json(path: &Path, items: &[Value]) -> std::io::Result<Vec<u8>> {
+pub fn transcript_json_bytes(items: &[Value]) -> Vec<u8> {
     let mut out = String::from("{\n \"items\": ");
     write_json_array_py(items, false, Some(1), 1, &mut out);
     out.push_str("\n}\n");
-    let raw = out.into_bytes();
+    out.into_bytes()
+}
+
+pub fn write_transcript_json(path: &Path, items: &[Value]) -> std::io::Result<Vec<u8>> {
+    let raw = transcript_json_bytes(items);
     let tmp = path.with_extension(format!(
         "{}.tmp",
         path.extension()
@@ -1952,6 +1958,16 @@ pub struct Agent {
     pub retry_delay_scale: f64,
     pub(crate) retry_waited: f64,
     pub(crate) compacting: bool,
+    /// P1 handoff binding; `None` while the session is unmigrated.
+    pub handoff: Option<Box<HandoffState>>,
+    /// A handoff load/commit failure blocking saves and the next turn.
+    pub handoff_error: Option<String>,
+    /// Why the current request is being made; auxiliary purposes never
+    /// advance authoritative history.
+    pub purpose: handoff::RequestPurpose,
+    /// Pre-compaction handoff binding + pending-op count, held while a
+    /// compacted continuation is unverified (rollback token).
+    pub(crate) compaction_handoff_snapshot: Option<(Box<HandoffState>, usize)>,
     /// 0 for a session agent, 1 for a subagent (which gets no spawn_subagent tool).
     pub subagent_depth: u8,
     /// Whether a person is watching (upstream 41542f8): headless runs omit the
@@ -2027,6 +2043,10 @@ impl Agent {
             retry_delay_scale: 1.0,
             retry_waited: 0.0,
             compacting: false,
+            handoff: None,
+            handoff_error: None,
+            purpose: handoff::RequestPurpose::Conversation,
+            compaction_handoff_snapshot: None,
             subagent_depth: 0,
             interactive: true,
             shared: Arc::new(Shared::new()),
@@ -2349,6 +2369,1808 @@ fn shell_invocation(cfg: &Map<String, Value>) -> (String, Vec<String>, &'static 
     }
 }
 
+// ---- P1 handoff persistence wiring ----------------------------------------------------------------------- //
+// A migrated session (`.state/handoff/HEAD` exists) keeps an authoritative
+// history in the handoff store; `items` stays the current provider's
+// working view and transcript.json its compatibility mirror. Every save
+// checkpoint reconciles the working view against the last committed
+// projection + source map and commits the difference as history ops, so
+// no save path can overwrite the authoritative record with a bare view.
+// An unmigrated session takes every original path byte-for-byte and no
+// handoff directory is created until `import_handoff` runs.
+
+/// Which strip a pending route suppression came from. The history op
+/// itself does not record image-vs-reasoning, and the save checkpoint
+/// needs the kind to reproduce the stripped working view from the
+/// committed projection without re-deriving it by guessing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StripKind {
+    Images,
+    Reasoning,
+}
+
+/// In-memory binding to the committed handoff record. `projection_items`
+/// / `source_map` are the working view as of the last committed
+/// revision; `pending_ops` are explicit history operations recorded
+/// since (external edits, route suppressions, rollbacks) that the next
+/// save checkpoint commits ahead of its reconcile ops.
+#[derive(Clone)]
+pub struct HandoffState {
+    history: handoff::HistoryV1,
+    /// Route the next commit records (updated in memory on a same-format
+    /// model change, before the checkpoint that persists it).
+    route: handoff::RouteKey,
+    /// Route of the last committed revision, so a route-only change is
+    /// still detected as a change worth committing.
+    committed_route: handoff::RouteKey,
+    projection_items: Vec<Value>,
+    source_map: Vec<Vec<handoff::SourceRef>>,
+    accepted_revision: Option<u64>,
+    pending_ops: Vec<handoff::HistoryOp>,
+    suppression_kinds: Vec<(handoff::SourceRef, StripKind)>,
+    /// Sha of the transcript mirror as committed; the identity external
+    /// edits are classified against, distinct from `transcript_sha`
+    /// (which may name an accepted-but-uncommitted edit) and from
+    /// `observed_external_sha` (the last external file seen, accepted
+    /// or rejected).
+    committed_transcript_sha: String,
+    observed_external_sha: String,
+    /// An external edit was refused as ambiguous at this sha; saves
+    /// refuse to overwrite it until the file changes again.
+    rejected_external_sha: String,
+    /// `items` currently holds the working view (false while deferred
+    /// or before the first load alignment).
+    materialized: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandoffProbe {
+    Unmigrated,
+    NoChange,
+    Loaded,
+    Reloaded,
+    RouteUpdated,
+}
+
+/// Non-secret endpoint identity for a route: the host of `api_base`
+/// (scheme, path, query and userinfo stripped), else a gateway/route
+/// name from the config, else "local". Anything that fails route
+/// validation (secret-looking) also falls back to "local" — a route
+/// key is persisted and logged, so it never carries credentials.
+fn endpoint_identity(cfg: &Map<String, Value>) -> String {
+    let host = cfg
+        .get("api_base")
+        .and_then(Value::as_str)
+        .and_then(|base| {
+            let rest = base.split("://").nth(1).unwrap_or(base);
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let authority = authority.rsplit('@').next().unwrap_or("");
+            let host = authority.trim();
+            (!host.is_empty()).then(|| host.to_string())
+        });
+    let candidate = host
+        .or_else(|| {
+            ["gateway", "route"]
+                .iter()
+                .find_map(|key| cfg.get(*key).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "local".to_string());
+    let probe = handoff::RouteKey::new("openai-chat", "model", candidate.clone());
+    if probe.validate().is_ok() {
+        candidate
+    } else {
+        "local".to_string()
+    }
+}
+
+/// The route the current provider/config pair represents.
+fn route_from_cfg(provider: Provider, cfg: &Map<String, Value>) -> handoff::RouteKey {
+    let model = cfg
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+    let mut route = handoff::RouteKey::new(provider.name(), model, endpoint_identity(cfg));
+    if provider == Provider::Copilot {
+        route.bridge_kind = Some("copilot-sdk".to_string());
+    }
+    if route.validate().is_err() {
+        // A secret-looking model name must not be persisted either.
+        route.model = "unknown".to_string();
+    }
+    route
+}
+
+fn native_origin(route: &handoff::RouteKey) -> handoff::Origin {
+    handoff::Origin {
+        native_format: route.format(),
+        route: Some(route.clone()),
+    }
+}
+
+/// Call ids a native item carries as a tool *result* (the identity
+/// forget/CCR decisions bind to), across the four provider shapes.
+fn tool_result_call_ids(item: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut push = |value: Option<&Value>| {
+        if let Some(id) = value.and_then(Value::as_str).filter(|id| !id.is_empty()) {
+            if !ids.iter().any(|seen: &String| seen == id) {
+                ids.push(id.to_string());
+            }
+        }
+    };
+    if item.get("type").and_then(Value::as_str) == Some("function_call_output") {
+        push(item.get("call_id"));
+        push(item.get("id"));
+    }
+    if item.get("role").and_then(Value::as_str) == Some("tool") {
+        push(item.get("tool_call_id"));
+    }
+    if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                push(block.get("tool_use_id"));
+            }
+        }
+    }
+    ids
+}
+
+/// Reconcile the working view against the expected (committed +
+/// pending-simulated) view, producing the history ops and the new
+/// source map. Exact prefix/suffix alignment only: an insert or
+/// delete whose boundary item is identical to its neighbour is
+/// ambiguous when the affected source carries a policy binding,
+/// suppression or overlay (content-equal but identity-unknown), and
+/// amending a projection item that maps to several sources is
+/// ambiguous outright. Both stop the checkpoint instead of guessing.
+fn reconcile_view(
+    expected_items: &[Value],
+    expected_map: &[Vec<handoff::SourceRef>],
+    expected_history: &handoff::HistoryV1,
+    items: &[Value],
+    origin: &handoff::Origin,
+) -> Result<(Vec<handoff::HistoryOp>, Vec<Vec<handoff::SourceRef>>), String> {
+    if expected_map.len() != expected_items.len() {
+        return Err(format!(
+            "handoff source map has {} entries for {} projection items",
+            expected_map.len(),
+            expected_items.len()
+        ));
+    }
+    let mut prefix = 0;
+    while prefix < expected_items.len()
+        && prefix < items.len()
+        && expected_items[prefix] == items[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < expected_items.len() - prefix
+        && suffix < items.len() - prefix
+        && expected_items[expected_items.len() - 1 - suffix] == items[items.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_mid = &expected_items[prefix..expected_items.len() - suffix];
+    let new_mid = &items[prefix..items.len() - suffix];
+    let old_map = &expected_map[prefix..expected_map.len() - suffix];
+    let mut ops = Vec::new();
+    let mut new_map: Vec<Vec<handoff::SourceRef>> = expected_map[..prefix].to_vec();
+
+    let protected = |source: handoff::SourceRef| {
+        expected_history
+            .policy_bindings
+            .iter()
+            .any(|binding| binding.source == source)
+            || expected_history
+                .overlays
+                .iter()
+                .any(|overlay| match overlay {
+                    handoff::Overlay::AmendedBlock { source: s, .. }
+                    | handoff::Overlay::Deactivated { source: s }
+                    | handoff::Overlay::SuppressedForRoute { source: s, .. } => *s == source,
+                })
+    };
+    // Boundary ambiguity: the changed segment touches an identical
+    // neighbour, so which copy was inserted/deleted is unknowable when
+    // the source identity matters (binding/suppression/overlay).
+    let boundary_ambiguous = |segment: &[Value], segment_map: &[Vec<handoff::SourceRef>]| -> bool {
+        if segment.is_empty() {
+            return false;
+        }
+        let neighbour_before = prefix.checked_sub(1).map(|i| &expected_items[i]);
+        let neighbour_after = expected_items.get(expected_items.len() - suffix);
+        let touches_identical = neighbour_before == Some(&segment[0])
+            || neighbour_after == Some(&segment[segment.len() - 1]);
+        // Either copy could be the deleted one, so a protected source
+        // on the segment or on the identical neighbour is ambiguous.
+        let neighbour_sources = [
+            prefix.checked_sub(1),
+            (suffix > 0).then(|| expected_items.len() - suffix),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(|i| expected_map[i].iter().copied());
+        touches_identical
+            && segment_map
+                .iter()
+                .flatten()
+                .copied()
+                .chain(neighbour_sources)
+                .any(protected)
+    };
+
+    if old_mid.is_empty() && new_mid.is_empty() {
+        // Identical views.
+    } else if old_mid.is_empty() {
+        // Pure insert/append of new native items.
+        let neighbour_map: Vec<Vec<handoff::SourceRef>> = [prefix.checked_sub(1), {
+            let after = expected_items.len() - suffix;
+            (after < expected_items.len()).then_some(after)
+        }]
+        .into_iter()
+        .flatten()
+        .map(|i| expected_map[i].clone())
+        .collect();
+        let touches_identical = (prefix > 0 && expected_items[prefix - 1] == new_mid[0])
+            || (suffix > 0
+                && expected_items[expected_items.len() - suffix] == new_mid[new_mid.len() - 1]);
+        if touches_identical && neighbour_map.iter().flatten().any(|s| protected(*s)) {
+            return Err(
+                "ambiguous insert beside an identical protected item; refusing to guess its source"
+                    .to_string(),
+            );
+        }
+        let span_id = expected_history
+            .spans
+            .iter()
+            .map(|span| span.id)
+            .max()
+            .map_or(1, |max| max + 1);
+        let refs: Vec<Vec<handoff::SourceRef>> = (0..new_mid.len())
+            .map(|i| vec![handoff::SourceRef::new(span_id, i)])
+            .collect();
+        let raw: Vec<handoff::RawJson> =
+            new_mid.iter().cloned().map(handoff::RawJson::new).collect();
+        if suffix == 0 {
+            ops.push(handoff::HistoryOp::AppendNative {
+                origin: origin.clone(),
+                items: raw,
+            });
+        } else {
+            let anchor = expected_map[expected_items.len() - suffix]
+                .first()
+                .copied()
+                .ok_or_else(|| "insert anchor item has no source; refusing to guess".to_string())?;
+            ops.push(handoff::HistoryOp::InsertNative {
+                position: handoff::InsertPosition::Before(anchor),
+                origin: origin.clone(),
+                items: raw,
+            });
+        }
+        new_map.extend(refs);
+    } else if new_mid.is_empty() || old_mid.len() != new_mid.len() {
+        // Delete (possibly with a replacement insert): deactivate the
+        // active range the old segment's sources occupy, including any
+        // zero-projection sources between them.
+        if boundary_ambiguous(old_mid, old_map) {
+            return Err(
+                "ambiguous delete beside an identical protected item; refusing to guess its source"
+                    .to_string(),
+            );
+        }
+        let positions: std::collections::HashMap<handoff::SourceRef, usize> = expected_history
+            .active_order
+            .iter()
+            .enumerate()
+            .map(|(i, source)| (*source, i))
+            .collect();
+        let mut start = usize::MAX;
+        let mut end = 0usize;
+        let mut segment_sources = HashSet::new();
+        for sources in old_map {
+            if sources.is_empty() {
+                return Err("deleted projection item has no source; refusing to guess".to_string());
+            }
+            for source in sources {
+                let pos = positions
+                    .get(source)
+                    .copied()
+                    .ok_or_else(|| format!("source {source:?} is not in the active history"))?;
+                start = start.min(pos);
+                end = end.max(pos + 1);
+                segment_sources.insert(*source);
+            }
+        }
+        // Every active source inside the range must belong to the
+        // deleted segment or project to nothing; a source belonging to
+        // a kept item inside the range means the views interleaved and
+        // a range delete would take kept history with it.
+        let mapped: HashSet<handoff::SourceRef> = expected_map.iter().flatten().copied().collect();
+        for source in &expected_history.active_order[start..end] {
+            if !segment_sources.contains(source) && mapped.contains(source) {
+                return Err(format!(
+                    "delete range would also deactivate kept source {source:?}; refusing to guess"
+                ));
+            }
+        }
+        ops.push(handoff::HistoryOp::DeactivateRange { start, end });
+        if !new_mid.is_empty() {
+            let span_id = expected_history
+                .spans
+                .iter()
+                .map(|span| span.id)
+                .max()
+                .map_or(1, |max| max + 1);
+            let refs: Vec<Vec<handoff::SourceRef>> = (0..new_mid.len())
+                .map(|i| vec![handoff::SourceRef::new(span_id, i)])
+                .collect();
+            let raw: Vec<handoff::RawJson> =
+                new_mid.iter().cloned().map(handoff::RawJson::new).collect();
+            if suffix == 0 {
+                ops.push(handoff::HistoryOp::AppendNative {
+                    origin: origin.clone(),
+                    items: raw,
+                });
+            } else {
+                let anchor = expected_map[expected_items.len() - suffix]
+                    .first()
+                    .copied()
+                    .ok_or_else(|| {
+                        "insert anchor item has no source; refusing to guess".to_string()
+                    })?;
+                ops.push(handoff::HistoryOp::InsertNative {
+                    position: handoff::InsertPosition::Before(anchor),
+                    origin: origin.clone(),
+                    items: raw,
+                });
+            }
+            new_map.extend(refs);
+        }
+    } else {
+        // Equal length: amend each changed item in place. A projection
+        // item covering several sources has no unambiguous owner for
+        // the edit, so it stops the checkpoint.
+        for (offset, (old, new)) in old_mid.iter().zip(new_mid.iter()).enumerate() {
+            if old == new {
+                new_map.push(old_map[offset].clone());
+                continue;
+            }
+            let sources = &old_map[offset];
+            if sources.len() != 1 {
+                return Err(format!(
+                    "edited projection item maps to {} sources; refusing to guess which one changed",
+                    sources.len()
+                ));
+            }
+            ops.push(handoff::HistoryOp::AmendMappedBlocks {
+                source: sources[0],
+                block_index: None,
+                replacement: handoff::RawJson::new(new.clone()),
+            });
+            new_map.push(sources.clone());
+        }
+    }
+    new_map.extend(expected_map[expected_map.len() - suffix..].iter().cloned());
+    debug_assert_eq!(new_map.len(), items.len());
+    Ok((ops, new_map))
+}
+
+/// Apply the pending explicit ops to a shadow of the committed state,
+/// yielding the view the working items should be reconciled against.
+/// This is what keeps an already-recorded external edit or suppression
+/// from being recorded a second time by the save reconcile.
+/// The view a save checkpoint reconciles against: history, items and
+/// source map after the pending explicit ops.
+type ExpectedView = (handoff::HistoryV1, Vec<Value>, Vec<Vec<handoff::SourceRef>>);
+
+fn simulate_pending(state: &HandoffState, provider: Provider) -> Result<ExpectedView, String> {
+    let mut history = state.history.clone();
+    let mut view = state.projection_items.clone();
+    let mut map = state.source_map.clone();
+    if map.len() != view.len() {
+        return Err(format!(
+            "handoff source map has {} entries for {} projection items",
+            map.len(),
+            view.len()
+        ));
+    }
+    for op in &state.pending_ops {
+        match op {
+            handoff::HistoryOp::AppendNative { items, .. } => {
+                let span_id = history
+                    .spans
+                    .iter()
+                    .map(|span| span.id)
+                    .max()
+                    .map_or(1, |max| max + 1);
+                history = handoff::apply_op(&history, op.clone())?;
+                for (i, item) in items.iter().enumerate() {
+                    view.push(item.as_value().clone());
+                    map.push(vec![handoff::SourceRef::new(span_id, i)]);
+                }
+            }
+            handoff::HistoryOp::InsertNative {
+                position, items, ..
+            } => {
+                let at = match position {
+                    handoff::InsertPosition::AtStart => 0,
+                    handoff::InsertPosition::AtEnd => view.len(),
+                    handoff::InsertPosition::Before(source) => map
+                        .iter()
+                        .position(|sources| sources.contains(source))
+                        .ok_or_else(|| {
+                            format!("insert anchor {source:?} is not in the projection")
+                        })?,
+                    handoff::InsertPosition::After(source) => map
+                        .iter()
+                        .position(|sources| sources.contains(source))
+                        .map(|i| i + 1)
+                        .ok_or_else(|| {
+                            format!("insert anchor {source:?} is not in the projection")
+                        })?,
+                };
+                let span_id = history
+                    .spans
+                    .iter()
+                    .map(|span| span.id)
+                    .max()
+                    .map_or(1, |max| max + 1);
+                history = handoff::apply_op(&history, op.clone())?;
+                for (i, item) in items.iter().enumerate() {
+                    view.insert(at + i, item.as_value().clone());
+                    map.insert(at + i, vec![handoff::SourceRef::new(span_id, i)]);
+                }
+            }
+            handoff::HistoryOp::AmendMappedBlocks {
+                source,
+                block_index,
+                replacement,
+            } => {
+                let at = map
+                    .iter()
+                    .position(|sources| sources.contains(source))
+                    .ok_or_else(|| format!("amend target {source:?} is not in the projection"))?;
+                match block_index {
+                    None => view[at] = replacement.as_value().clone(),
+                    Some(block) => {
+                        if let Some(content) = view[at]
+                            .as_object_mut()
+                            .and_then(|obj| obj.get_mut("content"))
+                            .and_then(Value::as_array_mut)
+                        {
+                            if *block < content.len() {
+                                content[*block] = replacement.as_value().clone();
+                            }
+                        }
+                    }
+                }
+                history = handoff::apply_op(&history, op.clone())?;
+            }
+            handoff::HistoryOp::DeactivateRange { start, end } => {
+                let removed: HashSet<handoff::SourceRef> = history
+                    .active_order
+                    .get(*start..*end)
+                    .ok_or_else(|| {
+                        format!("deactivate range {start}..{end} outside active history")
+                    })?
+                    .iter()
+                    .copied()
+                    .collect();
+                let mut kept_view = Vec::new();
+                let mut kept_map = Vec::new();
+                for (item, sources) in view.into_iter().zip(map) {
+                    if sources.is_empty() || sources.iter().all(|source| !removed.contains(source))
+                    {
+                        kept_view.push(item);
+                        kept_map.push(sources);
+                    } else if sources.iter().any(|source| !removed.contains(source)) {
+                        return Err(
+                            "deactivate range splits a projection item; refusing to guess"
+                                .to_string(),
+                        );
+                    }
+                }
+                view = kept_view;
+                map = kept_map;
+                history = handoff::apply_op(&history, op.clone())?;
+            }
+            handoff::HistoryOp::ReplaceActive { active_order } => {
+                let active: HashSet<handoff::SourceRef> = active_order.iter().copied().collect();
+                let order: std::collections::HashMap<handoff::SourceRef, usize> = active_order
+                    .iter()
+                    .enumerate()
+                    .map(|(i, source)| (*source, i))
+                    .collect();
+                let mut kept: Vec<(usize, Value, Vec<handoff::SourceRef>)> = Vec::new();
+                for (item, sources) in view.into_iter().zip(map) {
+                    if sources.is_empty() {
+                        continue;
+                    }
+                    if sources.iter().all(|source| active.contains(source)) {
+                        let at = sources
+                            .iter()
+                            .filter_map(|source| order.get(source))
+                            .min()
+                            .copied()
+                            .unwrap_or(usize::MAX);
+                        kept.push((at, item, sources));
+                    } else if sources.iter().any(|source| active.contains(source)) {
+                        return Err("replace-active splits a projection item; refusing to guess"
+                            .to_string());
+                    }
+                }
+                kept.sort_by_key(|(at, _, _)| *at);
+                view = kept.iter().map(|(_, item, _)| item.clone()).collect();
+                map = kept.into_iter().map(|(_, _, sources)| sources).collect();
+                history = handoff::apply_op(&history, op.clone())?;
+            }
+            handoff::HistoryOp::SuppressForRoute { .. } => {
+                history = handoff::apply_op(&history, op.clone())?;
+            }
+        }
+    }
+    // Route suppressions transform the view exactly as the provider
+    // strip did, so the reconcile sees the stripped item as explained
+    // instead of recording an amend (or a delete, for whole reasoning
+    // items) on top of the suppression.
+    for kind in [StripKind::Images, StripKind::Reasoning] {
+        let sources: HashSet<handoff::SourceRef> = state
+            .suppression_kinds
+            .iter()
+            .filter(|(_, k)| *k == kind)
+            .map(|(source, _)| *source)
+            .collect();
+        if sources.is_empty() {
+            continue;
+        }
+        let mut kept_view = Vec::new();
+        let mut kept_map = Vec::new();
+        for (item, item_sources) in view.into_iter().zip(map) {
+            if !item_sources.iter().any(|source| sources.contains(source)) {
+                kept_view.push(item);
+                kept_map.push(item_sources);
+                continue;
+            }
+            let mut single = vec![item];
+            match (provider, kind) {
+                (Provider::Responses, StripKind::Images) => {
+                    Responses::strip_images(&mut single);
+                }
+                (Provider::Responses, StripKind::Reasoning) => {
+                    Responses::strip_reasoning(&mut single);
+                }
+                (Provider::Chat, StripKind::Images) => {
+                    Chat::strip_images(&mut single);
+                }
+                (Provider::Chat, StripKind::Reasoning) => {
+                    Chat::strip_reasoning(&mut single);
+                }
+                (Provider::Anthropic, StripKind::Images) => {
+                    Anthropic::strip_images(&mut single);
+                }
+                (Provider::Anthropic, StripKind::Reasoning) => {
+                    Anthropic::strip_reasoning(&mut single);
+                }
+                (Provider::Copilot, StripKind::Images) => {
+                    Copilot::strip_images(&mut single);
+                }
+                (Provider::Copilot, StripKind::Reasoning) => {
+                    Copilot::strip_reasoning(&mut single);
+                }
+            }
+            // A whole-item strip (Responses reasoning) drops the item
+            // from the view; its source stays active and suppressed.
+            if let Some(stripped) = single.into_iter().next() {
+                kept_view.push(stripped);
+                kept_map.push(item_sources);
+            }
+        }
+        view = kept_view;
+        map = kept_map;
+    }
+    Ok((history, view, map))
+}
+
+/// The policy bindings the meta forget/CCR decisions imply for this
+/// history: existing bindings whose decision is still remembered are
+/// kept (even for currently inactive sources, so a rollback restores
+/// them), remembered decisions found on active tool results are added,
+/// and bindings for decisions meta no longer remembers are dropped.
+fn desired_bindings(
+    history: &handoff::HistoryV1,
+    meta: &Map<String, Value>,
+) -> Vec<handoff::PolicyBinding> {
+    let forgotten = forget::remembered_ids(meta);
+    let ccr = forget::remembered_ccr_ids(meta);
+    let remembered = |binding: &handoff::PolicyBinding| match binding.policy {
+        handoff::PolicyKind::Forget => forgotten.contains(&binding.decision_id),
+        handoff::PolicyKind::Ccr => ccr.contains(&binding.decision_id),
+    };
+    let mut out: Vec<handoff::PolicyBinding> = history
+        .policy_bindings
+        .iter()
+        .filter(|binding| remembered(binding))
+        .cloned()
+        .collect();
+    // Effective item per active source, whole-item amendments applied.
+    let amended: std::collections::HashMap<handoff::SourceRef, &Value> = history
+        .overlays
+        .iter()
+        .filter_map(|overlay| match overlay {
+            handoff::Overlay::AmendedBlock {
+                source,
+                block_index: None,
+                replacement,
+            } => Some((*source, replacement.as_value())),
+            _ => None,
+        })
+        .collect();
+    for source in &history.active_order {
+        let Some(item) = amended
+            .get(source)
+            .copied()
+            .or_else(|| history.item(*source).map(|raw| raw.as_value()))
+        else {
+            continue;
+        };
+        for call_id in tool_result_call_ids(item) {
+            for (policy, ids) in [
+                (handoff::PolicyKind::Forget, &forgotten),
+                (handoff::PolicyKind::Ccr, &ccr),
+            ] {
+                if ids.contains(&call_id)
+                    && !out.iter().any(|binding| {
+                        binding.source == *source
+                            && binding.policy == policy
+                            && binding.decision_id == call_id
+                    })
+                {
+                    out.push(handoff::PolicyBinding {
+                        source: *source,
+                        policy,
+                        decision_id: call_id.clone(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Blocks a provider strip would remove/replace in one item, as
+/// (block_index) list; `None` means the whole item or a top-level
+/// field goes. Mirrors the four providers' strip shapes.
+fn strippable_blocks(provider: Provider, kind: StripKind, item: &Value) -> Vec<Option<usize>> {
+    fn block_type(block: &Value) -> Option<&str> {
+        block.get("type").and_then(Value::as_str)
+    }
+    let content = item.get("content").and_then(Value::as_array);
+    match (provider, kind) {
+        (Provider::Responses, StripKind::Images) => content
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, block)| block_type(block) == Some("input_image"))
+                    .map(|(i, _)| Some(i))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        (Provider::Responses, StripKind::Reasoning) => {
+            if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+                vec![None]
+            } else {
+                Vec::new()
+            }
+        }
+        (Provider::Chat | Provider::Copilot, StripKind::Images) => content
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, block)| {
+                        matches!(
+                            block_type(block),
+                            Some("image_url" | "input_image" | "image")
+                        )
+                    })
+                    .map(|(i, _)| Some(i))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        (Provider::Chat | Provider::Copilot, StripKind::Reasoning) => {
+            if ["reasoning_content", "reasoning", "reasoning_details"]
+                .iter()
+                .any(|key| item.get(*key).is_some())
+            {
+                vec![None]
+            } else {
+                Vec::new()
+            }
+        }
+        (Provider::Anthropic, StripKind::Images) => content
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, block)| {
+                        block_type(block) == Some("image")
+                            || (block_type(block) == Some("tool_result")
+                                && block.get("content").and_then(Value::as_array).is_some_and(
+                                    |inner| inner.iter().any(|b| block_type(b) == Some("image")),
+                                ))
+                    })
+                    .map(|(i, _)| Some(i))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        (Provider::Anthropic, StripKind::Reasoning) => {
+            if item.get("role").and_then(Value::as_str) != Some("assistant") {
+                return Vec::new();
+            }
+            content
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, block)| {
+                            matches!(block_type(block), Some("thinking" | "redacted_thinking"))
+                        })
+                        .map(|(i, _)| Some(i))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+    }
+}
+
+impl Agent {
+    fn current_route(&self) -> handoff::RouteKey {
+        route_from_cfg(self.provider, &self.cfg)
+    }
+
+    /// Record a handoff failure: the error blocks saves and the next
+    /// turn until a probe/save retry succeeds, and is logged and
+    /// journaled once here rather than at every call site.
+    fn handoff_fail(&mut self, message: String) -> String {
+        self.log(&format!("ERROR: handoff: {message}"));
+        self.journal("handoff_error", obj(json!({"error": message})));
+        self.handoff_error = Some(message.clone());
+        message
+    }
+
+    fn build_handoff_state(
+        record: handoff::CommittedRecord,
+        materialized: bool,
+    ) -> Result<HandoffState, String> {
+        let projection_items = transcript_items(&record.transcript)
+            .map_err(|e| format!("committed transcript does not parse: {e}"))?;
+        let source_map = if record.source_map.len() == projection_items.len() {
+            record.source_map.clone()
+        } else if record.source_map.is_empty()
+            && record.history.active_order.len() == projection_items.len()
+        {
+            // Manifest written before source maps were stored: the
+            // working view was the active order, one source per item.
+            record
+                .history
+                .active_order
+                .iter()
+                .map(|source| vec![*source])
+                .collect()
+        } else {
+            return Err(format!(
+                "committed source map has {} entries for {} transcript items",
+                record.source_map.len(),
+                projection_items.len()
+            ));
+        };
+        Ok(HandoffState {
+            committed_transcript_sha: sha_hex(&record.transcript),
+            history: record.history,
+            route: record.route.clone(),
+            committed_route: record.route,
+            projection_items,
+            source_map,
+            accepted_revision: record.accepted_revision,
+            pending_ops: Vec::new(),
+            suppression_kinds: Vec::new(),
+            observed_external_sha: String::new(),
+            rejected_external_sha: String::new(),
+            materialized,
+        })
+    }
+
+    /// Recover + load the committed record. A mirror that matches
+    /// neither committed nor predecessor digest is an external edit,
+    /// not corruption: recovery refuses to overwrite it, and the edit
+    /// is classified against the loaded record by the caller.
+    fn recover_and_load(&mut self) -> Result<handoff::CommittedRecord, String> {
+        match handoff::FsHandoffStore::recover(&self.h) {
+            Ok(_) => {}
+            Err(handoff::HandoffIoError::ExternalEdit(_)) => {}
+            Err(e) => return Err(self.handoff_fail(e.to_string())),
+        }
+        match handoff::FsHandoffStore::load(&self.h) {
+            Ok(Some(record)) => Ok(record),
+            Ok(None) => {
+                Err(self
+                    .handoff_fail("handoff HEAD exists but no committed record loads".to_string()))
+            }
+            Err(e) => Err(self.handoff_fail(e.to_string())),
+        }
+    }
+
+    fn clear_route_caches(&mut self) {
+        self.context_est = None;
+        self.last_wire = None;
+        self.cache_t0 = None;
+        self.last_cache_tokens = 0;
+        self.keepalive_off = false;
+        self.request_ends = Vec::new();
+    }
+
+    /// Detect a migrated session and bring the in-memory binding up to
+    /// date. No HEAD is a strict no-op (nothing created, nothing
+    /// reloaded). A revision change reloads history, route, config,
+    /// provider and prompt together — same-format switches may leave
+    /// the transcript sha untouched, so the sha alone cannot drive
+    /// sync. Local unsaved changes against a moved HEAD are a conflict,
+    /// never silently overwritten by the reload.
+    fn handoff_probe(&mut self) -> Result<HandoffProbe, String> {
+        let Some(head_revision) = handoff::FsHandoffStore::head_revision(&self.h) else {
+            if self.handoff.is_some() {
+                return Err(self.handoff_fail(
+                    "handoff HEAD disappeared under a migrated session".to_string(),
+                ));
+            }
+            return Ok(HandoffProbe::Unmigrated);
+        };
+        if self.handoff.is_none() {
+            if !self.state_loaded {
+                // start()/start_lazy() probe before load_state, so the
+                // config/provider the route is built from are not loaded
+                // yet; load them here (migrated sessions only).
+                self.load_config();
+                self.provider =
+                    providers::get_provider(self.cfg.get("provider").and_then(Value::as_str))
+                        .map_err(|e| self.handoff_fail(e))?;
+            }
+            let record = self.recover_and_load()?;
+            let current = self.current_route();
+            if current.format() != record.route.format() {
+                return Err(self.handoff_fail(format!(
+                    "config provider {} does not match the migrated session's {} history; \
+                     switching format is not wired yet (P2), refusing to start on a mismatched view",
+                    current.provider, record.route.provider
+                )));
+            }
+            let materialized = !self.deferred && !self.items.is_empty();
+            let mut state = Self::build_handoff_state(record, materialized)
+                .map_err(|e| self.handoff_fail(e))?;
+            if current != state.route {
+                // Same-format route change made while offline: record
+                // it at the next checkpoint.
+                state.route = current;
+            }
+            self.handoff = Some(Box::new(state));
+            self.handoff_error = None;
+            return Ok(HandoffProbe::Loaded);
+        }
+        let state_revision = self.handoff.as_ref().unwrap().history.revision;
+        if head_revision != state_revision {
+            let committed_recovery = self
+                .handoff_error
+                .as_deref()
+                .is_some_and(|error| error.contains("committed:"));
+            let record = self.recover_and_load()?;
+            if committed_recovery {
+                // Our own commit landed but its mirror refresh failed:
+                // align the binding to the committed revision and keep
+                // the in-memory working view for the retry checkpoint.
+                let mut state =
+                    Self::build_handoff_state(record, true).map_err(|e| self.handoff_fail(e))?;
+                state.route = self.current_route();
+                self.transcript_sha = state.committed_transcript_sha.clone();
+                self.saved_len = state.projection_items.len();
+                self.handoff = Some(Box::new(state));
+                self.handoff_error = None;
+                return Ok(HandoffProbe::Reloaded);
+            }
+            let local_dirty = {
+                let state = self.handoff.as_ref().unwrap();
+                !state.pending_ops.is_empty()
+                    || (state.materialized && self.items != state.projection_items)
+            };
+            if local_dirty {
+                return Err(self.handoff_fail(format!(
+                    "handoff revision moved {state_revision} -> {head_revision} under unsaved local changes; refusing to overwrite either side"
+                )));
+            }
+            let deferred = self.deferred;
+            let record_transcript = record.transcript.clone();
+            let edit_pending = record
+                .manifest
+                .meta_identity
+                .get("transcript_edit_pending")
+                .map(|value| truthy(Some(value)));
+            let mut state =
+                Self::build_handoff_state(record, !deferred).map_err(|e| self.handoff_fail(e))?;
+            // Config, provider and prompt move with the revision.
+            self.load_config();
+            Copilot::close(self);
+            self.provider =
+                providers::get_provider(self.cfg.get("provider").and_then(Value::as_str))
+                    .map_err(|e| self.handoff_fail(e))?;
+            self.copilot_applied = None;
+            self.copilot_ceiling = 0;
+            if self.provider == Provider::Copilot {
+                Copilot::apply_window(self);
+            }
+            self.load_prompt();
+            self.load_meta();
+            if let Some(edit_pending) = edit_pending {
+                self.edited_pending = edit_pending;
+            }
+            self.clear_route_caches();
+            if deferred {
+                crate::session::defer_transcript(self, Some(&record_transcript))
+                    .map_err(|e| self.handoff_fail(e))?;
+                state.materialized = false;
+            } else {
+                self.items = state.projection_items.clone();
+                self.transcript_sha = state.committed_transcript_sha.clone();
+                self.transcript_stat = file_stat(&self.h.join("transcript.json"));
+                self.saved_len = self.items.len();
+                self.saved_bytes = record_transcript.len();
+            }
+            self.handoff = Some(Box::new(state));
+            self.handoff_error = None;
+            return Ok(HandoffProbe::Reloaded);
+        }
+        // Same revision: a same-format route change in the live config
+        // is recorded at the next checkpoint, items untouched.
+        let current = self.current_route();
+        let state_route = self.handoff.as_deref().unwrap().route.clone();
+        if current.format() != state_route.format() {
+            return Err(self.handoff_fail(format!(
+                "config provider {} does not match the migrated session's {} history; \
+                 switching format is not wired yet (P2)",
+                current.provider, state_route.provider
+            )));
+        }
+        if current != state_route {
+            self.handoff.as_deref_mut().unwrap().route = current;
+            return Ok(HandoffProbe::RouteUpdated);
+        }
+        Ok(HandoffProbe::NoChange)
+    }
+
+    /// Classify a valid external transcript edit against the committed
+    /// projection: the edit becomes pending history ops (deletions do
+    /// not resurrect at the next save), an append-only unsaved tail is
+    /// kept after it, and anything ambiguous is refused with the
+    /// committed view kept. Returns whether the edit was accepted.
+    fn classify_external_edit(&mut self, edited: Vec<Value>, sha: String, when: &str) -> bool {
+        let Some(state) = self.handoff.as_deref().cloned() else {
+            return false;
+        };
+        let (expected_history, expected_view, expected_map) = match simulate_pending(
+            &state,
+            self.provider,
+        ) {
+            Ok(expected) => expected,
+            Err(e) => {
+                self.notes.push(format!(
+                        "[harness] transcript.json was edited but could not be reconciled ({e}); the previous transcript is used."
+                    ));
+                if let Some(state) = self.handoff.as_deref_mut() {
+                    state.observed_external_sha = sha.clone();
+                    state.rejected_external_sha = sha;
+                }
+                return false;
+            }
+        };
+        let tail: Option<Vec<Value>> = if self.items == expected_view {
+            Some(Vec::new())
+        } else if self.items.len() > expected_view.len()
+            && self.items[..expected_view.len()] == expected_view[..]
+        {
+            Some(self.items[expected_view.len()..].to_vec())
+        } else {
+            None
+        };
+        let origin = native_origin(&state.route);
+        let edit_ops = match reconcile_view(
+            &expected_view,
+            &expected_map,
+            &expected_history,
+            &edited,
+            &origin,
+        ) {
+            Ok((ops, _)) => ops,
+            Err(e) => {
+                self.notes.push(format!(
+                    "[harness] transcript.json was edited but could not be reconciled ({e}); the previous transcript is used."
+                ));
+                if let Some(state) = self.handoff.as_deref_mut() {
+                    state.observed_external_sha = sha.clone();
+                    state.rejected_external_sha = sha;
+                }
+                return false;
+            }
+        };
+        if edit_ops.is_empty() && edited == expected_view {
+            // Formatting-only edit: same items, new bytes. The next
+            // checkpoint normalizes the mirror; no history op.
+            if let Some(state) = self.handoff.as_deref_mut() {
+                state.observed_external_sha = sha.clone();
+                state.rejected_external_sha.clear();
+            }
+            self.transcript_sha = sha;
+            return true;
+        }
+        let Some(tail) = tail else {
+            self.notes.push(
+                "[harness] transcript.json was edited while the current turn has unsaved changes that are not a plain append; the edit was not accepted and the previous transcript is used."
+                    .to_string(),
+            );
+            if let Some(state) = self.handoff.as_deref_mut() {
+                state.observed_external_sha = sha.clone();
+                state.rejected_external_sha = sha;
+            }
+            return false;
+        };
+        let before = expected_view.len();
+        let new_len = edited.len();
+        let t0 = self
+            .context_est
+            .unwrap_or_else(|| self.meta_i64("last_context_tokens"));
+        let (t1, i0, i1) = estimate_tokens(t0, &expected_view, &edited);
+        self.context_est = t1;
+        self.items = edited;
+        self.items.extend(tail.iter().cloned());
+        self.transcript_load_error = None;
+        self.transcript_sha = sha.clone();
+        self.edited_pending = true;
+        self.meta_inc("transcript_edits", 1);
+        if let Some(state) = self.handoff.as_deref_mut() {
+            state.pending_ops.extend(edit_ops);
+            state.observed_external_sha = sha;
+            state.rejected_external_sha.clear();
+            state.materialized = true;
+        }
+        let kept = if tail.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; the {} items of the current turn were appended after them",
+                tail.len()
+            )
+        };
+        self.notes.push(format!(
+            "[harness] loaded your edited transcript.json ({before} -> {new_len} items{kept})."
+        ));
+        let fields = json!({
+            "when": when, "items_before": before, "items_after": new_len, "tail": tail.len(),
+            "bytes_before": self.saved_bytes,
+            "tokens_before": if t0 != 0 { json!(t0) } else { Value::Null },
+            "tokens_after_est": t1, "images_before": i0, "images_after": i1, "viewed": Value::Null
+        });
+        self.journal("transcript_edit", obj(fields.clone()));
+        self.observe("transcript_edit", fields);
+        true
+    }
+
+    /// Migrated branch of the external-edit check. The committed
+    /// mirror sha, the observed external sha and the accepted-edit
+    /// state are kept apart: a bad edit only updates the observed sha
+    /// (committed identity and last-good are not polluted), a valid
+    /// edit is classified into pending ops.
+    fn load_transcript_if_edited_migrated(&mut self, when: &str) {
+        let p = self.h.join("transcript.json");
+        let stat = file_stat(&p);
+        if stat.is_some() && stat == self.transcript_stat && !self.transcript_sha.is_empty() {
+            return;
+        }
+        let Ok(raw) = std::fs::read(&p) else {
+            return;
+        };
+        self.classify_transcript_file(&raw, stat, when);
+    }
+
+    fn classify_transcript_file(&mut self, raw: &[u8], stat: Option<(u64, i128)>, when: &str) {
+        let sha = sha_hex(raw);
+        let Some(state) = self.handoff.as_deref() else {
+            return;
+        };
+        if sha == state.committed_transcript_sha
+            || (!state.observed_external_sha.is_empty() && sha == state.observed_external_sha)
+        {
+            self.transcript_stat = stat;
+            return;
+        }
+        match transcript_items(raw) {
+            Ok(edited) => {
+                self.classify_external_edit(edited, sha, when);
+                self.transcript_stat = stat;
+            }
+            Err(exc) => {
+                self.notes.push(format!(
+                    "[harness] transcript.json was edited but could not be loaded ({exc}); the previous transcript is used."
+                ));
+                if let Some(state) = self.handoff.as_deref_mut() {
+                    state.observed_external_sha = sha;
+                }
+                self.transcript_stat = stat;
+            }
+        }
+    }
+
+    /// After an eager load (or first materialization), align `items`
+    /// with the committed record: mirror bytes load as the projection,
+    /// a valid hand edit is classified, a bad edit falls back to the
+    /// committed projection without polluting it.
+    fn handoff_align_after_load(&mut self) {
+        let Some(state) = self.handoff.as_deref() else {
+            return;
+        };
+        if state.materialized || self.deferred {
+            return;
+        }
+        let projection = state.projection_items.clone();
+        let committed_sha = state.committed_transcript_sha.clone();
+        let p = self.h.join("transcript.json");
+        let raw = std::fs::read(&p).unwrap_or_default();
+        let sha = sha_hex(&raw);
+        if let Some(state) = self.handoff.as_deref_mut() {
+            state.materialized = true;
+        }
+        if sha == committed_sha {
+            if self.items != projection {
+                self.items = projection;
+            }
+            self.transcript_sha = committed_sha;
+            self.transcript_stat = file_stat(&p);
+            self.saved_len = self.items.len();
+            self.saved_bytes = raw.len();
+            return;
+        }
+        match transcript_items(&raw) {
+            Ok(edited) => {
+                // No unsaved tail at load time: classify from the
+                // committed view, not from the edited items load_state
+                // already put in place.
+                self.items = projection;
+                self.classify_external_edit(edited, sha, "between turns");
+                self.transcript_stat = file_stat(&p);
+                self.saved_len = self.items.len();
+                self.saved_bytes = raw.len();
+            }
+            Err(exc) => {
+                self.notes.push(format!(
+                    "[harness] transcript.json was edited but could not be loaded ({exc}); the previous transcript is used."
+                ));
+                self.items = projection;
+                self.transcript_load_error = None;
+                self.transcript_sha = committed_sha;
+                self.transcript_stat = file_stat(&p);
+                self.saved_len = self.items.len();
+                if let Some(state) = self.handoff.as_deref_mut() {
+                    state.observed_external_sha = sha;
+                }
+            }
+        }
+    }
+
+    /// Deferred materialization for a migrated session: the same
+    /// external-edit classification as the eager path, so a hand edit
+    /// made while the session was only counted is neither lost nor
+    /// silently accepted as committed.
+    fn handoff_ensure_deferred(&mut self) {
+        self.deferred = false;
+        let Some(state) = self.handoff.as_deref() else {
+            return;
+        };
+        let projection = state.projection_items.clone();
+        let committed_sha = state.committed_transcript_sha.clone();
+        if let Some(state) = self.handoff.as_deref_mut() {
+            state.materialized = true;
+        }
+        let p = self.h.join("transcript.json");
+        let raw = std::fs::read(&p).unwrap_or_default();
+        let sha = sha_hex(&raw);
+        if sha == committed_sha {
+            if self.load_transcript_raw(&raw).is_ok() {
+                self.repair_tool_pairs();
+            } else {
+                self.items = projection;
+                self.transcript_load_error = None;
+                self.transcript_sha = committed_sha;
+                self.saved_len = self.items.len();
+            }
+            return;
+        }
+        match transcript_items(&raw) {
+            Ok(edited) => {
+                self.items = projection;
+                self.classify_external_edit(edited, sha, "between turns");
+                self.transcript_stat = file_stat(&p);
+                self.saved_len = self.items.len();
+                self.saved_bytes = raw.len();
+            }
+            Err(exc) => {
+                self.notes.push(format!(
+                    "[harness] transcript.json was edited but could not be loaded ({exc}); the previous transcript is used."
+                ));
+                self.items = projection;
+                self.transcript_load_error = None;
+                self.transcript_sha = committed_sha;
+                self.transcript_stat = file_stat(&p);
+                self.saved_len = self.items.len();
+                if let Some(state) = self.handoff.as_deref_mut() {
+                    state.observed_external_sha = sha;
+                }
+            }
+        }
+    }
+
+    /// Record route suppressions for the blocks a provider strip is
+    /// about to remove from `items[range]`, mapped through the source
+    /// map of the expected (committed + pending) view. Items beyond
+    /// the committed projection have no source yet; their stripped
+    /// form is what the next checkpoint appends.
+    fn record_strip_suppressions(&mut self, kind: StripKind, range: std::ops::Range<usize>) {
+        if self.purpose != handoff::RequestPurpose::Conversation {
+            return;
+        }
+        let Some(state) = self.handoff.as_deref().cloned() else {
+            return;
+        };
+        let Ok((_, expected_view, expected_map)) = simulate_pending(&state, self.provider) else {
+            return;
+        };
+        let mut additions: Vec<(handoff::SourceRef, Option<usize>)> = Vec::new();
+        for index in range {
+            if index >= expected_view.len() || index >= self.items.len() {
+                continue;
+            }
+            if self.items[index] != expected_view[index] {
+                continue;
+            }
+            let sources = &expected_map[index];
+            if sources.len() != 1 {
+                continue;
+            }
+            for block_index in strippable_blocks(self.provider, kind, &self.items[index]) {
+                additions.push((sources[0], block_index));
+            }
+        }
+        if additions.is_empty() {
+            return;
+        }
+        let route = state.route.clone();
+        if let Some(state) = self.handoff.as_deref_mut() {
+            for (source, block_index) in additions {
+                let op = handoff::HistoryOp::SuppressForRoute {
+                    route: route.clone(),
+                    source,
+                    block_index,
+                };
+                if !state.pending_ops.contains(&op) {
+                    state.pending_ops.push(op);
+                }
+                if !state.suppression_kinds.contains(&(source, kind)) {
+                    state.suppression_kinds.push((source, kind));
+                }
+            }
+        }
+    }
+
+    /// Snapshot the handoff binding before a compaction commit, and
+    /// record the kept region's thinking strip as route suppression
+    /// so the kept suffix stays aligned by source.
+    fn handoff_compaction_snapshot(&mut self, kept_from: usize) {
+        if let Some(state) = self.handoff.as_deref() {
+            let pending_len = state.pending_ops.len();
+            self.compaction_handoff_snapshot = Some((Box::new(state.clone()), pending_len));
+        }
+        if self.provider == Provider::Anthropic {
+            let end = self.items.len();
+            self.record_strip_suppressions(StripKind::Reasoning, kept_from..end);
+        }
+    }
+
+    /// A rejected compacted continuation rolls back to the
+    /// pre-compaction active history. The compaction revision is
+    /// already committed, so the rollback is a new ReplaceActive on
+    /// top of it (queued input appended by the reconcile), not a
+    /// rewind of HEAD; the archived prefix returns only because the
+    /// rollback semantics restore the pre-compaction view.
+    fn handoff_compaction_rollback(&mut self) {
+        let Some((snapshot, _pending_len)) = self.compaction_handoff_snapshot.take() else {
+            return;
+        };
+        let Some(state) = self.handoff.as_deref_mut() else {
+            return;
+        };
+        if state.history.revision == snapshot.history.revision {
+            // The compaction checkpoint never committed: restore the
+            // binding exactly, discarding compaction's pending ops.
+            *state = *snapshot;
+            state.materialized = true;
+            return;
+        }
+        state.projection_items = snapshot.projection_items.clone();
+        state.source_map = snapshot.source_map.clone();
+        state.accepted_revision = snapshot.accepted_revision;
+        state.pending_ops = vec![handoff::HistoryOp::ReplaceActive {
+            active_order: snapshot.history.active_order.clone(),
+        }];
+        state.suppression_kinds.clear();
+        state.rejected_external_sha.clear();
+        state.materialized = true;
+    }
+
+    /// Last-good rollback against the accepted revision: the accepted
+    /// active selection is restored as a pending ReplaceActive, so
+    /// the rejected edit cannot resurrect at the next save or switch.
+    /// `None` when there is no accepted revision to roll back to.
+    fn handoff_last_good_rollback(&mut self) -> Option<Result<(), String>> {
+        let accepted = self.handoff.as_deref()?.accepted_revision?;
+        let record = match handoff::FsHandoffStore::load_revision(&self.h, accepted) {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                return Some(Err(format!(
+                    "accepted handoff revision {accepted} is missing from the store"
+                )))
+            }
+            Err(e) => return Some(Err(e.to_string())),
+        };
+        let state = match Self::build_handoff_state(record, true) {
+            Ok(state) => state,
+            Err(e) => return Some(Err(e)),
+        };
+        let active_order = state.history.active_order.clone();
+        self.items = state.projection_items.clone();
+        if let Some(current) = self.handoff.as_deref_mut() {
+            current.projection_items = state.projection_items;
+            current.source_map = state.source_map;
+            current.pending_ops = vec![handoff::HistoryOp::ReplaceActive { active_order }];
+            current.suppression_kinds.clear();
+            current.rejected_external_sha.clear();
+            current.materialized = true;
+        }
+        Some(Ok(()))
+    }
+
+    fn handoff_identity_meta(&mut self) {
+        if let Some(state) = self.handoff.as_deref() {
+            self.meta.insert(
+                "transcript_sha".into(),
+                json!(state.committed_transcript_sha),
+            );
+            self.meta
+                .insert("transcript_edit_pending".into(), json!(self.edited_pending));
+            self.meta
+                .insert("accepted_revision".into(), json!(state.accepted_revision));
+            self.meta
+                .insert("handoff_revision".into(), json!(state.history.revision));
+        }
+    }
+
+    /// The migrated save checkpoint: reconcile the working view
+    /// against committed + pending, commit one revision when anything
+    /// (ops, policy bindings, route, accepted) changed, and otherwise
+    /// only normalize the transcript mirror. A commit failure leaves
+    /// the binding unadvanced; a `committed:` failure is recovered by
+    /// the next probe before the retry.
+    fn save_transcript_handoff(&mut self, good: bool) -> bool {
+        // Classify an external edit that landed since the last check
+        // before anything overwrites the file. The checkpoint always
+        // re-reads the file: mtime/size equality does not prove the
+        // content is the committed mirror.
+        let path = self.h.join("transcript.json");
+        if let Ok(raw) = std::fs::read(&path) {
+            let sha = sha_hex(&raw);
+            let known = self.handoff.as_deref().is_some_and(|state| {
+                sha == state.committed_transcript_sha
+                    || sha == state.observed_external_sha
+                    || sha == state.rejected_external_sha
+            }) || sha == self.transcript_sha;
+            if !known {
+                self.classify_transcript_file(&raw, file_stat(&path), "before save");
+            }
+            if self
+                .handoff
+                .as_deref()
+                .is_some_and(|state| sha == state.rejected_external_sha)
+            {
+                self.log(
+                    "ERROR: refusing to save over the ambiguous external transcript edit; \
+                     reconcile transcript.json by hand first",
+                );
+                self.journal(
+                    "transcript_save_failed",
+                    obj(json!({"path": path.to_string_lossy(),
+                               "error": "ambiguous external edit", "items": self.items.len()})),
+                );
+                return false;
+            }
+        }
+        if let Some(frozen) =
+            imagefiles::capture(&self.items, self.provider.name(), &self.cfg, &self.h)
+        {
+            self.items = frozen;
+        }
+        let Some(state) = self.handoff.as_deref().cloned() else {
+            return false;
+        };
+        let fail = |agent: &mut Self, message: String| -> bool {
+            agent
+                .meta
+                .insert("transcript_save_failed".into(), json!(true));
+            agent.handoff_fail(message);
+            false
+        };
+        let (expected_history, expected_view, expected_map) =
+            match simulate_pending(&state, self.provider) {
+                Ok(expected) => expected,
+                Err(e) => return fail(self, e),
+            };
+        let origin = native_origin(&state.route);
+        let (reconcile_ops, new_map) = match reconcile_view(
+            &expected_view,
+            &expected_map,
+            &expected_history,
+            &self.items,
+            &origin,
+        ) {
+            Ok(result) => result,
+            Err(e) => return fail(self, e),
+        };
+        let mut total_ops = state.pending_ops.clone();
+        total_ops.extend(reconcile_ops);
+        let mut new_history = match handoff::apply_ops(&state.history, total_ops.clone()) {
+            Ok(history) => history,
+            Err(e) => return fail(self, e),
+        };
+        let bindings = desired_bindings(&new_history, &self.meta);
+        let bindings_changed = bindings != new_history.policy_bindings;
+        if bindings_changed {
+            new_history.policy_bindings = bindings.clone();
+        }
+        let route_changed = state.route != state.committed_route;
+        let accepted_advances = good && !self.edited_pending;
+        let mut commit_needed = !total_ops.is_empty()
+            || bindings_changed
+            || route_changed
+            || (accepted_advances && state.accepted_revision != Some(new_history.revision));
+        if commit_needed && total_ops.is_empty() {
+            // Bindings/route/accepted-only change still needs a
+            // revision to commit against.
+            total_ops.push(handoff::HistoryOp::ReplaceActive {
+                active_order: state.history.active_order.clone(),
+            });
+            new_history = match handoff::apply_ops(&state.history, total_ops.clone()) {
+                Ok(history) => history,
+                Err(e) => return fail(self, e),
+            };
+            new_history.policy_bindings = bindings;
+            commit_needed = true;
+        }
+        let accepted_new = if accepted_advances {
+            Some(new_history.revision)
+        } else {
+            state.accepted_revision
+        };
+        let raw = transcript_json_bytes(&self.items);
+        if !commit_needed {
+            let current = std::fs::read(&path).ok();
+            if current.as_deref() != Some(raw.as_slice()) {
+                if let Err(e) = write_transcript_json(&path, &self.items) {
+                    return fail(
+                        self,
+                        format!(
+                            "failed to refresh transcript mirror {}: {e}",
+                            path.display()
+                        ),
+                    );
+                }
+            }
+            self.saved_bytes = raw.len();
+            self.transcript_sha = sha_hex(&raw);
+            self.transcript_stat = file_stat(&path);
+            self.saved_len = self.items.len();
+            if let Some(state) = self.handoff.as_deref_mut() {
+                state.observed_external_sha = self.transcript_sha.clone();
+                state.suppression_kinds.clear();
+                state.materialized = true;
+            }
+            self.handoff_identity_meta();
+            self.meta.remove("transcript_save_failed");
+            if good
+                && !self.edited_pending
+                && state.accepted_revision == Some(state.history.revision)
+            {
+                if let Err(e) =
+                    std::fs::copy(&path, self.state_dir.join("transcript.last_good.json"))
+                {
+                    self.log(&format!(
+                        "ERROR: saved {} but could not update transcript.last_good.json: {e}",
+                        path.display()
+                    ));
+                }
+            }
+            return true;
+        }
+        let config = std::fs::read(self.h.join("config.json")).ok();
+        let request = handoff::CommitRequest {
+            base_revision: Some(state.history.revision),
+            route: state.route.clone(),
+            accepted_revision: accepted_new,
+            mirrors: handoff::MirrorSet {
+                transcript: raw.clone(),
+                config,
+                meta_identity: json!({
+                    "transcript_sha": sha_hex(&raw),
+                    "transcript_edit_pending": self.edited_pending,
+                    "accepted_revision": accepted_new,
+                    "handoff_revision": new_history.revision,
+                }),
+            },
+            plan: None,
+            source_map: new_map.clone(),
+            history: new_history.clone(),
+        };
+        match handoff::FsHandoffStore::commit(&self.h, &request) {
+            Ok(revision) => {
+                let mirror = std::fs::read(&path).unwrap_or_else(|_| raw.clone());
+                self.saved_bytes = mirror.len();
+                self.transcript_sha = sha_hex(&mirror);
+                self.transcript_stat = file_stat(&path);
+                self.saved_len = self.items.len();
+                if let Some(state) = self.handoff.as_deref_mut() {
+                    state.history = new_history;
+                    state.projection_items = self.items.clone();
+                    state.source_map = new_map;
+                    state.pending_ops.clear();
+                    state.suppression_kinds.clear();
+                    state.accepted_revision = accepted_new;
+                    state.committed_route = state.route.clone();
+                    state.committed_transcript_sha = self.transcript_sha.clone();
+                    state.observed_external_sha = self.transcript_sha.clone();
+                    state.rejected_external_sha.clear();
+                    state.materialized = true;
+                }
+                self.handoff_identity_meta();
+                self.meta.remove("transcript_save_failed");
+                self.handoff_error = None;
+                if good && !self.edited_pending && accepted_new == Some(revision) {
+                    if let Err(e) =
+                        std::fs::copy(&path, self.state_dir.join("transcript.last_good.json"))
+                    {
+                        self.log(&format!(
+                            "ERROR: saved {} but could not update transcript.last_good.json: {e}",
+                            path.display()
+                        ));
+                    }
+                }
+                true
+            }
+            Err(e) => fail(self, e.to_string()),
+        }
+    }
+
+    /// Import the current (unmigrated) session into the handoff store
+    /// as revision 1. The existing items become one span whose origin
+    /// format is the current provider's but whose route is unknown —
+    /// the past route is never inferred from the current setting. The
+    /// original transcript bytes are kept beside the store. This does
+    /// not switch models; it is the entry the P2 switch will call.
+    pub fn import_handoff(&mut self) -> Result<u64, String> {
+        if self.purpose != handoff::RequestPurpose::Conversation {
+            return Err("handoff import is a conversation checkpoint".to_string());
+        }
+        if self.handoff.is_some() || handoff::FsHandoffStore::head_revision(&self.h).is_some() {
+            return Err("session is already migrated to handoff history".to_string());
+        }
+        self.ensure_items();
+        self.load_transcript_if_edited("between turns");
+        if let Some(error) = &self.transcript_load_error {
+            return Err(error.clone());
+        }
+        let original_bytes = std::fs::read(self.h.join("transcript.json"))
+            .unwrap_or_else(|_| transcript_json_bytes(&self.items));
+        if let Some(frozen) =
+            imagefiles::capture(&self.items, self.provider.name(), &self.cfg, &self.h)
+        {
+            self.items = frozen;
+        }
+        let route = self.current_route();
+        let accepted = match std::fs::read(self.state_dir.join("transcript.last_good.json")) {
+            Ok(last_good) if last_good == original_bytes => Some(1),
+            _ => None,
+        };
+        let span_items: Vec<handoff::RawJson> = self
+            .items
+            .iter()
+            .cloned()
+            .map(handoff::RawJson::new)
+            .collect();
+        let active_order: Vec<handoff::SourceRef> = (0..span_items.len())
+            .map(|i| handoff::SourceRef::new(1, i))
+            .collect();
+        let mut history = handoff::HistoryV1 {
+            version: 1,
+            revision: 1,
+            parent: None,
+            spans: vec![handoff::NativeSpan {
+                id: 1,
+                origin: handoff::Origin {
+                    native_format: route.format(),
+                    route: None,
+                },
+                items: span_items,
+            }],
+            active_order: active_order.clone(),
+            overlays: Vec::new(),
+            policy_bindings: Vec::new(),
+        };
+        history.policy_bindings = desired_bindings(&history, &self.meta);
+        // Keep the pre-migration bytes as a one-time recovery input.
+        let handoff_dir = self.state_dir.join("handoff");
+        std::fs::create_dir_all(&handoff_dir).map_err(|e| format!("create handoff dir: {e}"))?;
+        crate::osutil::write_atomic_durable(
+            &handoff_dir.join("import-original.json"),
+            &original_bytes,
+        )
+        .map_err(|e| format!("write import-original.json: {e}"))?;
+        let raw = transcript_json_bytes(&self.items);
+        let config = std::fs::read(self.h.join("config.json")).ok();
+        let request = handoff::CommitRequest {
+            history: history.clone(),
+            base_revision: None,
+            route: route.clone(),
+            accepted_revision: accepted,
+            mirrors: handoff::MirrorSet {
+                transcript: raw.clone(),
+                config,
+                meta_identity: json!({
+                    "transcript_sha": sha_hex(&raw),
+                    "transcript_edit_pending": self.edited_pending,
+                    "accepted_revision": accepted,
+                    "handoff_revision": 1,
+                }),
+            },
+            plan: None,
+            source_map: active_order.iter().map(|source| vec![*source]).collect(),
+        };
+        let revision = handoff::FsHandoffStore::commit(&self.h, &request)
+            .map_err(|e| self.handoff_fail(e.to_string()))?;
+        let mirror = std::fs::read(self.h.join("transcript.json")).unwrap_or_else(|_| raw.clone());
+        self.transcript_sha = sha_hex(&mirror);
+        self.transcript_stat = file_stat(&self.h.join("transcript.json"));
+        self.saved_len = self.items.len();
+        self.saved_bytes = mirror.len();
+        self.handoff = Some(Box::new(HandoffState {
+            history,
+            route: route.clone(),
+            committed_route: route,
+            projection_items: self.items.clone(),
+            source_map: active_order.iter().map(|source| vec![*source]).collect(),
+            accepted_revision: accepted,
+            pending_ops: Vec::new(),
+            suppression_kinds: Vec::new(),
+            committed_transcript_sha: self.transcript_sha.clone(),
+            observed_external_sha: self.transcript_sha.clone(),
+            rejected_external_sha: String::new(),
+            materialized: true,
+        }));
+        self.handoff_error = None;
+        self.handoff_identity_meta();
+        Ok(revision)
+    }
+
+    /// Seed a fork child's handoff store from a migrated parent. The
+    /// child's working view (`items`, already written to its
+    /// transcript.json by the fork) must be a prefix of the parent's
+    /// committed projection, optionally plus an unsaved native tail;
+    /// anything else — an unclassified external edit, a mid-history
+    /// rewrite — is refused rather than silently dropping the parent's
+    /// authoritative spans. An unmigrated parent seeds nothing and the
+    /// child stays a plain legacy session. Returns whether a store was
+    /// seeded. Call after the child's transcript/config/meta mirrors
+    /// are written; the commit refreshes them to the seeded identity.
+    pub fn seed_fork_handoff(parent: &Path, child: &Path, items: &[Value]) -> Result<bool, String> {
+        if handoff::FsHandoffStore::head_revision(parent).is_none() {
+            return Ok(false);
+        }
+        if handoff::FsHandoffStore::head_revision(child).is_some() {
+            return Err("fork child already has handoff history".to_string());
+        }
+        match handoff::FsHandoffStore::recover(parent) {
+            Ok(_) | Err(handoff::HandoffIoError::ExternalEdit(_)) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        let record = handoff::FsHandoffStore::load(parent)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "parent handoff HEAD exists but no record loads".to_string())?;
+        let projection = transcript_items(&record.transcript)?;
+        let (keep, extra) = if items.len() <= projection.len() {
+            if items != &projection[..items.len()] {
+                return Err(
+                    "fork items do not match the parent's committed history; refusing to \
+                     drop authoritative spans"
+                        .to_string(),
+                );
+            }
+            (items.len(), &[][..])
+        } else {
+            if &items[..projection.len()] != projection.as_slice() {
+                return Err(
+                    "fork items do not extend the parent's committed history; refusing to \
+                     drop authoritative spans"
+                        .to_string(),
+                );
+            }
+            (projection.len(), &items[projection.len()..])
+        };
+        let (mut history, mut source_map) = handoff::fork_history(&record, keep)?;
+        if !extra.is_empty() {
+            // Unsaved native tail: current format, route unproven.
+            let span_id = history.spans.iter().map(|span| span.id).max().unwrap_or(0) + 1;
+            history.spans.push(handoff::NativeSpan {
+                id: span_id,
+                origin: handoff::Origin {
+                    native_format: record.route.format(),
+                    route: None,
+                },
+                items: extra.iter().cloned().map(handoff::RawJson::new).collect(),
+            });
+            for index in 0..extra.len() {
+                let source = handoff::SourceRef::new(span_id, index);
+                history.active_order.push(source);
+                source_map.push(vec![source]);
+            }
+        }
+        let edit_pending = record
+            .manifest
+            .meta_identity
+            .get("transcript_edit_pending")
+            .is_some_and(|value| truthy(Some(value)));
+        let accepted = if edit_pending { None } else { Some(1) };
+        let raw = transcript_json_bytes(items);
+        let request = handoff::CommitRequest {
+            history,
+            base_revision: None,
+            route: record.route.clone(),
+            accepted_revision: accepted,
+            mirrors: handoff::MirrorSet {
+                transcript: raw.clone(),
+                config: std::fs::read(child.join("config.json")).ok(),
+                meta_identity: json!({
+                    "transcript_sha": sha_hex(&raw),
+                    "transcript_edit_pending": edit_pending,
+                    "accepted_revision": accepted,
+                    "handoff_revision": 1,
+                }),
+            },
+            plan: None,
+            source_map,
+        };
+        handoff::FsHandoffStore::commit(child, &request).map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+}
+
 impl Agent {
     // ---- config / prompt / transcript files ---------------------------------------------------------------------- //
     pub fn load_config(&mut self) {
@@ -2460,6 +4282,16 @@ impl Agent {
         provider: &str,
         settings: Map<String, Value>,
     ) -> Result<(), String> {
+        // A migrated session's authoritative history must not be
+        // overwritten by the lossy format conversion; the lossless
+        // switch lands in P2.
+        self.handoff_probe()?;
+        if self.handoff.is_some() {
+            return Err(
+                "this session uses handoff history; switching API format is not wired yet (P2)"
+                    .to_string(),
+            );
+        }
         self.load_transcript_if_edited("between turns");
         let old = self.provider.name();
         let captured = imagefiles::capture(&self.items, old, &self.cfg, &self.h);
@@ -2612,6 +4444,53 @@ impl Agent {
     /// event is the user-visible report.
     pub fn save_transcript(&mut self, good: bool) -> bool {
         self.ensure_items();
+        if self.purpose != handoff::RequestPurpose::Conversation
+            && (self.handoff.is_some() || handoff::FsHandoffStore::head_revision(&self.h).is_some())
+        {
+            self.log(&format!(
+                "ERROR: refusing to save transcript during a {:?} request; auxiliary requests never advance handoff history",
+                self.purpose
+            ));
+            self.journal(
+                "transcript_save_failed",
+                obj(
+                    json!({"path": self.h.join("transcript.json").to_string_lossy(),
+                           "error": "auxiliary request purpose", "items": self.items.len()}),
+                ),
+            );
+            return false;
+        }
+        match self.handoff_probe() {
+            Ok(HandoffProbe::Unmigrated) => self.save_transcript_legacy(good),
+            Ok(_) => {
+                if let Some(error) = self.transcript_load_error.clone() {
+                    self.meta
+                        .insert("transcript_save_failed".into(), json!(true));
+                    self.log(&format!(
+                        "ERROR: refusing to save transcript over the unloadable history in {}: {error}",
+                        self.h.join("transcript.json").display()
+                    ));
+                    self.journal(
+                        "transcript_save_failed",
+                        obj(
+                            json!({"path": self.h.join("transcript.json").to_string_lossy(),
+                                   "error": error, "items": self.items.len()}),
+                        ),
+                    );
+                    return false;
+                }
+                // A non-committed failure from the last checkpoint is
+                // retried here; a committed one was recovered by the
+                // probe above.
+                self.handoff_error = None;
+                self.save_transcript_handoff(good)
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn save_transcript_legacy(&mut self, good: bool) -> bool {
+        self.ensure_items();
         if let Some(error) = self.transcript_load_error.clone() {
             self.meta
                 .insert("transcript_save_failed".into(), json!(true));
@@ -2680,6 +4559,16 @@ impl Agent {
 
     pub fn load_transcript_if_edited(&mut self, when: &str) {
         self.ensure_items();
+        if self.handoff.is_some() {
+            self.load_transcript_if_edited_migrated(when);
+            return;
+        }
+        if self.handoff_error.is_some() && handoff::FsHandoffStore::head_revision(&self.h).is_some()
+        {
+            // Migrated on disk but the binding failed to load; do not
+            // reinterpret the mirror through the legacy path.
+            return;
+        }
         let p = self.h.join("transcript.json");
         let stat = file_stat(&p);
         if stat.is_some() && stat == self.transcript_stat && !self.transcript_sha.is_empty() {
@@ -2752,6 +4641,19 @@ impl Agent {
 
     /// Between turns: take up what another Freehand process did with this session.
     pub fn sync(&mut self) -> bool {
+        match self.handoff_probe() {
+            Ok(HandoffProbe::Unmigrated) => {}
+            Ok(HandoffProbe::NoChange) => return false,
+            Ok(HandoffProbe::Loaded | HandoffProbe::Reloaded) => {
+                self.context_est = None;
+                return true;
+            }
+            Ok(HandoffProbe::RouteUpdated) => {
+                self.clear_route_caches();
+                return true;
+            }
+            Err(_) => return false,
+        }
         let disk = read_json(&self.state_dir.join("meta.json"), Value::Null);
         let theirs = disk
             .get("transcript_sha")
@@ -2783,6 +4685,35 @@ impl Agent {
     }
 
     pub fn save_meta(&mut self) {
+        if self.handoff.is_some() {
+            if self
+                .handoff_error
+                .as_deref()
+                .is_some_and(|error| error.contains("committed:"))
+            {
+                // The committed identity on disk is ahead of the
+                // in-memory binding; preserve it instead of reverting.
+                if let Value::Object(disk) =
+                    read_json(&self.state_dir.join("meta.json"), Value::Null)
+                {
+                    for key in [
+                        "transcript_sha",
+                        "transcript_edit_pending",
+                        "accepted_revision",
+                        "handoff_revision",
+                    ] {
+                        if let Some(value) = disk.get(key) {
+                            self.meta.insert(key.into(), value.clone());
+                        }
+                    }
+                }
+            } else {
+                // Identity fields come from the handoff binding, so a
+                // whole-meta write cannot clobber another process's
+                // committed identity with stale counters.
+                self.handoff_identity_meta();
+            }
+        }
         let elapsed = ((now() - self.meta_f64("t0")) * 10.0).round() / 10.0;
         self.meta.insert("elapsed_s".into(), json!(elapsed));
         let _ = write_json(
@@ -2937,7 +4868,40 @@ impl Agent {
     }
 
     /// Load and repair a deferred transcript (see session::ensure_items).
+    /// A migrated session materializes against the committed record so
+    /// deferred hand edits get the same classification as eager ones.
     pub fn ensure_items(&mut self) {
+        // Probe on discovery/deferred/first materialization only; a
+        // materialized binding is kept current by sync/save/submit,
+        // so the hot path does not re-read HEAD on every call.
+        let needs_probe = match self.handoff.as_deref() {
+            None => handoff::FsHandoffStore::head_revision(&self.h).is_some(),
+            Some(state) => self.deferred || !state.materialized,
+        };
+        if needs_probe || self.handoff.is_some() {
+            if needs_probe {
+                let _ = self.handoff_probe();
+            }
+            if self.handoff.is_some() {
+                if self.deferred {
+                    self.handoff_ensure_deferred();
+                    return;
+                }
+                if !self.handoff.as_deref().unwrap().materialized {
+                    self.handoff_align_after_load();
+                    return;
+                }
+                return;
+            }
+            if self.deferred {
+                // Binding failed to load: materialize nothing rather
+                // than reinterpret the mirror through the legacy path;
+                // saves and turns block on handoff_error.
+                self.deferred = false;
+                return;
+            }
+            return;
+        }
         crate::session::ensure_items(self);
     }
 
@@ -2992,12 +4956,15 @@ impl Agent {
         self.ensure_items();
         let (token, kind) = self.credentials(false).await.map_err(|e| e.to_string())?;
         self.check_cancel().map_err(|e| e.to_string())?;
+        let saved_purpose = self.purpose;
+        self.purpose = handoff::RequestPurpose::OneShot;
         let saved_prompt = std::mem::replace(&mut self.prompt, prompt.to_string());
         let item = self.provider_user(vec![json!({"type": "input_text", "text": text})]);
         let saved_items = std::mem::replace(&mut self.items, vec![item]);
         let saved_tools = std::mem::take(&mut self.tools);
         let saved_ends = std::mem::take(&mut self.request_ends);
         let result = self.send_once(token.as_deref(), kind).await;
+        self.purpose = saved_purpose;
         self.prompt = saved_prompt;
         self.items = saved_items;
         self.tools = saved_tools;
@@ -3972,7 +5939,10 @@ impl Agent {
         );
         self.compacting = true;
         self.shared.stream.lock().unwrap().compacting = true;
+        let saved_purpose = self.purpose;
+        self.purpose = handoff::RequestPurpose::Compaction;
         let summary_result = self.summarize(&prepared, &original_cfg).await;
+        self.purpose = saved_purpose;
         self.compacting = false;
         self.shared.stream.lock().unwrap().compacting = false;
         self.cfg = saved.0;
@@ -4052,6 +6022,7 @@ impl Agent {
         }
         let old_items = original.len();
         let new_items = replacement.len();
+        self.handoff_compaction_snapshot(prepared.cut);
         self.items = replacement;
         self.request_ends = Vec::new();
         self.meta.remove("compaction_usage");
@@ -5456,7 +7427,10 @@ impl Agent {
             .map(|k| (*k, self.meta.get(*k).cloned()))
             .collect();
         let saved_context_est = self.context_est;
+        let saved_purpose = self.purpose;
+        self.purpose = handoff::RequestPurpose::Judge;
         let result = self.one_shot(judgebackend::LLM_SYSTEM, user).await;
+        self.purpose = saved_purpose;
         match saved_model {
             Some(v) => {
                 self.cfg.insert("model".into(), v);
@@ -5543,6 +7517,8 @@ impl Agent {
     }
 
     fn provider_strip_images(&mut self) -> usize {
+        let end = self.items.len();
+        self.record_strip_suppressions(StripKind::Images, 0..end);
         match self.provider {
             Provider::Responses => Responses::strip_images(&mut self.items),
             Provider::Chat => Chat::strip_images(&mut self.items),
@@ -5552,6 +7528,8 @@ impl Agent {
     }
 
     fn provider_strip_reasoning(&mut self) -> usize {
+        let end = self.items.len();
+        self.record_strip_suppressions(StripKind::Reasoning, 0..end);
         match self.provider {
             Provider::Responses => Responses::strip_reasoning(&mut self.items),
             Provider::Chat => Chat::strip_reasoning(&mut self.items),
@@ -6501,8 +8479,25 @@ impl Agent {
     }
 
     pub fn start(&mut self) -> Result<bool, String> {
-        let resumed = self.load_state()?;
+        // Recovery/alignment of a migrated session happens before the
+        // mirror is interpreted; unmigrated sessions are untouched.
+        self.handoff_probe()?;
+        let resumed = match self.load_state() {
+            Ok(resumed) => resumed,
+            Err(error) if self.handoff.is_some() => {
+                // Transcript and last-good both unreadable, but the
+                // committed record is authoritative: fall back to it
+                // instead of refusing to open.
+                self.log(&format!(
+                    "handoff: transcript mirror unreadable ({error}); using the committed projection"
+                ));
+                self.transcript_load_error = None;
+                true
+            }
+            Err(error) => return Err(error),
+        };
         self.start_common()?;
+        self.handoff_align_after_load();
         if resumed {
             self.repair_tool_pairs();
         }
@@ -6513,15 +8508,26 @@ impl Agent {
     /// hashed (the baseline external-edit detection compares against) but
     /// not parsed, and unpaired calls are not repaired, until first use.
     pub fn start_lazy(&mut self) -> Result<bool, String> {
+        self.handoff_probe()?;
         let meta = self.load_meta();
         self.start_common()?;
         let mut resumed = !meta.is_empty();
-        if self.h.join("transcript.json").exists() {
+        if self.h.join("transcript.json").exists() || self.handoff.is_some() {
             // Recovery without counters applies here too: a transcript on
             // its own is a resumed session, its spend unknown, and an
             // unloadable one (no valid last_good) fails the open instead
-            // of being overwritten as fresh.
-            crate::session::defer_transcript(self, None)?;
+            // of being overwritten as fresh. A migrated session defers
+            // from the committed projection when the mirror is missing
+            // or unreadable; the edit is classified at materialization.
+            match crate::session::defer_transcript(self, None) {
+                Ok(()) => {}
+                Err(error) if self.handoff.is_some() => {
+                    let projection =
+                        transcript_json_bytes(&self.handoff.as_deref().unwrap().projection_items);
+                    crate::session::defer_transcript(self, Some(&projection)).map_err(|_| error)?;
+                }
+                Err(error) => return Err(error),
+            }
             if self.saved_len > 0 {
                 resumed = true;
                 if !meta.contains_key("cost_usd") {
@@ -6657,6 +8663,11 @@ impl Agent {
         interactive: bool,
     ) -> AgentResult<(String, String)> {
         self.sync();
+        if let Some(error) = &self.handoff_error {
+            return Err(AgentError::Other(format!(
+                "handoff history needs recovery before the next turn: {error}"
+            )));
+        }
         if clear_cancel {
             self.reset_cancel();
         }
@@ -6833,6 +8844,29 @@ impl Agent {
                         let (items, edited_pending) = rollback.take().unwrap();
                         self.items = items;
                         self.edited_pending = edited_pending;
+                        let merge_queue = self.compaction_handoff_snapshot.is_some();
+                        self.handoff_compaction_rollback();
+                        if merge_queue {
+                            // Input queued while the summary/continuation
+                            // ran joins the restored history instead of
+                            // being stranded in the inbox.
+                            for (text, images) in self.take_pending(None) {
+                                self.gate.start_user(text.clone());
+                                let mut parts = vec![json!({"type": "input_text", "text": text})];
+                                let image_count = images.len();
+                                parts.extend(images);
+                                let item = self.provider_user(parts);
+                                self.items.push(item);
+                                self.journal(
+                                    "user",
+                                    obj(json!({"text": text, "queued": true, "images": image_count})),
+                                );
+                                self.observe(
+                                    "delivered",
+                                    json!({"text": text, "images": image_count}),
+                                );
+                            }
+                        }
                         self.context_est = Some(compaction::context_tokens(
                             &self.items,
                             &self.cfg,
@@ -6857,13 +8891,34 @@ impl Agent {
                         ));
                     }
                     let last_good = self.state_dir.join("transcript.last_good.json");
-                    if self.edited_pending && exc.rejects_transcript_edit() && last_good.is_file() {
-                        let good = read_json(&last_good, json!({"items": []}));
-                        self.items = good
-                            .get("items")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
+                    let handoff_accepted = self
+                        .handoff
+                        .as_deref()
+                        .is_some_and(|state| state.accepted_revision.is_some());
+                    if self.edited_pending
+                        && exc.rejects_transcript_edit()
+                        && (last_good.is_file() || handoff_accepted)
+                    {
+                        match self.handoff_last_good_rollback() {
+                            Some(Ok(())) => {}
+                            Some(Err(error)) => {
+                                self.handoff_fail(error.clone());
+                                return Ok((
+                                    "error".into(),
+                                    format!(
+                                        "The service rejected the edited transcript and the accepted handoff revision could not be restored: {error}"
+                                    ),
+                                ));
+                            }
+                            None => {
+                                let good = read_json(&last_good, json!({"items": []}));
+                                self.items = good
+                                    .get("items")
+                                    .and_then(Value::as_array)
+                                    .cloned()
+                                    .unwrap_or_default();
+                            }
+                        }
                         let reason = if matches!(exc.status, 400 | 422) {
                             format!("HTTP {}", exc.status)
                         } else {
@@ -6877,8 +8932,19 @@ impl Agent {
                             "transcript_revert",
                             obj(json!({"error": exc.body.chars().take(1500).collect::<String>()})),
                         );
-                        self.edited_pending = false;
+                        // Migrated with no accepted revision: the
+                        // rollback save must not mint one.
+                        let hold_pending = self
+                            .handoff
+                            .as_deref()
+                            .is_some_and(|state| state.accepted_revision.is_none());
+                        if !hold_pending {
+                            self.edited_pending = false;
+                        }
                         self.save_transcript(true);
+                        if hold_pending {
+                            self.edited_pending = false;
+                        }
                         self.save_meta();
                         continue;
                     }
@@ -6955,6 +9021,7 @@ impl Agent {
             }
             self.account(&resp);
             rollback = None; // the service accepted the continuation
+            self.compaction_handoff_snapshot = None;
             if let Some(mut checkpoint) = checkpoint {
                 if let Some(obj) = checkpoint.as_object_mut() {
                     obj.insert("tokens".into(), json!(self.meta_i64("last_context_tokens")));
@@ -11112,5 +13179,686 @@ mod tests {
         assert_eq!(stored[0].recalled, 1);
         assert_eq!(stored[0].applied, 0);
         assert_eq!(stored[0].status, "retired");
+    }
+    // ---- P1 handoff persistence wiring ---------------------------------------------------- //
+
+    fn handoff_revision(agent: &Agent) -> u64 {
+        agent.handoff.as_deref().unwrap().history.revision
+    }
+
+    fn migrated_session(tag: &str, extra_cfg: Value, items: Vec<Value>) -> (PathBuf, Agent) {
+        let (h, _work) = session(tag, extra_cfg);
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = items;
+        assert!(agent.save_transcript(true));
+        agent.save_meta();
+        assert_eq!(agent.import_handoff().unwrap(), 1);
+        (h, agent)
+    }
+
+    fn responses_user(text: &str) -> Value {
+        json!({"type": "message", "role": "user",
+               "content": [{"type": "input_text", "text": text}]})
+    }
+
+    fn responses_assistant(text: &str) -> Value {
+        json!({"type": "message", "role": "assistant",
+               "content": [{"type": "output_text", "text": text}]})
+    }
+
+    #[test]
+    fn handoff_import_append_save_restart() {
+        let items = vec![responses_user("hello"), responses_assistant("hi")];
+        let (h, mut agent) = migrated_session("handoff-import", json!({}), items.clone());
+        // Import kept the original bytes and an unknown-route origin.
+        let original = std::fs::read(h.join(".state/handoff/import-original.json")).unwrap();
+        assert_eq!(original, transcript_json_bytes(&items));
+        let state = agent.handoff.as_deref().unwrap();
+        assert_eq!(state.accepted_revision, Some(1));
+        assert!(state.history.spans[0].origin.route.is_none());
+        agent.items.push(responses_user("again"));
+        assert!(agent.save_transcript(true));
+        assert_eq!(handoff_revision(&agent), 2);
+        // Transcript keeps the public wrapped shape.
+        let raw = std::fs::read_to_string(h.join("transcript.json")).unwrap();
+        assert!(raw.starts_with("{\n \"items\": ["), "{raw}");
+        assert_eq!(transcript(&h), agent.items);
+        let mut restarted = agent_at(&h);
+        assert!(restarted.start().unwrap());
+        assert_eq!(restarted.items, agent.items);
+        let state = restarted.handoff.as_deref().unwrap();
+        assert_eq!(state.history.revision, 2);
+        assert_eq!(state.history.active_order.len(), 3);
+        assert_eq!(state.source_map.len(), 3);
+        assert_eq!(state.source_map[2][0].span_id, 2);
+        assert_eq!(
+            state.history.spans[1]
+                .origin
+                .route
+                .as_ref()
+                .map(|route| route.model.as_str()),
+            Some("fake")
+        );
+        // A no-change save mints no revision.
+        assert!(restarted.save_transcript(true));
+        assert_eq!(handoff_revision(&restarted), 2);
+    }
+
+    #[test]
+    fn handoff_anthropic_note_amend_keeps_length_and_source() {
+        let items = vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "hi"}]}),
+            json!({"role": "system", "content": "earlier note"}),
+        ];
+        let (h, mut agent) = migrated_session(
+            "handoff-note",
+            json!({"provider": "anthropic", "model": "claude-opus-6"}),
+            items,
+        );
+        agent.append_note("fresh note");
+        assert_eq!(agent.items.len(), 2, "note amended in place");
+        assert!(agent.save_transcript(true));
+        assert_eq!(handoff_revision(&agent), 2);
+        let mut restarted = agent_at(&h);
+        restarted.start().unwrap();
+        assert_eq!(restarted.items.len(), 2);
+        assert!(restarted.items[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("fresh note"));
+        let state = restarted.handoff.as_deref().unwrap();
+        // The span still holds the original; the amend is an overlay.
+        assert_eq!(
+            state.history.spans[0].items[1].as_value()["content"],
+            json!("earlier note")
+        );
+        assert!(state
+            .history
+            .overlays
+            .iter()
+            .any(|overlay| matches!(overlay, handoff::Overlay::AmendedBlock { .. })));
+    }
+
+    #[test]
+    fn handoff_repair_insert_records_middle_source() {
+        let items = vec![
+            responses_user("run it"),
+            json!({"type": "function_call", "call_id": "call_1", "name": "bash",
+                   "arguments": "{}"}),
+            responses_user("next"),
+        ];
+        let (h, mut agent) = migrated_session("handoff-repair", json!({}), items);
+        assert_eq!(agent.repair_tool_pairs(), 1);
+        assert_eq!(agent.items[2]["type"], json!("function_call_output"));
+        let mut restarted = agent_at(&h);
+        restarted.start().unwrap();
+        assert_eq!(restarted.items, agent.items);
+        let state = restarted.handoff.as_deref().unwrap();
+        assert_eq!(state.source_map.len(), 4);
+        assert_ne!(state.source_map[2][0].span_id, 1, "repair is a new span");
+        assert_eq!(state.source_map[3][0], handoff::SourceRef::new(1, 2));
+    }
+
+    #[test]
+    fn handoff_external_edit_delete_modify_and_bad_edit() {
+        let items = vec![
+            responses_user("keep"),
+            responses_user("delete me"),
+            responses_assistant("old reply"),
+        ];
+        let (h, mut agent) = migrated_session("handoff-edit", json!({}), items);
+        let edited = vec![responses_user("keep"), responses_assistant("new reply")];
+        std::fs::write(h.join("transcript.json"), transcript_json_bytes(&edited)).unwrap();
+        agent.load_transcript_if_edited("between turns");
+        assert!(agent.edited_pending);
+        assert_eq!(agent.items, edited);
+        assert!(agent.save_transcript(true));
+        assert_eq!(
+            agent.handoff.as_deref().unwrap().accepted_revision,
+            Some(1),
+            "unaccepted edit does not advance accepted"
+        );
+        let mut restarted = agent_at(&h);
+        restarted.start().unwrap();
+        assert_eq!(restarted.items, edited);
+        let state = restarted.handoff.as_deref().unwrap();
+        assert!(!state
+            .history
+            .active_order
+            .contains(&handoff::SourceRef::new(1, 1)));
+        assert!(!state
+            .history
+            .active_order
+            .contains(&handoff::SourceRef::new(1, 2)));
+
+        // A bad edit pollutes neither committed identity nor last-good.
+        let (h, mut agent) = migrated_session(
+            "handoff-bad-edit",
+            json!({}),
+            vec![responses_user("hello"), responses_assistant("hi")],
+        );
+        let committed_sha = agent.transcript_sha.clone();
+        let last_good = std::fs::read(h.join(".state/transcript.last_good.json")).unwrap();
+        std::fs::write(h.join("transcript.json"), b"{not json").unwrap();
+        agent.load_transcript_if_edited("between turns");
+        assert_eq!(agent.items.len(), 2);
+        assert_eq!(agent.transcript_sha, committed_sha);
+        assert!(agent.save_transcript(true));
+        assert_eq!(handoff_revision(&agent), 1, "bad edit mints no revision");
+        assert_eq!(transcript(&h), agent.items, "mirror restored");
+        assert_eq!(
+            std::fs::read(h.join(".state/transcript.last_good.json")).unwrap(),
+            last_good
+        );
+    }
+
+    #[test]
+    fn handoff_external_edit_keeps_append_only_tail() {
+        let (h, mut agent) = migrated_session(
+            "handoff-edit-tail",
+            json!({}),
+            vec![responses_user("one"), responses_user("two")],
+        );
+        agent.items.push(responses_assistant("unsaved tail"));
+        std::fs::write(
+            h.join("transcript.json"),
+            transcript_json_bytes(&[responses_user("two")]),
+        )
+        .unwrap();
+        agent.load_transcript_if_edited("before the call");
+        assert_eq!(agent.items.len(), 2);
+        assert_eq!(agent.items[1], responses_assistant("unsaved tail"));
+        assert!(agent.save_transcript(true));
+        let mut restarted = agent_at(&h);
+        restarted.start().unwrap();
+        assert_eq!(restarted.items, agent.items);
+    }
+
+    #[test]
+    fn handoff_strip_suppression_survives_restart() {
+        let items = vec![
+            json!({"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "look"},
+                {"type": "input_image", "image_url": "data:image/png;base64,QUJD"}]}),
+            json!({"type": "reasoning", "id": "r1", "encrypted_content": "enc"}),
+            responses_assistant("seen"),
+        ];
+        let (h, mut agent) = migrated_session("handoff-strip", json!({}), items);
+        assert_eq!(agent.provider_strip_images(), 1);
+        agent.append_note("image removed");
+        assert!(agent.save_transcript(true));
+        assert_eq!(agent.provider_strip_reasoning(), 1);
+        assert!(agent.save_transcript(true));
+        let revision = handoff_revision(&agent);
+        let mut restarted = agent_at(&h);
+        restarted.start().unwrap();
+        let text = serde_json::to_string(&restarted.items).unwrap();
+        assert!(!text.contains("input_image"), "{text}");
+        assert!(!text.contains("encrypted_content"), "{text}");
+        let state = restarted.handoff.as_deref().unwrap();
+        // Source material is intact and still active; suppression is
+        // recorded per route.
+        assert!(serde_json::to_string(&state.history.spans[0].items)
+            .unwrap()
+            .contains("input_image"));
+        assert!(state
+            .history
+            .active_order
+            .contains(&handoff::SourceRef::new(1, 1)));
+        assert_eq!(
+            state
+                .history
+                .overlays
+                .iter()
+                .filter(|overlay| matches!(overlay, handoff::Overlay::SuppressedForRoute { .. }))
+                .count(),
+            2
+        );
+        // Saving the stripped view again records nothing new.
+        assert!(restarted.save_transcript(true));
+        assert_eq!(handoff_revision(&restarted), revision);
+    }
+
+    #[tokio::test]
+    async fn handoff_compaction_replace_and_anthropic_kept_suppression() {
+        let (h, _work) = session(
+            "handoff-compact-anthropic",
+            json!({"provider": "anthropic", "max_turns": 3,
+                   "compaction": {"enabled": true, "threshold_tokens": 2000,
+                                  "keep_recent_tokens": 200}}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let tool = json!({"type": "tool_use", "id": "toolu_1", "name": "bash",
+                          "input": {"command": "true"}});
+        agent.items = vec![
+            json!({"role": "user", "content": [
+                {"type": "text", "text": format!("old user request\n{}", "x".repeat(12000))}]}),
+            json!({"role": "assistant", "content": [
+                {"type": "text", "text": format!("old progress\n{}", "y".repeat(6000))}]}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": format!("recent request\n{}", "z".repeat(1200))}]}),
+            json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "recent", "signature": "old-signature"},
+                {"type": "text", "text": "progress"},
+                tool.clone(),
+            ]}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1",
+                 "content": "output".repeat(200)}]}),
+        ];
+        assert!(agent.save_transcript(true));
+        agent.save_meta();
+        agent.import_handoff().unwrap();
+        let anthropic_say = |text: &str| {
+            json!({"status": "completed", "model": "fake", "usage": usage(),
+                   "output": [{"type": "text", "text": text}]})
+        };
+        let (_script, _seen) = scripted(
+            &mut agent,
+            vec![
+                Ok(anthropic_say("checkpoint")),
+                Ok(anthropic_say("checkpoint")),
+                Ok(anthropic_say("finished")),
+            ],
+        );
+        assert_eq!(
+            agent.run_turn(true).await.unwrap(),
+            ("replied".into(), "finished".into())
+        );
+        let text = serde_json::to_string(&agent.items).unwrap();
+        assert!(!text.contains("old-signature"), "{text}");
+        assert!(!text.contains("old user request"), "{text}");
+        let state = agent.handoff.as_deref().unwrap();
+        // Kept items keep their imported sources; the compacted prefix
+        // left the active order; kept thinking is route-suppressed.
+        assert!(state
+            .history
+            .active_order
+            .contains(&handoff::SourceRef::new(1, 3)));
+        assert!(!state
+            .history
+            .active_order
+            .contains(&handoff::SourceRef::new(1, 0)));
+        assert!(state.history.overlays.iter().any(|overlay| matches!(
+            overlay,
+            handoff::Overlay::SuppressedForRoute { source, .. }
+                if *source == handoff::SourceRef::new(1, 3)
+        )));
+        let mut restarted = agent_at(&h);
+        restarted.start().unwrap();
+        assert_eq!(restarted.items, agent.items);
+    }
+
+    #[tokio::test]
+    async fn handoff_compaction_rollback_keeps_queue() {
+        let (h, _work) = session(
+            "handoff-compact-rollback",
+            json!({"max_turns": 4,
+                   "compaction": {"enabled": true, "threshold_tokens": 2000,
+                                  "keep_recent_tokens": 200}}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = compaction_history(&agent);
+        assert!(agent.save_transcript(true));
+        agent.save_meta();
+        agent.import_handoff().unwrap();
+        let original = agent.items.clone();
+        agent.queue_message("first follow-up", vec![]);
+        let seen: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        agent.send_override = Some(Arc::new(move |agent, _token, _kind| {
+            let compacting = agent.compacting;
+            seen2.lock().unwrap().push(compacting);
+            if compacting {
+                agent.queue_message("during summary", vec![]);
+                return Ok(say("checkpoint"));
+            }
+            Err(http_error(400, "messages.1.content: invalid type"))
+        }));
+        let (status, reason) = agent.run_turn(true).await.unwrap();
+        assert_eq!(status, "error");
+        assert!(reason.contains("compacted conversation"), "{reason}");
+        let mut expected = original.clone();
+        expected.push(agent.provider_user(vec![json!({
+            "type": "input_text", "text": "first follow-up"
+        })]));
+        expected.push(agent.provider_user(vec![json!({
+            "type": "input_text", "text": "during summary"
+        })]));
+        assert_eq!(agent.items, expected);
+        assert_eq!(transcript(&h), expected);
+        let mut restarted = agent_at(&h);
+        restarted.start().unwrap();
+        assert_eq!(restarted.items, expected);
+        let state = restarted.handoff.as_deref().unwrap();
+        assert!(state
+            .history
+            .active_order
+            .contains(&handoff::SourceRef::new(1, 0)));
+    }
+
+    #[tokio::test]
+    async fn handoff_last_good_rollback_restores_accepted() {
+        let accepted_items = vec![responses_user("accepted"), responses_assistant("ok")];
+        let (h, mut agent) = migrated_session("handoff-last-good", json!({}), accepted_items);
+        let edited = vec![responses_user("edited"), responses_assistant("bad")];
+        std::fs::write(h.join("transcript.json"), transcript_json_bytes(&edited)).unwrap();
+        agent.load_transcript_if_edited("between turns");
+        agent.flush_notes();
+        assert!(agent.save_transcript(true));
+        assert_eq!(agent.handoff.as_deref().unwrap().accepted_revision, Some(1));
+        let (_script, _seen) = scripted(
+            &mut agent,
+            vec![
+                Err(http_error(400, "messages.1.content: invalid type")),
+                Ok(say("recovered")),
+            ],
+        );
+        let (status, _) = agent.run_turn(true).await.unwrap();
+        assert_eq!(status, "replied");
+        let text = serde_json::to_string(&agent.items).unwrap();
+        assert!(text.contains("accepted"), "{text}");
+        assert!(!text.contains("\"edited\""), "{text}");
+        assert!(agent.save_transcript(true));
+        let mut restarted = agent_at(&h);
+        restarted.start().unwrap();
+        let text = serde_json::to_string(&restarted.items).unwrap();
+        assert!(!text.contains("\"edited\""), "{text}");
+        let state = restarted.handoff.as_deref().unwrap();
+        assert!(state
+            .history
+            .active_order
+            .contains(&handoff::SourceRef::new(1, 0)));
+    }
+
+    #[test]
+    fn handoff_sync_revision_and_route_change() {
+        let (h, mut agent) = migrated_session(
+            "handoff-sync",
+            json!({}),
+            vec![responses_user("hello"), responses_assistant("hi")],
+        );
+        let mut other = agent_at(&h);
+        other.start().unwrap();
+        agent.items.push(responses_user("from first"));
+        assert!(agent.save_transcript(true));
+        assert!(other.sync());
+        assert_eq!(other.items, agent.items);
+        // Same-format route change: transcript bytes do not move, but
+        // the second process still picks up the new model by revision.
+        let transcript_before = std::fs::read(h.join("transcript.json")).unwrap();
+        agent.cfg.insert("model".into(), json!("fake-2"));
+        let mut config: Value =
+            serde_json::from_str(&std::fs::read_to_string(h.join("config.json")).unwrap()).unwrap();
+        config["model"] = json!("fake-2");
+        std::fs::write(h.join("config.json"), config.to_string()).unwrap();
+        assert!(agent.save_transcript(true));
+        assert_eq!(
+            std::fs::read(h.join("transcript.json")).unwrap(),
+            transcript_before
+        );
+        assert!(other.sync());
+        assert_eq!(other.cfg.get("model"), Some(&json!("fake-2")));
+        assert_eq!(other.handoff.as_deref().unwrap().route.model, "fake-2");
+        assert_eq!(other.items, agent.items);
+    }
+
+    #[test]
+    fn handoff_purpose_rejects_auxiliary_saves() {
+        let (h, mut agent) =
+            migrated_session("handoff-purpose", json!({}), vec![responses_user("hello")]);
+        let transcript_before = std::fs::read(h.join("transcript.json")).unwrap();
+        for purpose in [
+            handoff::RequestPurpose::OneShot,
+            handoff::RequestPurpose::Judge,
+            handoff::RequestPurpose::Compaction,
+        ] {
+            agent.purpose = purpose;
+            agent.items.push(responses_user("auxiliary"));
+            assert!(!agent.save_transcript(true), "{purpose:?}");
+            agent.items.pop();
+        }
+        agent.purpose = handoff::RequestPurpose::Conversation;
+        assert_eq!(handoff_revision(&agent), 1);
+        assert_eq!(
+            std::fs::read(h.join("transcript.json")).unwrap(),
+            transcript_before
+        );
+        agent.items.push(responses_user("real"));
+        assert!(agent.save_transcript(true));
+        assert_eq!(handoff_revision(&agent), 2);
+    }
+
+    #[test]
+    fn handoff_switch_api_rejected_and_unmigrated_untouched() {
+        let (_h, mut agent) =
+            migrated_session("handoff-switch", json!({}), vec![responses_user("hello")]);
+        let items_before = agent.items.clone();
+        assert!(agent.switch_api("other", "anthropic", Map::new()).is_err());
+        assert_eq!(agent.items, items_before);
+        assert_eq!(agent.provider, Provider::Responses);
+
+        let (h, _work) = session("handoff-unmigrated", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = vec![responses_user("hello")];
+        assert!(agent.save_transcript(true));
+        agent.save_meta();
+        assert!(!h.join(".state/handoff").exists());
+        let mut lazy = agent_at(&h);
+        lazy.start_lazy().unwrap();
+        lazy.ensure_items();
+        assert!(lazy.save_transcript(true));
+        assert!(!h.join(".state/handoff").exists());
+    }
+
+    #[test]
+    fn handoff_policy_bindings_from_meta() {
+        let items = vec![
+            responses_user("run"),
+            json!({"type": "function_call", "call_id": "call_1", "name": "bash",
+                   "arguments": "{}"}),
+            json!({"type": "function_call_output", "call_id": "call_1",
+                   "output": "big output"}),
+            json!({"type": "function_call", "call_id": "call_2", "name": "bash",
+                   "arguments": "{}"}),
+            json!({"type": "function_call_output", "call_id": "call_2",
+                   "output": "other output"}),
+        ];
+        let (h, mut agent) = migrated_session("handoff-bindings", json!({}), items);
+        agent.meta.insert("ccr_stored".into(), json!(["call_1"]));
+        agent.meta.insert("forgotten".into(), json!(["call_2"]));
+        assert!(agent.save_transcript(true));
+        assert_eq!(handoff_revision(&agent), 2, "bindings-only commit");
+        let mut restarted = agent_at(&h);
+        restarted.start().unwrap();
+        let bindings = &restarted
+            .handoff
+            .as_deref()
+            .unwrap()
+            .history
+            .policy_bindings;
+        assert!(bindings.iter().any(|binding| {
+            binding.policy == handoff::PolicyKind::Ccr
+                && binding.decision_id == "call_1"
+                && binding.source == handoff::SourceRef::new(1, 2)
+        }));
+        assert!(bindings.iter().any(|binding| {
+            binding.policy == handoff::PolicyKind::Forget
+                && binding.decision_id == "call_2"
+                && binding.source == handoff::SourceRef::new(1, 4)
+        }));
+    }
+
+    #[test]
+    fn handoff_rewind_truncate_save_does_not_resurrect() {
+        let items = vec![
+            responses_user("one"),
+            responses_assistant("two"),
+            responses_user("three"),
+            responses_assistant("four"),
+        ];
+        let (h, mut agent) = migrated_session("handoff-rewind", json!({}), items);
+        agent.items.truncate(2);
+        assert!(agent.save_transcript(true));
+        agent.items.push(responses_user("new branch"));
+        assert!(agent.save_transcript(true));
+        let mut restarted = agent_at(&h);
+        restarted.start().unwrap();
+        assert_eq!(restarted.items.len(), 3);
+        let text = serde_json::to_string(&restarted.items).unwrap();
+        assert!(!text.contains("three"), "{text}");
+        assert!(text.contains("new branch"), "{text}");
+    }
+
+    #[test]
+    fn handoff_fork_seeds_child_authoritative_history() {
+        let items = vec![
+            responses_user("one"),
+            responses_assistant("two"),
+            responses_user("three"),
+            responses_assistant("four"),
+        ];
+        let (h, _agent) = migrated_session("handoff-fork", json!({}), items.clone());
+        let (child, _work) = session("handoff-fork-child", json!({}));
+        std::fs::copy(h.join("config.json"), child.join("config.json")).unwrap();
+        write_transcript_json(&child.join("transcript.json"), &items[..2]).unwrap();
+        assert!(Agent::seed_fork_handoff(&h, &child, &items[..2]).unwrap());
+        // Child store holds only the kept sources; future text is absent
+        // from every file under the child's handoff store.
+        let record = handoff::FsHandoffStore::load(&child).unwrap().unwrap();
+        assert_eq!(record.history.active_order.len(), 2);
+        fn tree_text(dir: &Path, out: &mut String) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    tree_text(&path, out);
+                } else {
+                    out.push_str(&String::from_utf8_lossy(&std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut stored = String::new();
+        tree_text(&child.join(".state").join("handoff"), &mut stored);
+        assert!(!stored.contains("three"), "future material leaked to fork");
+        // Child opens as a migrated session and keeps saving through
+        // the store; the parent record is untouched.
+        let mut forked = agent_at(&child);
+        forked.start().unwrap();
+        assert_eq!(forked.items.len(), 2);
+        forked.items.push(responses_user("child branch"));
+        assert!(forked.save_transcript(true));
+        let mut restarted = agent_at(&child);
+        restarted.start().unwrap();
+        assert_eq!(restarted.items.len(), 3);
+        let parent = handoff::FsHandoffStore::load(&h).unwrap().unwrap();
+        assert_eq!(parent.revision, 1);
+        assert_eq!(parent.history.active_order.len(), 4);
+        // Items that do not match the committed history are refused.
+        let (child2, _w2) = session("handoff-fork-bad", json!({}));
+        let wrong = vec![responses_user("rewritten")];
+        assert!(Agent::seed_fork_handoff(&h, &child2, &wrong).is_err());
+        assert!(!child2.join(".state").join("handoff").exists());
+    }
+
+    #[test]
+    fn handoff_fork_unmigrated_parent_seeds_nothing() {
+        let (h, _work) = session("handoff-fork-legacy", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = vec![responses_user("one")];
+        assert!(agent.save_transcript(true));
+        let (child, _w2) = session("handoff-fork-legacy-child", json!({}));
+        assert!(!Agent::seed_fork_handoff(&h, &child, &agent.items).unwrap());
+        assert!(!child.join(".state").join("handoff").exists());
+        assert!(!h.join(".state").join("handoff").exists());
+    }
+
+    #[test]
+    fn handoff_deferred_external_and_bad_edits() {
+        let (h, _agent) = migrated_session(
+            "handoff-deferred-edit",
+            json!({}),
+            vec![responses_user("hello"), responses_assistant("hi")],
+        );
+        let mut lazy = agent_at(&h);
+        lazy.start_lazy().unwrap();
+        assert!(lazy.deferred);
+        let edited = vec![responses_user("edited offline")];
+        std::fs::write(h.join("transcript.json"), transcript_json_bytes(&edited)).unwrap();
+        lazy.ensure_items();
+        assert_eq!(lazy.items, edited);
+        assert!(lazy.edited_pending);
+        assert!(lazy.save_transcript(true));
+        let mut restarted = agent_at(&h);
+        restarted.start().unwrap();
+        assert_eq!(restarted.items, edited);
+
+        let (h, _agent) = migrated_session(
+            "handoff-deferred-bad",
+            json!({}),
+            vec![responses_user("hello"), responses_assistant("hi")],
+        );
+        let mut lazy = agent_at(&h);
+        lazy.start_lazy().unwrap();
+        std::fs::write(h.join("transcript.json"), b"garbage").unwrap();
+        lazy.ensure_items();
+        assert_eq!(lazy.items.len(), 2);
+        assert!(lazy.save_transcript(true));
+        assert_eq!(handoff_revision(&lazy), 1);
+        assert_eq!(transcript(&h), lazy.items);
+    }
+
+    #[test]
+    fn handoff_reconcile_ambiguity_fails_closed() {
+        // Amending a projection item owned by two sources.
+        let history = handoff::apply_ops(
+            &handoff::HistoryV1::new(),
+            vec![handoff::HistoryOp::AppendNative {
+                origin: handoff::Origin::unknown(),
+                items: vec![
+                    handoff::RawJson::new(json!({"role": "user", "content": "a"})),
+                    handoff::RawJson::new(json!({"role": "user", "content": "b"})),
+                ],
+            }],
+        )
+        .unwrap();
+        let origin = handoff::Origin::unknown();
+        let merged_map = vec![vec![
+            handoff::SourceRef::new(1, 0),
+            handoff::SourceRef::new(1, 1),
+        ]];
+        assert!(reconcile_view(
+            &[json!({"role": "user", "content": "ab"})],
+            &merged_map,
+            &history,
+            &[json!({"role": "user", "content": "edited"})],
+            &origin,
+        )
+        .is_err());
+        // Deleting one of two identical neighbours whose source is
+        // policy-bound: identity is unknowable.
+        let mut bound = history.clone();
+        bound.policy_bindings.push(handoff::PolicyBinding {
+            source: handoff::SourceRef::new(1, 0),
+            policy: handoff::PolicyKind::Forget,
+            decision_id: "call_1".to_string(),
+        });
+        let same = json!({"role": "user", "content": "same"});
+        let map = vec![
+            vec![handoff::SourceRef::new(1, 0)],
+            vec![handoff::SourceRef::new(1, 1)],
+        ];
+        assert!(reconcile_view(
+            &[same.clone(), same.clone()],
+            &map,
+            &bound,
+            &[same],
+            &origin,
+        )
+        .is_err());
     }
 }

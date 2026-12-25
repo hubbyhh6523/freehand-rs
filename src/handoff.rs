@@ -1,12 +1,16 @@
 //! Model-context handoff (P0): authoritative source history + per-target projection.
 //!
 //! Spec: MODEL-CONTEXT-HANDOFF-TASK (user upload, baseline f490325; line anchors
-//! re-based on 2fbec8d). P0 closes the interface only: types, a pure projector
-//! with field-level diagnostics, history operations, source/turn anchors and an
-//! explicit request purpose. Nothing here is wired into the real switch entry
-//! points yet (switch_api / control / ui are untouched); commit/recover are
-//! explicit stubs that report `NotWiredP0` instead of pretending to transact.
-//! P1 adds the persisted `.state/handoff/` commit protocol, P2 wires Web/TUI.
+//! re-based on 2fbec8d). P0 closed the interface: types, a pure projector with
+//! field-level diagnostics, history operations, source/turn anchors and an
+//! explicit request purpose. P1 (this revision) adds the persisted
+//! `.state/handoff/` commit protocol — versioned authoritative records,
+//! staging + manifest, a single atomic HEAD replace as the commit point,
+//! mirror refresh after commit, and recovery that distinguishes an
+//! unfinished transaction from an external edit. Nothing is wired into the
+//! real switch entry points yet (switch_api / control / ui are untouched);
+//! P2 wires Web/TUI. `UnwiredStore` remains for callers that must report
+//! `NotWiredP0` instead of transacting.
 //!
 //! Invariants carried by these types:
 //! - `spans` are immutable native material; `active_order` alone decides the
@@ -19,10 +23,10 @@
 //!   remapping; an unpaired call/result is blocking, never repaired by
 //!   inventing input or output.
 
-// P0: interface + fixtures only, wiring lands in P1/P2 (dead_code allowed in main.rs).
+// P1: storage layer implemented, entry-point wiring lands in P2 (dead_code allowed in main.rs).
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -658,6 +662,27 @@ pub fn apply_op(history: &HistoryV1, op: HistoryOp) -> Result<HistoryV1, String>
     Ok(next)
 }
 
+/// Apply a batch of operations as ONE revision: the ops run in order
+/// against intermediate states, but the result's revision is
+/// `base + 1` and its parent is `base`, however many ops the batch
+/// holds. An empty batch returns the history unchanged (no revision
+/// is minted for a no-op checkpoint).
+pub fn apply_ops(history: &HistoryV1, ops: Vec<HistoryOp>) -> Result<HistoryV1, String> {
+    if ops.is_empty() {
+        history.validate()?;
+        return Ok(history.clone());
+    }
+    let base = history.revision;
+    let mut next = history.clone();
+    for op in ops {
+        next = apply_op(&next, op)?;
+    }
+    next.revision = base + 1;
+    next.parent = Some(base);
+    next.validate()?;
+    Ok(next)
+}
+
 fn push_span(history: &mut HistoryV1, origin: Origin, items: Vec<RawJson>) -> Vec<SourceRef> {
     let id = history.next_span_id();
     let refs = (0..items.len()).map(|i| SourceRef::new(id, i)).collect();
@@ -848,48 +873,355 @@ pub fn plan_switch(
     })
 }
 
-/// I/O side of a switch. P0 defines the interface only: the staging /
-/// manifest / HEAD commit protocol and mirror recovery land in P1, and the
-/// stub below says so instead of simulating a transaction.
-pub trait HandoffStore {
-    fn commit(&self, session_dir: &Path, plan: &SwitchPlan) -> Result<u64, HandoffIoError>;
-    fn recover(&self, session_dir: &Path) -> Result<RecoverOutcome, HandoffIoError>;
+/// Build a fork child's authoritative history from a committed parent
+/// record, keeping the first `keep_items` items of the parent's working
+/// view (projection). Only active sources up to that boundary are copied
+/// — including zero-projection sources (e.g. omitted reasoning) that sit
+/// before it — renumbered into fresh spans holding exactly the kept
+/// items, so no future or deactivated material travels to the child and
+/// no parent span file is shared. Overlays and policy bindings on kept
+/// sources are remapped; the rest are dropped. A cut that splits one
+/// source item across kept/dropped projection items is ambiguous and
+/// refused rather than guessed. The child starts at revision 1 with no
+/// parent revision: it is an independent session, not a continuation of
+/// the parent's commit chain.
+pub fn fork_history(
+    record: &CommittedRecord,
+    keep_items: usize,
+) -> Result<(HistoryV1, Vec<Vec<SourceRef>>), String> {
+    let history = &record.history;
+    if keep_items > record.source_map.len() {
+        return Err(format!(
+            "fork keeps {keep_items} items but the committed view has {}",
+            record.source_map.len()
+        ));
+    }
+    // Active boundary: everything before the first dropped projection
+    // item's first source. A source appearing on both sides of the cut
+    // was split by projection; keeping half of it cannot be expressed.
+    let kept_active: &[SourceRef] = if keep_items == record.source_map.len() {
+        &history.active_order
+    } else if keep_items == 0 {
+        &[]
+    } else {
+        let boundary = record.source_map[keep_items]
+            .first()
+            .copied()
+            .ok_or_else(|| "fork boundary item has no source; refusing to guess".to_string())?;
+        if record.source_map[..keep_items]
+            .iter()
+            .flatten()
+            .any(|source| *source == boundary)
+        {
+            return Err(
+                "fork cut splits one source item across the boundary; refusing to guess"
+                    .to_string(),
+            );
+        }
+        let at = history
+            .active_order
+            .iter()
+            .position(|source| *source == boundary)
+            .ok_or_else(|| "fork boundary source is not in the active history".to_string())?;
+        &history.active_order[..at]
+    };
+    // Renumber kept items into fresh spans, grouping consecutive items
+    // from one original span so origins stay exact.
+    let mut spans: Vec<NativeSpan> = Vec::new();
+    let mut remap: std::collections::HashMap<SourceRef, SourceRef> =
+        std::collections::HashMap::new();
+    let mut previous: Option<SourceRef> = None;
+    for source in kept_active {
+        let span = history
+            .spans
+            .iter()
+            .find(|span| span.id == source.span_id)
+            .ok_or_else(|| format!("active source {source:?} has no span"))?;
+        let item = span
+            .items
+            .get(source.item_index)
+            .ok_or_else(|| format!("active source {source:?} is outside its span"))?;
+        let continues = previous.is_some_and(|prev| {
+            prev.span_id == source.span_id && prev.item_index + 1 == source.item_index
+        });
+        if !continues {
+            spans.push(NativeSpan {
+                id: spans.len() as SpanId + 1,
+                origin: span.origin.clone(),
+                items: Vec::new(),
+            });
+        }
+        let child_span = spans.last_mut().unwrap();
+        let child_ref = SourceRef::new(child_span.id, child_span.items.len());
+        child_span.items.push(item.clone());
+        remap.insert(*source, child_ref);
+        previous = Some(*source);
+    }
+    let active_order: Vec<SourceRef> = kept_active.iter().map(|source| remap[source]).collect();
+    let overlays = history
+        .overlays
+        .iter()
+        .filter_map(|overlay| match overlay {
+            Overlay::AmendedBlock {
+                source,
+                block_index,
+                replacement,
+            } => remap.get(source).map(|mapped| Overlay::AmendedBlock {
+                source: *mapped,
+                block_index: *block_index,
+                replacement: replacement.clone(),
+            }),
+            Overlay::Deactivated { .. } => None,
+            Overlay::SuppressedForRoute {
+                route,
+                source,
+                block_index,
+            } => remap.get(source).map(|mapped| Overlay::SuppressedForRoute {
+                route: route.clone(),
+                source: *mapped,
+                block_index: *block_index,
+            }),
+        })
+        .collect();
+    let policy_bindings = history
+        .policy_bindings
+        .iter()
+        .filter_map(|binding| {
+            remap.get(&binding.source).map(|mapped| PolicyBinding {
+                source: *mapped,
+                policy: binding.policy,
+                decision_id: binding.decision_id.clone(),
+            })
+        })
+        .collect();
+    let source_map = record.source_map[..keep_items]
+        .iter()
+        .map(|entry| {
+            entry
+                .iter()
+                .map(|source| {
+                    remap.get(source).copied().ok_or_else(|| {
+                        format!("kept projection item source {source:?} is not active")
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let child = HistoryV1 {
+        version: 1,
+        revision: 1,
+        parent: None,
+        spans,
+        active_order,
+        overlays,
+        policy_bindings,
+    };
+    child.validate()?;
+    Ok((child, source_map))
 }
 
+// ---- persisted commit protocol (P1) ----------------------------------------------------------------- //
+//
+// Layout under `<session>/.state/handoff/`:
+//   HEAD                      {"revision": n, "manifest_sha256": hex} — the
+//                             single atomic replace that is the commit point
+//   lock                      exclusive advisory lock (read+write open)
+//   spans/span-<id>.json      immutable NativeSpan payloads, written once
+//   rev-<n>/manifest.json     Manifest (digests of everything below + mirrors)
+//   rev-<n>/history.json      HistoryV1 with `spans` emptied (ids in manifest)
+//   rev-<n>/plan.json         optional SwitchPlan (P2 switch commits)
+//   rev-<n>/transcript.json   optional mirror payload, omitted when the
+//                             transcript regenerates from the projection
+//   rev-<n>/config.json       optional mirror payload, present when the
+//                             commit refreshed config.json (recovery needs
+//                             the exact bytes; a digest alone cannot
+//                             rebuild the mirror after a post-HEAD crash)
+//   staging-<unique>/         a rev-<n> under construction, renamed into place
+//
+// Mirrors live outside: `<session>/transcript.json`, `<session>/config.json`
+// and the identity fields patched into `<session>/.state/meta.json`.
+// Commit order: validate -> check base against HEAD -> record old mirror
+// digests -> write new spans -> write staging -> rename to rev-<n> ->
+// atomic HEAD replace (commit point) -> refresh mirrors -> clean staging.
+// A crash before HEAD leaves A authoritative (orphan staging/rev/span files
+// are cleaned or reused by recovery/retry); a crash after HEAD is completed
+// idempotently by `recover`. Mirror bytes matching neither the new nor the
+// old digest are an external edit and are never overwritten.
+
+/// Manifest schema this build writes and accepts. Anything else is
+/// `UnsupportedVersion` and the disk is left untouched.
+pub const MANIFEST_SCHEMA: u32 = 1;
+
+const TRANSCRIPT_MIRROR: &str = "transcript.json";
+const CONFIG_MIRROR: &str = "config.json";
+
+/// Content identity of one file. The absent file is `sha256 == ""`,
+/// `len == 0` — distinguishable from an empty file, whose sha256 is the
+/// well-known empty-input digest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDigest {
+    pub sha256: String,
+    pub len: u64,
+}
+
+impl FileDigest {
+    pub fn of(bytes: &[u8]) -> Self {
+        use sha2::{Digest as _, Sha256};
+        Self {
+            sha256: crate::osutil::hex_lower(&Sha256::digest(bytes)),
+            len: bytes.len() as u64,
+        }
+    }
+
+    pub fn absent() -> Self {
+        Self {
+            sha256: String::new(),
+            len: 0,
+        }
+    }
+
+    pub fn is_absent(&self) -> bool {
+        self.sha256.is_empty()
+    }
+}
+
+/// The compatibility mirrors a commit publishes after the HEAD commit point.
 #[derive(Clone, Debug, PartialEq)]
+pub struct MirrorSet {
+    /// Exact `{"items": [...]}` bytes for `<session>/transcript.json`. When
+    /// the parsed items equal the projection of the committed history on
+    /// the committed route, no payload is stored and the mirror is the
+    /// regenerated bytes (so a merely reformatted caller copy is normalized
+    /// to the regenerated form and the digest records that form).
+    pub transcript: Vec<u8>,
+    /// `Some(bytes)` refreshes `<session>/config.json` to exactly these
+    /// bytes; `None` leaves the file alone and records its current digest
+    /// as the expected mirror, so a later change reads as an external edit.
+    pub config: Option<Vec<u8>>,
+    /// Identity fields merged into `.state/meta.json` (e.g. transcript_sha,
+    /// edit_pending, accepted_revision). Must be a JSON object; other meta
+    /// fields (counters) are preserved.
+    pub meta_identity: Value,
+}
+
+/// One revision commit. `base_revision: None` is the first import and
+/// requires that no HEAD exists; `Some(n)` requires HEAD at `n` and a
+/// history with `revision > n`, `parent == Some(n)` (merging several
+/// history ops into one revision is the caller's job). `plan` is stored
+/// beside the manifest for the P2 switch path; it does not drive P1.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommitRequest {
+    pub history: HistoryV1,
+    pub base_revision: Option<u64>,
+    pub route: RouteKey,
+    pub accepted_revision: Option<u64>,
+    pub mirrors: MirrorSet,
+    pub plan: Option<SwitchPlan>,
+    /// Source map of the working view the transcript mirror carries:
+    /// `source_map[i]` lists the source items transcript item `i` came
+    /// from. Stored in the manifest and handed back on load, so a
+    /// restart reconciles against the exact mapping the last save
+    /// committed instead of re-deriving it from item equality.
+    pub source_map: Vec<Vec<SourceRef>>,
+}
+
+/// Per-revision manifest: the recovery contract. `mirrors` are the digests
+/// the mirror files must have once the transaction completes,
+/// `old_mirrors` the digests observed just before commit (a mirror still at
+/// its old digest means the post-HEAD refresh did not finish; anything else
+/// is an external edit). `files` digests every payload in the rev directory
+/// and every referenced span (`spans/span-<id>.json` keys).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub schema: u32,
+    pub revision: u64,
+    pub parent: Option<u64>,
+    pub base_revision: Option<u64>,
+    pub route: RouteKey,
+    pub accepted_revision: Option<u64>,
+    pub span_ids: Vec<SpanId>,
+    pub mirrors: BTreeMap<String, FileDigest>,
+    pub old_mirrors: BTreeMap<String, FileDigest>,
+    pub files: BTreeMap<String, FileDigest>,
+    pub meta_identity: Value,
+    pub transcript_regenerable: bool,
+    pub created_unix: u64,
+    /// Working-view source map committed with this revision (see
+    /// `CommitRequest::source_map`). Defaulted so manifests written
+    /// before the field existed still parse.
+    #[serde(default)]
+    pub source_map: Vec<Vec<SourceRef>>,
+}
+
+/// A committed revision reassembled from disk (spans joined back into the
+/// history, transcript payload or regenerated bytes resolved).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommittedRecord {
+    pub revision: u64,
+    pub history: HistoryV1,
+    pub route: RouteKey,
+    pub accepted_revision: Option<u64>,
+    /// Final mirror bytes for transcript.json (payload, or regenerated from
+    /// the projection when `manifest.transcript_regenerable`).
+    pub transcript: Vec<u8>,
+    /// Config mirror payload when the commit refreshed config.json; `None`
+    /// when the commit left config alone (only its digest is recorded).
+    pub config_payload: Option<Vec<u8>>,
+    pub plan: Option<SwitchPlan>,
+    /// The manifest's working-view source map, lifted out for callers.
+    pub source_map: Vec<Vec<SourceRef>>,
+    pub manifest: Manifest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecoverOutcome {
-    /// No committed handoff record; the session stays on its current route.
+    /// No committed handoff record; the session is unmigrated and recovery
+    /// created nothing (orphan staging from a crashed first import may have
+    /// been cleaned).
     NoRecord,
-    /// A committed revision whose mirrors are consistent.
+    /// HEAD revision whose mirrors already match the manifest.
     Consistent { revision: u64 },
-    /// Committed but mirrors incomplete: block the next turn until recovery
-    /// finishes; never report this as "switched back".
-    CommittedPendingRecovery { revision: u64 },
+    /// HEAD revision whose unfinished mirror refresh recovery completed.
+    /// Until this returns, the session must not run a turn on either route:
+    /// it is committed to the new revision, never "switched back".
+    Repaired { revision: u64 },
 }
 
 #[derive(Debug)]
 pub enum HandoffIoError {
-    /// P0 placeholder: persistence is not wired yet.
-    NotWiredP0,
     Io(String),
     RevisionConflict {
         expected: u64,
         found: u64,
     },
+    /// Committed data failed parsing or digest verification. The disk is
+    /// left exactly as found for diagnosis.
+    Corrupt(String),
+    UnsupportedVersion(u32),
+    /// A mirror file matches neither the committed nor the pre-commit
+    /// digest: someone else edited it. It is not overwritten.
+    ExternalEdit(String),
+    Locked,
+    /// Persistence deliberately not wired (UnwiredStore).
+    NotWiredP0,
 }
 
 impl std::fmt::Display for HandoffIoError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Io(e) => write!(f, "handoff io error: {e}"),
+            Self::RevisionConflict { expected, found } => {
+                write!(f, "revision conflict: expected {expected}, found {found}")
+            }
+            Self::Corrupt(e) => write!(f, "handoff record corrupt: {e}"),
+            Self::UnsupportedVersion(v) => write!(f, "unsupported handoff schema version {v}"),
+            Self::ExternalEdit(e) => write!(f, "external edit detected: {e}"),
+            Self::Locked => write!(f, "handoff store is locked by another process"),
             Self::NotWiredP0 => {
                 write!(
                     f,
                     "handoff persistence is not wired yet (P0 interface only)"
                 )
-            }
-            Self::Io(e) => write!(f, "handoff io error: {e}"),
-            Self::RevisionConflict { expected, found } => {
-                write!(f, "revision conflict: expected {expected}, found {found}")
             }
         }
     }
@@ -897,15 +1229,1087 @@ impl std::fmt::Display for HandoffIoError {
 
 impl std::error::Error for HandoffIoError {}
 
-/// The P0 store: every operation reports `NotWiredP0`.
+impl From<std::io::Error> for HandoffIoError {
+    fn from(err: std::io::Error) -> Self {
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            Self::Locked
+        } else {
+            Self::Io(err.to_string())
+        }
+    }
+}
+
+type HResult<T> = Result<T, HandoffIoError>;
+
+fn io_ctx<T>(result: std::io::Result<T>, context: &str) -> HResult<T> {
+    result.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            HandoffIoError::Locked
+        } else {
+            HandoffIoError::Io(format!("{context}: {e}"))
+        }
+    })
+}
+
+fn corrupt<T>(message: impl Into<String>) -> HResult<T> {
+    Err(HandoffIoError::Corrupt(message.into()))
+}
+
+/// The storage interface P2 wires into the switch/save paths.
+pub trait HandoffStore {
+    fn is_migrated(&self, session_dir: &Path) -> bool;
+    /// Read-only assembly of the committed record (digests verified).
+    /// Mirrors are not refreshed and nothing is cleaned; mirror divergence
+    /// still returns the record — the caller decides to `recover`.
+    fn load(&self, session_dir: &Path) -> HResult<Option<CommittedRecord>>;
+    /// Commit one revision; returns its revision. An error whose message
+    /// starts with `committed:` means HEAD already moved and only the
+    /// mirror refresh failed — run `recover`, do not retry as if uncommitted.
+    fn commit(&self, session_dir: &Path, request: &CommitRequest) -> HResult<u64>;
+    fn recover(&self, session_dir: &Path) -> HResult<RecoverOutcome>;
+}
+
+/// The P0 store: every operation reports `NotWiredP0` (is_migrated still
+/// answers the read-only HEAD-existence fact).
 pub struct UnwiredStore;
 
 impl HandoffStore for UnwiredStore {
-    fn commit(&self, _session_dir: &Path, _plan: &SwitchPlan) -> Result<u64, HandoffIoError> {
+    fn is_migrated(&self, session_dir: &Path) -> bool {
+        FsHandoffStore::is_migrated(session_dir)
+    }
+    fn load(&self, _session_dir: &Path) -> HResult<Option<CommittedRecord>> {
         Err(HandoffIoError::NotWiredP0)
     }
-    fn recover(&self, _session_dir: &Path) -> Result<RecoverOutcome, HandoffIoError> {
+    fn commit(&self, _session_dir: &Path, _request: &CommitRequest) -> HResult<u64> {
         Err(HandoffIoError::NotWiredP0)
+    }
+    fn recover(&self, _session_dir: &Path) -> HResult<RecoverOutcome> {
+        Err(HandoffIoError::NotWiredP0)
+    }
+}
+
+/// Crash-injection points for tests: hitting one returns an `Io` error
+/// simulating process death at that exact step, leaving disk state behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)] // variant names are the spec's crash points
+pub(crate) enum FailPoint {
+    AfterStaging,
+    AfterRevRename,
+    AfterHead,
+    AfterTranscriptMirror,
+    AfterConfigMirror,
+}
+
+/// Filesystem-backed store implementing the layout above. Stateless; every
+/// operation takes the session directory and serializes on the handoff lock
+/// (except the unmigrated no-op paths, which create nothing).
+pub struct FsHandoffStore;
+
+struct Paths {
+    session: PathBuf,
+    state: PathBuf,
+    handoff: PathBuf,
+    spans: PathBuf,
+    head: PathBuf,
+    lock: PathBuf,
+    transcript: PathBuf,
+    config: PathBuf,
+    meta: PathBuf,
+}
+
+fn paths(session_dir: &Path) -> Paths {
+    let state = session_dir.join(".state");
+    let handoff = state.join("handoff");
+    Paths {
+        session: session_dir.to_path_buf(),
+        spans: handoff.join("spans"),
+        head: handoff.join("HEAD"),
+        lock: handoff.join("lock"),
+        transcript: session_dir.join(TRANSCRIPT_MIRROR),
+        config: session_dir.join(CONFIG_MIRROR),
+        meta: state.join("meta.json"),
+        state,
+        handoff,
+    }
+}
+
+impl Paths {
+    fn rev_dir(&self, revision: u64) -> PathBuf {
+        self.handoff.join(format!("rev-{revision}"))
+    }
+    fn span_path(&self, id: SpanId) -> PathBuf {
+        self.spans.join(format!("span-{id}.json"))
+    }
+}
+
+fn span_file_key(id: SpanId) -> String {
+    format!("spans/span-{id}.json")
+}
+
+struct LockGuard(std::fs::File);
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        crate::osutil::unlock_file(&self.0);
+    }
+}
+
+/// Open (creating if needed) and exclusively lock the handoff lock file.
+/// Read+write open: Windows LockFileEx requires it. Callers must not call
+/// this for an unmigrated session they mean to leave untouched.
+fn acquire_lock(paths: &Paths) -> HResult<LockGuard> {
+    let file = io_ctx(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&paths.lock),
+        "open handoff lock",
+    )?;
+    io_ctx(
+        crate::osutil::lock_file(&file, true, true),
+        "lock handoff store",
+    )?;
+    Ok(LockGuard(file))
+}
+
+fn unique_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    )
+}
+
+#[derive(Clone, Debug)]
+struct Head {
+    revision: u64,
+    manifest_sha256: String,
+}
+
+/// Read HEAD without creating anything. `Ok(None)` = unmigrated.
+fn read_head(paths: &Paths) -> HResult<Option<Head>> {
+    let bytes = match crate::osutil::read_bytes(&paths.head) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(HandoffIoError::Io(format!("read HEAD: {e}"))),
+    };
+    let value: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(e) => return corrupt(format!("HEAD is not valid JSON: {e}")),
+    };
+    let revision = value.get("revision").and_then(Value::as_u64);
+    let manifest_sha256 = value
+        .get("manifest_sha256")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    match (revision, manifest_sha256) {
+        (Some(revision), Some(sha)) => Ok(Some(Head {
+            revision,
+            manifest_sha256: sha.to_string(),
+        })),
+        _ => corrupt("HEAD lacks revision/manifest_sha256"),
+    }
+}
+
+/// Read a mirror file: `Ok(None)` when absent, error otherwise.
+fn read_optional(path: &Path) -> HResult<Option<Vec<u8>>> {
+    match crate::osutil::read_bytes(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(HandoffIoError::Io(format!("read {}: {e}", path.display()))),
+    }
+}
+
+fn digest_of_optional(bytes: &Option<Vec<u8>>) -> FileDigest {
+    bytes
+        .as_deref()
+        .map(FileDigest::of)
+        .unwrap_or_else(FileDigest::absent)
+}
+
+/// Read a file a committed manifest references and verify its digest.
+/// A missing or mismatching payload is corruption, not an IO hiccup.
+fn read_committed_file(path: &Path, expected: &FileDigest, label: &str) -> HResult<Vec<u8>> {
+    let bytes = match crate::osutil::read_bytes(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return corrupt(format!("committed file {label} is missing"));
+        }
+        Err(e) => return Err(HandoffIoError::Io(format!("read {label}: {e}"))),
+    };
+    if FileDigest::of(&bytes) != *expected {
+        return corrupt(format!("committed file {label} digest mismatch"));
+    }
+    Ok(bytes)
+}
+
+/// Parse and verify the manifest HEAD points at. Schema is checked before
+/// the digest so a newer-format record reports UnsupportedVersion (and is
+/// retained) instead of generic corruption.
+fn read_manifest(paths: &Paths, head: &Head) -> HResult<Manifest> {
+    read_manifest_at(paths, head.revision, Some(&head.manifest_sha256))
+}
+
+/// `expected_sha` is HEAD's manifest digest for the head revision; a
+/// historical revision (`load_revision`) has no HEAD digest to check
+/// against, so its manifest is verified structurally and through the
+/// payload digests it records instead.
+fn read_manifest_at(paths: &Paths, revision: u64, expected_sha: Option<&str>) -> HResult<Manifest> {
+    let path = paths.rev_dir(revision).join("manifest.json");
+    let bytes = match crate::osutil::read_bytes(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return corrupt(format!("manifest for revision {} is missing", revision));
+        }
+        Err(e) => return Err(HandoffIoError::Io(format!("read manifest: {e}"))),
+    };
+    let value: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(e) => return corrupt(format!("manifest is not valid JSON: {e}")),
+    };
+    let schema = value.get("schema").and_then(Value::as_u64);
+    match schema {
+        Some(s) if s == MANIFEST_SCHEMA as u64 => {}
+        Some(s) => {
+            return Err(HandoffIoError::UnsupportedVersion(
+                s.min(u32::MAX as u64) as u32
+            ));
+        }
+        None => return corrupt("manifest schema missing"),
+    }
+    if let Some(expected) = expected_sha {
+        if FileDigest::of(&bytes).sha256 != expected {
+            return corrupt("manifest digest does not match HEAD");
+        }
+    }
+    let manifest: Manifest = match serde_json::from_value(value) {
+        Ok(manifest) => manifest,
+        Err(e) => return corrupt(format!("manifest does not parse: {e}")),
+    };
+    if manifest.revision != revision {
+        return corrupt(format!(
+            "manifest revision {} != requested revision {}",
+            manifest.revision, revision
+        ));
+    }
+    Ok(manifest)
+}
+
+/// Structural checks on a manifest beyond its digest (which only proves
+/// HEAD and manifest agree, not that the manifest is self-consistent).
+fn validate_manifest(manifest: &Manifest) -> HResult<()> {
+    if let Err(e) = manifest.route.validate() {
+        return corrupt(format!("manifest route invalid: {e}"));
+    }
+    if !manifest.meta_identity.is_object() {
+        return corrupt("manifest meta_identity is not an object");
+    }
+    if let Some(base) = manifest.base_revision {
+        if manifest.parent != Some(base) || manifest.revision <= base {
+            return corrupt("manifest base_revision/parent/revision inconsistent");
+        }
+    }
+    if let Some(accepted) = manifest.accepted_revision {
+        if accepted > manifest.revision {
+            return corrupt("manifest accepted_revision beyond revision");
+        }
+    }
+    let mut ids = HashSet::new();
+    for id in &manifest.span_ids {
+        if !ids.insert(*id) {
+            return corrupt(format!("manifest repeats span id {id}"));
+        }
+    }
+    for map_name in ["mirrors", "old_mirrors"] {
+        let map = if map_name == "mirrors" {
+            &manifest.mirrors
+        } else {
+            &manifest.old_mirrors
+        };
+        if map.len() != 2
+            || !map.contains_key(TRANSCRIPT_MIRROR)
+            || !map.contains_key(CONFIG_MIRROR)
+        {
+            return corrupt(format!("manifest {map_name} must hold transcript+config"));
+        }
+    }
+    if manifest.mirrors[TRANSCRIPT_MIRROR].is_absent() {
+        return corrupt("manifest transcript mirror is absent");
+    }
+    // files: exactly history + referenced spans + the payloads the flags imply.
+    let mut allowed: HashSet<String> = manifest
+        .span_ids
+        .iter()
+        .map(|id| span_file_key(*id))
+        .collect();
+    allowed.insert("history.json".to_string());
+    allowed.insert("plan.json".to_string());
+    allowed.insert(TRANSCRIPT_MIRROR.to_string());
+    allowed.insert(CONFIG_MIRROR.to_string());
+    for key in manifest.files.keys() {
+        if !allowed.contains(key) {
+            return corrupt(format!("manifest files holds unknown entry {key}"));
+        }
+    }
+    if !manifest.files.contains_key("history.json") {
+        return corrupt("manifest files lacks history.json");
+    }
+    for id in &manifest.span_ids {
+        if !manifest.files.contains_key(&span_file_key(*id)) {
+            return corrupt(format!("manifest files lacks span {id} digest"));
+        }
+    }
+    let has_transcript_payload = manifest.files.contains_key(TRANSCRIPT_MIRROR);
+    if manifest.transcript_regenerable == has_transcript_payload {
+        return corrupt("transcript payload presence contradicts transcript_regenerable");
+    }
+    // A config mirror that changed must carry its payload, or recovery
+    // could never rebuild it.
+    if manifest.mirrors[CONFIG_MIRROR] != manifest.old_mirrors[CONFIG_MIRROR]
+        && !manifest.files.contains_key(CONFIG_MIRROR)
+    {
+        return corrupt("config mirror changed without a stored payload");
+    }
+    Ok(())
+}
+
+/// Assemble the committed record HEAD points at, verifying every digest.
+/// Caller holds the lock.
+fn read_committed(paths: &Paths, head: &Head) -> HResult<CommittedRecord> {
+    let manifest = read_manifest(paths, head)?;
+    read_committed_manifest(paths, manifest)
+}
+
+/// Assemble one historical revision's record from its manifest,
+/// verifying every payload digest the manifest records. Caller holds
+/// the lock.
+fn read_committed_manifest(paths: &Paths, manifest: Manifest) -> HResult<CommittedRecord> {
+    validate_manifest(&manifest)?;
+    let rev_dir = paths.rev_dir(manifest.revision);
+
+    let history_bytes = read_committed_file(
+        &rev_dir.join("history.json"),
+        &manifest.files["history.json"],
+        "history.json",
+    )?;
+    let mut history: HistoryV1 = match serde_json::from_slice(&history_bytes) {
+        Ok(history) => history,
+        Err(e) => return corrupt(format!("history.json does not parse: {e}")),
+    };
+    if history.version != 1 {
+        return Err(HandoffIoError::UnsupportedVersion(history.version));
+    }
+    if !history.spans.is_empty() {
+        return corrupt("history.json must store spans separately (spans not empty)");
+    }
+    if history.revision != manifest.revision || history.parent != manifest.parent {
+        return corrupt("history.json revision/parent disagree with manifest");
+    }
+    let mut spans = Vec::with_capacity(manifest.span_ids.len());
+    for id in &manifest.span_ids {
+        let key = span_file_key(*id);
+        let bytes = read_committed_file(&paths.span_path(*id), &manifest.files[&key], &key)?;
+        let span: NativeSpan = match serde_json::from_slice(&bytes) {
+            Ok(span) => span,
+            Err(e) => return corrupt(format!("{key} does not parse: {e}")),
+        };
+        if span.id != *id {
+            return corrupt(format!("{key} holds span id {}", span.id));
+        }
+        spans.push(span);
+    }
+    history.spans = spans;
+    if let Err(e) = history.validate() {
+        return corrupt(format!("committed history invalid: {e}"));
+    }
+
+    let plan = match manifest.files.get("plan.json") {
+        Some(digest) => {
+            let bytes = read_committed_file(&rev_dir.join("plan.json"), digest, "plan.json")?;
+            match serde_json::from_slice::<SwitchPlan>(&bytes) {
+                Ok(plan) => Some(plan),
+                Err(e) => return corrupt(format!("plan.json does not parse: {e}")),
+            }
+        }
+        None => None,
+    };
+
+    let transcript = if manifest.transcript_regenerable {
+        let projection = project(
+            &history,
+            &manifest.route,
+            &ProjectionOptions {
+                proven_private_replay: vec![manifest.route.clone()],
+                target_supports_images: true,
+            },
+        );
+        let bytes = crate::agent::transcript_json_bytes(&projection.items);
+        if FileDigest::of(&bytes) != manifest.mirrors[TRANSCRIPT_MIRROR] {
+            return corrupt("regenerated transcript digest mismatch");
+        }
+        bytes
+    } else {
+        let bytes = read_committed_file(
+            &rev_dir.join(TRANSCRIPT_MIRROR),
+            &manifest.files[TRANSCRIPT_MIRROR],
+            TRANSCRIPT_MIRROR,
+        )?;
+        if FileDigest::of(&bytes) != manifest.mirrors[TRANSCRIPT_MIRROR] {
+            return corrupt("transcript payload digest != mirror digest");
+        }
+        bytes
+    };
+
+    let config_payload = match manifest.files.get(CONFIG_MIRROR) {
+        Some(digest) => {
+            let bytes = read_committed_file(&rev_dir.join(CONFIG_MIRROR), digest, CONFIG_MIRROR)?;
+            if FileDigest::of(&bytes) != manifest.mirrors[CONFIG_MIRROR] {
+                return corrupt("config payload digest != mirror digest");
+            }
+            Some(bytes)
+        }
+        None => None,
+    };
+
+    Ok(CommittedRecord {
+        revision: manifest.revision,
+        route: manifest.route.clone(),
+        accepted_revision: manifest.accepted_revision,
+        history,
+        transcript,
+        config_payload,
+        plan,
+        source_map: manifest.source_map.clone(),
+        manifest,
+    })
+}
+
+/// Merge identity fields into `.state/meta.json`, preserving other fields.
+/// A missing/corrupt/non-object meta is rebuilt from the identity alone
+/// (meta counters are best-effort state; the identity is authoritative).
+/// Returns whether the file was rewritten. Serialization is serde pretty
+/// JSON — semantically identical to the existing writer, formatting may
+/// differ on the patch that changes identity fields.
+fn patch_meta(paths: &Paths, identity: &Value) -> HResult<bool> {
+    let existing = read_optional(&paths.meta)?;
+    // Only a valid existing object can be left as-is; a missing, corrupt or
+    // non-object meta is rebuilt from the identity fields.
+    let (mut object, existing_valid) = match &existing {
+        Some(bytes) => match serde_json::from_slice::<Value>(bytes) {
+            Ok(Value::Object(map)) => (map, true),
+            _ => (Map::new(), false),
+        },
+        None => (Map::new(), false),
+    };
+    let before = Value::Object(object.clone());
+    if let Value::Object(fields) = identity {
+        for (key, value) in fields {
+            object.insert(key.clone(), value.clone());
+        }
+    }
+    let after = Value::Object(object);
+    if existing_valid && before == after {
+        return Ok(false);
+    }
+    let mut bytes = serde_json::to_vec_pretty(&after)
+        .map_err(|e| HandoffIoError::Io(format!("serialize meta: {e}")))?;
+    bytes.push(b'\n');
+    io_ctx(
+        crate::osutil::write_atomic_durable(&paths.meta, &bytes),
+        "write meta.json",
+    )?;
+    Ok(true)
+}
+
+/// Remove crash residue from the handoff directory: staging directories,
+/// rev directories beyond `keep_revision` (all of them when None — no HEAD
+/// references any), and durable-write temp files. Caller holds the lock.
+fn cleanup_orphans(paths: &Paths, keep_revision: Option<u64>) -> HResult<()> {
+    let entries = match std::fs::read_dir(&paths.handoff) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(HandoffIoError::Io(format!("list handoff dir: {e}"))),
+    };
+    let mut removed = false;
+    for entry in entries {
+        let entry = io_ctx(entry, "list handoff dir")?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let drop_it = if is_dir && name.starts_with("staging-") {
+            true
+        } else if is_dir {
+            match name
+                .strip_prefix("rev-")
+                .and_then(|n| n.parse::<u64>().ok())
+            {
+                Some(revision) => keep_revision.is_none_or(|keep| revision > keep),
+                None => false,
+            }
+        } else {
+            name.starts_with('.') && name.contains(".tmp-")
+        };
+        if drop_it {
+            if is_dir {
+                io_ctx(std::fs::remove_dir_all(&path), "remove orphan handoff dir")?;
+            } else {
+                io_ctx(std::fs::remove_file(&path), "remove orphan temp file")?;
+            }
+            removed = true;
+        }
+    }
+    if removed {
+        io_ctx(crate::osutil::sync_dir(&paths.handoff), "sync handoff dir")?;
+    }
+    Ok(())
+}
+
+/// Decide the final transcript mirror bytes: regenerated (no payload) when
+/// the caller's items equal the projection, else the caller's exact bytes
+/// (stored as payload).
+fn final_transcript(request: &CommitRequest) -> (Vec<u8>, bool) {
+    let parsed_items = serde_json::from_slice::<Value>(&request.mirrors.transcript)
+        .ok()
+        .and_then(|value| match value {
+            Value::Object(mut map) => match map.remove("items") {
+                Some(Value::Array(items)) => Some(items),
+                _ => None,
+            },
+            Value::Array(items) => Some(items),
+            _ => None,
+        });
+    if let Some(items) = parsed_items {
+        let projection = project(
+            &request.history,
+            &request.route,
+            &ProjectionOptions {
+                proven_private_replay: vec![request.route.clone()],
+                target_supports_images: true,
+            },
+        );
+        if projection.items == items {
+            return (crate::agent::transcript_json_bytes(&projection.items), true);
+        }
+    }
+    (request.mirrors.transcript.clone(), false)
+}
+
+fn validate_request(request: &CommitRequest) -> HResult<()> {
+    let invalid =
+        |message: String| HandoffIoError::Io(format!("invalid commit request: {message}"));
+    request.history.validate().map_err(invalid)?;
+    request.route.validate().map_err(invalid)?;
+    if !request.mirrors.meta_identity.is_object() {
+        return Err(invalid("meta_identity must be a JSON object".to_string()));
+    }
+    if let Some(base) = request.base_revision {
+        if request.history.revision <= base || request.history.parent != Some(base) {
+            return Err(invalid(format!(
+                "history revision {} parent {:?} does not extend base {base}",
+                request.history.revision, request.history.parent
+            )));
+        }
+    }
+    if let Some(accepted) = request.accepted_revision {
+        if accepted > request.history.revision {
+            return Err(invalid(format!(
+                "accepted_revision {accepted} beyond history revision {}",
+                request.history.revision
+            )));
+        }
+    }
+    for sources in &request.source_map {
+        for source in sources {
+            if request.history.item(*source).is_none() {
+                return Err(invalid(format!(
+                    "source_map references missing item {source:?}"
+                )));
+            }
+        }
+    }
+    if let Some(plan) = &request.plan {
+        if plan.to != request.route {
+            return Err(invalid("plan target route != commit route".to_string()));
+        }
+        if let Some(base) = request.base_revision {
+            if plan.base_revision != base {
+                return Err(invalid(format!(
+                    "plan base_revision {} != commit base {base}",
+                    plan.base_revision
+                )));
+            }
+        }
+        if let Some(key) = secret_key_in(&plan.next_config) {
+            return Err(invalid(format!(
+                "plan next_config carries secret-looking key {key}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Check the request's base against the observed HEAD. Both-present
+/// mismatch is RevisionConflict; absent/present mismatch is an Io error
+/// naming the remedy (there is no found revision to report).
+fn check_base(request: &CommitRequest, head: &Option<Head>) -> HResult<()> {
+    match (request.base_revision, head) {
+        (None, None) => Ok(()),
+        (None, Some(head)) => Err(HandoffIoError::Io(format!(
+            "first import (base_revision None) but HEAD already exists at revision {}; \
+             pass base_revision Some({}) to extend it",
+            head.revision, head.revision
+        ))),
+        (Some(base), None) => Err(HandoffIoError::Io(format!(
+            "base_revision Some({base}) but no committed handoff record exists; \
+             first import must pass base_revision None"
+        ))),
+        (Some(base), Some(head)) if head.revision == base => Ok(()),
+        (Some(base), Some(head)) => Err(HandoffIoError::RevisionConflict {
+            expected: base,
+            found: head.revision,
+        }),
+    }
+}
+
+/// Refresh one mirror file after the commit point. Skips the write when the
+/// bytes already match (pure same-format switches must not rewrite the
+/// transcript). A file that changed under us to a third value is reported
+/// as a committed-state external edit for `recover` to adjudicate, never
+/// clobbered.
+fn refresh_mirror(path: &Path, final_bytes: &[u8], old_digest: &FileDigest) -> HResult<()> {
+    // Every failure here is post-commit-point, hence the `committed:` prefix.
+    let current = read_optional(path).map_err(|e| match e {
+        HandoffIoError::Io(message) => HandoffIoError::Io(format!("committed: {message}")),
+        other => other,
+    })?;
+    if current.as_deref() == Some(final_bytes) {
+        return Ok(());
+    }
+    let current_digest = digest_of_optional(&current);
+    if current_digest != *old_digest {
+        return Err(HandoffIoError::Io(format!(
+            "committed: {} changed during commit (external edit?); run recover",
+            path.display()
+        )));
+    }
+    io_ctx(
+        crate::osutil::write_atomic_durable(path, final_bytes),
+        "refresh mirror",
+    )
+    .map_err(|e| match e {
+        HandoffIoError::Io(message) => HandoffIoError::Io(format!("committed: {message}")),
+        other => other,
+    })
+}
+
+fn fail_at(fail: Option<FailPoint>, point: FailPoint, committed: bool) -> HResult<()> {
+    if fail == Some(point) {
+        let prefix = if committed { "committed: " } else { "" };
+        return Err(HandoffIoError::Io(format!(
+            "{prefix}simulated crash at {point:?}"
+        )));
+    }
+    Ok(())
+}
+
+impl FsHandoffStore {
+    pub fn is_migrated(session_dir: &Path) -> bool {
+        paths(session_dir).head.exists()
+    }
+
+    /// The revision HEAD names, read without creating or locking
+    /// anything. `None` covers both an unmigrated session (no HEAD)
+    /// and a HEAD that does not parse: callers that must tell those
+    /// apart go through `recover`/`load`, which report the corruption
+    /// instead of guessing a revision.
+    pub fn head_revision(session_dir: &Path) -> Option<u64> {
+        read_head(&paths(session_dir))
+            .ok()
+            .flatten()
+            .map(|h| h.revision)
+    }
+
+    /// Load one historical committed revision (e.g. the accepted
+    /// revision for a last-good rollback), verifying its payload
+    /// digests. `Ok(None)` when no such revision directory exists;
+    /// a present-but-corrupt record is an error, never `None`.
+    pub fn load_revision(session_dir: &Path, revision: u64) -> HResult<Option<CommittedRecord>> {
+        let paths = paths(session_dir);
+        if !paths.rev_dir(revision).join("manifest.json").exists() {
+            return Ok(None);
+        }
+        let _lock = acquire_lock(&paths)?;
+        let manifest = read_manifest_at(&paths, revision, None)?;
+        Ok(Some(read_committed_manifest(&paths, manifest)?))
+    }
+
+    pub fn load(session_dir: &Path) -> HResult<Option<CommittedRecord>> {
+        let paths = paths(session_dir);
+        if read_head(&paths)?.is_none() {
+            return Ok(None);
+        }
+        let _lock = acquire_lock(&paths)?;
+        match read_head(&paths)? {
+            None => Ok(None),
+            Some(head) => Ok(Some(read_committed(&paths, &head)?)),
+        }
+    }
+
+    pub fn commit(session_dir: &Path, request: &CommitRequest) -> HResult<u64> {
+        Self::commit_impl(session_dir, request, None)
+    }
+
+    pub(crate) fn commit_with_failpoint(
+        session_dir: &Path,
+        request: &CommitRequest,
+        fail: FailPoint,
+    ) -> HResult<u64> {
+        Self::commit_impl(session_dir, request, Some(fail))
+    }
+
+    fn commit_impl(
+        session_dir: &Path,
+        request: &CommitRequest,
+        fail: Option<FailPoint>,
+    ) -> HResult<u64> {
+        validate_request(request)?;
+        let (final_transcript, transcript_regenerable) = final_transcript(request);
+        let paths = paths(session_dir);
+
+        // Pre-check before creating anything: a conflicting or mis-based
+        // commit writes no files at all.
+        let head_before = read_head(&paths)?;
+        check_base(request, &head_before)?;
+        if head_before.is_none() {
+            // First import creates the store. Directory creation is synced
+            // so the store itself survives the crash it exists to recover.
+            io_ctx(
+                std::fs::create_dir_all(&paths.spans),
+                "create handoff store",
+            )?;
+            io_ctx(crate::osutil::sync_dir(&paths.handoff), "sync handoff dir")?;
+            io_ctx(crate::osutil::sync_dir(&paths.state), "sync state dir")?;
+            io_ctx(crate::osutil::sync_dir(&paths.session), "sync session dir")?;
+        }
+        let _lock = acquire_lock(&paths)?;
+        // Re-check under the lock; another committer may have won the race.
+        let head = read_head(&paths)?;
+        check_base(request, &head)?;
+        if let Some(head) = &head {
+            // Refuse to build on a record we cannot verify (unknown schema
+            // / tampered manifest): retain the disk, report, write nothing.
+            let _ = read_manifest(&paths, head)?;
+        }
+        io_ctx(std::fs::create_dir_all(&paths.spans), "create spans dir")?;
+
+        let old_transcript = read_optional(&paths.transcript)?;
+        let old_config = read_optional(&paths.config)?;
+        let mut old_mirrors = BTreeMap::new();
+        old_mirrors.insert(
+            TRANSCRIPT_MIRROR.to_string(),
+            digest_of_optional(&old_transcript),
+        );
+        old_mirrors.insert(CONFIG_MIRROR.to_string(), digest_of_optional(&old_config));
+        let mut mirrors = BTreeMap::new();
+        mirrors.insert(
+            TRANSCRIPT_MIRROR.to_string(),
+            FileDigest::of(&final_transcript),
+        );
+        mirrors.insert(
+            CONFIG_MIRROR.to_string(),
+            match &request.mirrors.config {
+                Some(bytes) => FileDigest::of(bytes),
+                None => old_mirrors[CONFIG_MIRROR].clone(),
+            },
+        );
+
+        // Immutable spans first (incremental: existing identical spans are
+        // not rewritten, a same-id different-content span is corruption).
+        let mut files: BTreeMap<String, FileDigest> = BTreeMap::new();
+        for span in &request.history.spans {
+            let bytes = serde_json::to_vec(span)
+                .map_err(|e| HandoffIoError::Io(format!("serialize span {}: {e}", span.id)))?;
+            let digest = FileDigest::of(&bytes);
+            files.insert(span_file_key(span.id), digest.clone());
+            let path = paths.span_path(span.id);
+            match read_optional(&path)? {
+                Some(existing) => {
+                    if FileDigest::of(&existing) != digest {
+                        return corrupt(format!(
+                            "span {} already exists with different content",
+                            span.id
+                        ));
+                    }
+                }
+                None => {
+                    io_ctx(
+                        crate::osutil::write_atomic_durable(&path, &bytes),
+                        "write span",
+                    )?;
+                }
+            }
+        }
+
+        // Staging: history (spans emptied), payloads, manifest last.
+        let mut stored_history = request.history.clone();
+        stored_history.spans = Vec::new();
+        let history_bytes = serde_json::to_vec(&stored_history)
+            .map_err(|e| HandoffIoError::Io(format!("serialize history: {e}")))?;
+        files.insert("history.json".to_string(), FileDigest::of(&history_bytes));
+        let plan_bytes = match &request.plan {
+            Some(plan) => {
+                let bytes = serde_json::to_vec(plan)
+                    .map_err(|e| HandoffIoError::Io(format!("serialize plan: {e}")))?;
+                files.insert("plan.json".to_string(), FileDigest::of(&bytes));
+                Some(bytes)
+            }
+            None => None,
+        };
+        if !transcript_regenerable {
+            files.insert(
+                TRANSCRIPT_MIRROR.to_string(),
+                FileDigest::of(&final_transcript),
+            );
+        }
+        if let Some(config) = &request.mirrors.config {
+            files.insert(CONFIG_MIRROR.to_string(), FileDigest::of(config));
+        }
+        let manifest = Manifest {
+            schema: MANIFEST_SCHEMA,
+            revision: request.history.revision,
+            parent: request.history.parent,
+            base_revision: request.base_revision,
+            route: request.route.clone(),
+            accepted_revision: request.accepted_revision,
+            span_ids: request.history.spans.iter().map(|s| s.id).collect(),
+            mirrors: mirrors.clone(),
+            old_mirrors: old_mirrors.clone(),
+            files,
+            meta_identity: request.mirrors.meta_identity.clone(),
+            transcript_regenerable,
+            source_map: request.source_map.clone(),
+            created_unix: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        };
+        let mut manifest_bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| HandoffIoError::Io(format!("serialize manifest: {e}")))?;
+        manifest_bytes.push(b'\n');
+        let manifest_sha256 = FileDigest::of(&manifest_bytes).sha256;
+
+        let staging = paths.handoff.join(format!("staging-{}", unique_suffix()));
+        io_ctx(std::fs::create_dir(&staging), "create staging dir")?;
+        let stage = |name: &str, bytes: &[u8]| -> HResult<()> {
+            io_ctx(
+                crate::osutil::write_atomic_durable(&staging.join(name), bytes),
+                "write staging file",
+            )
+        };
+        stage("history.json", &history_bytes)?;
+        if let Some(bytes) = &plan_bytes {
+            stage("plan.json", bytes)?;
+        }
+        if !transcript_regenerable {
+            stage(TRANSCRIPT_MIRROR, &final_transcript)?;
+        }
+        if let Some(config) = &request.mirrors.config {
+            stage(CONFIG_MIRROR, config)?;
+        }
+        stage("manifest.json", &manifest_bytes)?;
+        io_ctx(crate::osutil::sync_dir(&staging), "sync staging dir")?;
+        fail_at(fail, FailPoint::AfterStaging, false)?;
+
+        let rev_dir = paths.rev_dir(manifest.revision);
+        if rev_dir.exists() {
+            // A crashed earlier attempt at this revision: reuse only a
+            // byte-identical manifest, anything else is corruption (the
+            // caller recovers first, which cleans unreferenced rev dirs).
+            let existing = read_optional(&rev_dir.join("manifest.json"))?;
+            let identical = existing
+                .as_deref()
+                .is_some_and(|bytes| FileDigest::of(bytes).sha256 == manifest_sha256);
+            let _ = std::fs::remove_dir_all(&staging);
+            if !identical {
+                return corrupt(format!(
+                    "rev-{} already exists with a different manifest",
+                    manifest.revision
+                ));
+            }
+            // Identical manifest: still verify the payloads it references
+            // before HEAD is pointed at this directory (spans were already
+            // digest-checked above).
+            for (name, digest) in &manifest.files {
+                if !name.starts_with("spans/") {
+                    let _ = read_committed_file(&rev_dir.join(name), digest, name)?;
+                }
+            }
+        } else {
+            io_ctx(std::fs::rename(&staging, &rev_dir), "publish rev dir")?;
+            io_ctx(crate::osutil::sync_dir(&paths.handoff), "sync handoff dir")?;
+        }
+        fail_at(fail, FailPoint::AfterRevRename, false)?;
+
+        // Commit point: the single atomic HEAD replace.
+        let head_value = json!({
+            "revision": manifest.revision,
+            "manifest_sha256": manifest_sha256,
+        });
+        let mut head_bytes = serde_json::to_vec_pretty(&head_value)
+            .map_err(|e| HandoffIoError::Io(format!("serialize HEAD: {e}")))?;
+        head_bytes.push(b'\n');
+        io_ctx(
+            crate::osutil::write_atomic_durable(&paths.head, &head_bytes),
+            "write HEAD",
+        )?;
+        fail_at(fail, FailPoint::AfterHead, true)?;
+
+        // Mirror refresh. Failures from here are committed-state errors.
+        refresh_mirror(
+            &paths.transcript,
+            &final_transcript,
+            &old_mirrors[TRANSCRIPT_MIRROR],
+        )?;
+        fail_at(fail, FailPoint::AfterTranscriptMirror, true)?;
+        if let Some(config) = &request.mirrors.config {
+            refresh_mirror(&paths.config, config, &old_mirrors[CONFIG_MIRROR])?;
+        }
+        fail_at(fail, FailPoint::AfterConfigMirror, true)?;
+        patch_meta(&paths, &request.mirrors.meta_identity).map_err(|e| match e {
+            HandoffIoError::Io(message) => HandoffIoError::Io(format!("committed: {message}")),
+            other => other,
+        })?;
+
+        // Best-effort residue cleanup; recovery repeats it if this fails.
+        let _ = cleanup_orphans(&paths, Some(manifest.revision));
+        Ok(manifest.revision)
+    }
+
+    pub fn recover(session_dir: &Path) -> HResult<RecoverOutcome> {
+        let paths = paths(session_dir);
+        if read_head(&paths)?.is_none() {
+            // Unmigrated: create nothing. Only clean crash residue from a
+            // first import that died before HEAD, and only under the lock
+            // that import left behind — without a lock file there is no
+            // safe way to tell residue from a live committer's staging.
+            if !paths.handoff.is_dir() || !paths.lock.exists() {
+                return Ok(RecoverOutcome::NoRecord);
+            }
+            let _lock = acquire_lock(&paths)?;
+            if read_head(&paths)?.is_none() {
+                cleanup_orphans(&paths, None)?;
+                return Ok(RecoverOutcome::NoRecord);
+            }
+            // A committer finished while we waited for the lock: fall
+            // through with the lock held.
+            return Self::recover_locked(&paths);
+        }
+        let _lock = acquire_lock(&paths)?;
+        Self::recover_locked(&paths)
+    }
+
+    /// Recovery with the lock held and HEAD (re)checked inside.
+    fn recover_locked(paths: &Paths) -> HResult<RecoverOutcome> {
+        let Some(head) = read_head(paths)? else {
+            return Ok(RecoverOutcome::NoRecord);
+        };
+        let record = read_committed(paths, &head)?;
+        let manifest = &record.manifest;
+
+        // Classify both mirrors before writing anything: an external edit
+        // anywhere means no file is touched at all.
+        enum MirrorState {
+            Consistent,
+            NeedsRefresh,
+        }
+        let classify = |path: &Path, name: &str| -> HResult<MirrorState> {
+            let current = digest_of_optional(&read_optional(path)?);
+            if current == manifest.mirrors[name] {
+                Ok(MirrorState::Consistent)
+            } else if current == manifest.old_mirrors[name] {
+                Ok(MirrorState::NeedsRefresh)
+            } else {
+                Err(HandoffIoError::ExternalEdit(format!(
+                    "{} matches neither committed revision {} nor its predecessor",
+                    path.display(),
+                    manifest.revision
+                )))
+            }
+        };
+        let transcript_state = classify(&paths.transcript, TRANSCRIPT_MIRROR)?;
+        let config_state = classify(&paths.config, CONFIG_MIRROR)?;
+
+        cleanup_orphans(paths, Some(manifest.revision))?;
+
+        let mut repaired = false;
+        if matches!(transcript_state, MirrorState::NeedsRefresh) {
+            io_ctx(
+                crate::osutil::write_atomic_durable(&paths.transcript, &record.transcript),
+                "restore transcript mirror",
+            )?;
+            repaired = true;
+        }
+        if matches!(config_state, MirrorState::NeedsRefresh) {
+            match &record.config_payload {
+                Some(bytes) => {
+                    io_ctx(
+                        crate::osutil::write_atomic_durable(&paths.config, bytes),
+                        "restore config mirror",
+                    )?;
+                }
+                None if manifest.mirrors[CONFIG_MIRROR].is_absent() => {
+                    // Committed state is "no config file": remove the old one.
+                    match std::fs::remove_file(&paths.config) {
+                        Ok(()) => {
+                            io_ctx(crate::osutil::sync_dir(&paths.session), "sync session dir")?
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(HandoffIoError::Io(format!("remove config mirror: {e}")));
+                        }
+                    }
+                }
+                None => {
+                    return corrupt("config mirror needs refresh but no payload stored");
+                }
+            }
+            repaired = true;
+        }
+        if patch_meta(paths, &manifest.meta_identity)? {
+            repaired = true;
+        }
+        if repaired {
+            Ok(RecoverOutcome::Repaired {
+                revision: manifest.revision,
+            })
+        } else {
+            Ok(RecoverOutcome::Consistent {
+                revision: manifest.revision,
+            })
+        }
+    }
+}
+
+impl HandoffStore for FsHandoffStore {
+    fn is_migrated(&self, session_dir: &Path) -> bool {
+        FsHandoffStore::is_migrated(session_dir)
+    }
+    fn load(&self, session_dir: &Path) -> HResult<Option<CommittedRecord>> {
+        FsHandoffStore::load(session_dir)
+    }
+    fn commit(&self, session_dir: &Path, request: &CommitRequest) -> HResult<u64> {
+        FsHandoffStore::commit(session_dir, request)
+    }
+    fn recover(&self, session_dir: &Path) -> HResult<RecoverOutcome> {
+        FsHandoffStore::recover(session_dir)
     }
 }
 
@@ -2939,10 +4343,27 @@ mod tests {
                 .is_err()
         );
 
-        // Commit/recover are explicit P0 stubs, not fake transactions.
+        // The unwired store still reports NotWiredP0, not a fake transaction.
         let store = UnwiredStore;
+        let request = CommitRequest {
+            history: history.clone(),
+            base_revision: None,
+            route: target.clone(),
+            accepted_revision: None,
+            mirrors: MirrorSet {
+                transcript: b"{\"items\": []}\n".to_vec(),
+                config: None,
+                meta_identity: json!({}),
+            },
+            plan: Some(plan.clone()),
+            source_map: Vec::new(),
+        };
         assert!(matches!(
-            store.commit(Path::new("/tmp"), &plan),
+            store.commit(Path::new("/tmp"), &request),
+            Err(HandoffIoError::NotWiredP0)
+        ));
+        assert!(matches!(
+            store.load(Path::new("/tmp")),
             Err(HandoffIoError::NotWiredP0)
         ));
         assert!(matches!(
@@ -2988,5 +4409,813 @@ mod tests {
             .omissions
             .iter()
             .any(|o| o.severity == Severity::ProtocolOnly));
+    }
+
+    // ---- P1 storage protocol ------------------------------------------------------------ //
+
+    struct TempSession(PathBuf);
+
+    impl TempSession {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "freehand-handoff-{tag}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+        fn read(&self, rel: &str) -> Vec<u8> {
+            std::fs::read(self.0.join(rel)).unwrap()
+        }
+        fn write(&self, rel: &str, bytes: &[u8]) {
+            let path = self.0.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        fn meta(&self) -> Value {
+            serde_json::from_slice(&self.read(".state/meta.json")).unwrap()
+        }
+        fn handoff_entries(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(self.0.join(".state/handoff"))
+                .map(|entries| {
+                    entries
+                        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for TempSession {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn snapshot_tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                if path.is_dir() {
+                    out.insert(format!("{rel}/"), Vec::new());
+                    walk(base, &path, out);
+                } else {
+                    out.insert(rel, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    fn projected_transcript(history: &HistoryV1, route: &RouteKey) -> Vec<u8> {
+        let projection = project(
+            history,
+            route,
+            &ProjectionOptions {
+                proven_private_replay: vec![route.clone()],
+                target_supports_images: true,
+            },
+        );
+        assert!(!projection.has_blocking(), "{:?}", projection.omissions);
+        crate::agent::transcript_json_bytes(&projection.items)
+    }
+
+    struct Scenario {
+        history_a: HistoryV1,
+        history_b: HistoryV1,
+        route_a: RouteKey,
+        route_b: RouteKey,
+        transcript_a: Vec<u8>,
+        transcript_b: Vec<u8>,
+        config_a: Vec<u8>,
+        config_b: Vec<u8>,
+        req_a: CommitRequest,
+        req_b: CommitRequest,
+    }
+
+    fn scenario() -> Scenario {
+        let route_a = route(providers::CHAT, "model-a");
+        let route_b = route(providers::CHAT, "model-b");
+        let history_a = make_history(
+            providers::CHAT,
+            "model-a",
+            vec![
+                json!({"role": "user", "content": "hello a"}),
+                json!({"role": "assistant", "content": "hi a"}),
+            ],
+        );
+        let history_b = apply_op(
+            &history_a,
+            HistoryOp::AppendNative {
+                origin: origin(providers::CHAT, "model-b"),
+                items: vec![
+                    RawJson::new(json!({"role": "user", "content": "hello b"})),
+                    RawJson::new(json!({"role": "assistant", "content": "hi b"})),
+                ],
+            },
+        )
+        .unwrap();
+        let transcript_a = projected_transcript(&history_a, &route_a);
+        let transcript_b = projected_transcript(&history_b, &route_b);
+        let config_a = b"{\"model\": \"model-a\"}\n".to_vec();
+        let config_b = b"{\"model\": \"model-b\"}\n".to_vec();
+        let req_a = CommitRequest {
+            history: history_a.clone(),
+            base_revision: None,
+            route: route_a.clone(),
+            accepted_revision: Some(1),
+            mirrors: MirrorSet {
+                transcript: transcript_a.clone(),
+                config: Some(config_a.clone()),
+                meta_identity: json!({
+                    "transcript_sha": "sha-a", "edit_pending": false,
+                    "accepted_revision": 1
+                }),
+            },
+            plan: None,
+            source_map: vec![vec![SourceRef::new(1, 0)], vec![SourceRef::new(1, 1)]],
+        };
+        let req_b = CommitRequest {
+            history: history_b.clone(),
+            base_revision: Some(1),
+            route: route_b.clone(),
+            accepted_revision: Some(2),
+            mirrors: MirrorSet {
+                transcript: transcript_b.clone(),
+                config: Some(config_b.clone()),
+                meta_identity: json!({
+                    "transcript_sha": "sha-b", "edit_pending": false,
+                    "accepted_revision": 2
+                }),
+            },
+            plan: None,
+            source_map: vec![
+                vec![SourceRef::new(1, 0)],
+                vec![SourceRef::new(1, 1)],
+                vec![SourceRef::new(2, 0)],
+                vec![SourceRef::new(2, 1)],
+            ],
+        };
+        Scenario {
+            history_a,
+            history_b,
+            route_a,
+            route_b,
+            transcript_a,
+            transcript_b,
+            config_a,
+            config_b,
+            req_a,
+            req_b,
+        }
+    }
+
+    /// A session with pre-migration mirrors, committed at revision A.
+    fn seeded_a(tag: &str) -> (TempSession, Scenario) {
+        let session = TempSession::new(tag);
+        session.write("transcript.json", b"old transcript\n");
+        session.write("config.json", b"old config\n");
+        session.write(
+            ".state/meta.json",
+            br#"{"turns": 7, "transcript_sha": "old"}"#,
+        );
+        let sc = scenario();
+        assert_eq!(
+            FsHandoffStore::commit(session.path(), &sc.req_a).unwrap(),
+            1
+        );
+        (session, sc)
+    }
+
+    #[test]
+    fn store_first_import_commit_load_round_trip() {
+        let session = TempSession::new("round-trip");
+        session.write("transcript.json", b"old transcript\n");
+        session.write("config.json", b"old config\n");
+        session.write(
+            ".state/meta.json",
+            br#"{"turns": 7, "transcript_sha": "old"}"#,
+        );
+        let sc = scenario();
+        let mut req = sc.req_a.clone();
+        req.plan = Some(SwitchPlan {
+            from: None,
+            to: sc.route_a.clone(),
+            base_revision: 0,
+            next_config: json!({"model": "model-a"}),
+            projection: project(&sc.history_a, &sc.route_a, &opts()),
+            reset_plan: ResetPlan::default(),
+        });
+        assert!(!FsHandoffStore::is_migrated(session.path()));
+        assert_eq!(FsHandoffStore::commit(session.path(), &req).unwrap(), 1);
+        assert!(FsHandoffStore::is_migrated(session.path()));
+
+        // Mirrors refreshed, meta identity merged over preserved counters.
+        assert_eq!(session.read("transcript.json"), sc.transcript_a);
+        assert_eq!(session.read("config.json"), sc.config_a);
+        let meta = session.meta();
+        assert_eq!(meta["turns"], json!(7));
+        assert_eq!(meta["transcript_sha"], json!("sha-a"));
+        assert_eq!(meta["accepted_revision"], json!(1));
+
+        // Regenerable transcript: no payload; config payload stored; plan kept.
+        let entries = session.handoff_entries();
+        assert!(entries.contains(&"HEAD".to_string()), "{entries:?}");
+        assert!(entries.contains(&"rev-1".to_string()), "{entries:?}");
+        assert!(!session
+            .path()
+            .join(".state/handoff/rev-1/transcript.json")
+            .exists());
+        assert_eq!(
+            session.read(".state/handoff/rev-1/config.json"),
+            sc.config_a
+        );
+        assert!(session
+            .path()
+            .join(".state/handoff/rev-1/plan.json")
+            .exists());
+        assert!(session
+            .path()
+            .join(".state/handoff/spans/span-1.json")
+            .exists());
+
+        let record = FsHandoffStore::load(session.path()).unwrap().unwrap();
+        assert_eq!(record.revision, 1);
+        assert_eq!(record.history, sc.history_a);
+        assert_eq!(record.route, sc.route_a);
+        assert_eq!(record.accepted_revision, Some(1));
+        assert_eq!(record.transcript, sc.transcript_a);
+        assert_eq!(record.config_payload, Some(sc.config_a.clone()));
+        assert_eq!(record.plan, req.plan);
+        assert_eq!(record.manifest.schema, MANIFEST_SCHEMA);
+        assert_eq!(record.manifest.span_ids, vec![1]);
+        assert!(record.manifest.transcript_regenerable);
+        assert_eq!(
+            record.manifest.old_mirrors[TRANSCRIPT_MIRROR],
+            FileDigest::of(b"old transcript\n")
+        );
+        assert_eq!(
+            FsHandoffStore::recover(session.path()).unwrap(),
+            RecoverOutcome::Consistent { revision: 1 }
+        );
+        // Trait surface agrees with the inherent one.
+        assert!(FsHandoffStore.is_migrated(session.path()));
+        assert_eq!(
+            FsHandoffStore.recover(session.path()).unwrap(),
+            RecoverOutcome::Consistent { revision: 1 }
+        );
+    }
+
+    #[test]
+    fn store_second_commit_and_revision_conflict_writes_nothing() {
+        let (session, sc) = seeded_a("conflict");
+        assert_eq!(
+            FsHandoffStore::commit(session.path(), &sc.req_b).unwrap(),
+            2
+        );
+        let record = FsHandoffStore::load(session.path()).unwrap().unwrap();
+        assert_eq!(record.history, sc.history_b);
+        assert_eq!(record.route, sc.route_b);
+        assert_eq!(session.read("transcript.json"), sc.transcript_b);
+        assert_eq!(session.read("config.json"), sc.config_b);
+        assert_eq!(session.meta()["transcript_sha"], json!("sha-b"));
+        assert_eq!(session.meta()["turns"], json!(7));
+
+        let before = snapshot_tree(session.path());
+        // Stale base: conflict, zero writes.
+        assert!(matches!(
+            FsHandoffStore::commit(session.path(), &sc.req_b),
+            Err(HandoffIoError::RevisionConflict {
+                expected: 1,
+                found: 2
+            })
+        ));
+        assert_eq!(snapshot_tree(session.path()), before);
+        // First-import base on a migrated session: refused, zero writes.
+        assert!(matches!(
+            FsHandoffStore::commit(session.path(), &sc.req_a),
+            Err(HandoffIoError::Io(_))
+        ));
+        assert_eq!(snapshot_tree(session.path()), before);
+        // Base matches HEAD but history does not extend it: refused.
+        let mut wrong_parent = sc.req_b.clone();
+        wrong_parent.base_revision = Some(2);
+        assert!(matches!(
+            FsHandoffStore::commit(session.path(), &wrong_parent),
+            Err(HandoffIoError::Io(_))
+        ));
+        assert_eq!(snapshot_tree(session.path()), before);
+    }
+
+    #[test]
+    fn store_fault_injection_recovers_to_a_or_b() {
+        let points = [
+            FailPoint::AfterStaging,
+            FailPoint::AfterRevRename,
+            FailPoint::AfterHead,
+            FailPoint::AfterTranscriptMirror,
+            FailPoint::AfterConfigMirror,
+        ];
+        for point in points {
+            let (session, sc) = seeded_a("fault");
+            let err = FsHandoffStore::commit_with_failpoint(session.path(), &sc.req_b, point)
+                .unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("simulated crash"), "{point:?}: {message}");
+            let committed = matches!(
+                point,
+                FailPoint::AfterHead
+                    | FailPoint::AfterTranscriptMirror
+                    | FailPoint::AfterConfigMirror
+            );
+            assert_eq!(
+                message.contains("committed:"),
+                committed,
+                "{point:?}: {message}"
+            );
+
+            // Intermediate state is exactly A, exactly B, or the documented
+            // prefix of the mirror refresh — never a mix beyond that.
+            let entries = session.handoff_entries();
+            match point {
+                FailPoint::AfterStaging => {
+                    assert!(
+                        entries.iter().any(|n| n.starts_with("staging-")),
+                        "{entries:?}"
+                    );
+                    assert_eq!(session.read("transcript.json"), sc.transcript_a);
+                }
+                FailPoint::AfterRevRename => {
+                    assert!(entries.contains(&"rev-2".to_string()), "{entries:?}");
+                    assert_eq!(session.read("transcript.json"), sc.transcript_a);
+                    assert_eq!(session.read("config.json"), sc.config_a);
+                }
+                FailPoint::AfterHead => {
+                    assert_eq!(session.read("transcript.json"), sc.transcript_a);
+                    assert_eq!(session.read("config.json"), sc.config_a);
+                    assert_eq!(session.meta()["transcript_sha"], json!("sha-a"));
+                }
+                FailPoint::AfterTranscriptMirror => {
+                    assert_eq!(session.read("transcript.json"), sc.transcript_b);
+                    assert_eq!(session.read("config.json"), sc.config_a);
+                    assert_eq!(session.meta()["transcript_sha"], json!("sha-a"));
+                }
+                FailPoint::AfterConfigMirror => {
+                    assert_eq!(session.read("transcript.json"), sc.transcript_b);
+                    assert_eq!(session.read("config.json"), sc.config_b);
+                    assert_eq!(session.meta()["transcript_sha"], json!("sha-a"));
+                }
+            }
+            // load reports the HEAD revision regardless of mirror state.
+            let loaded = FsHandoffStore::load(session.path()).unwrap().unwrap();
+            assert_eq!(loaded.revision, if committed { 2 } else { 1 }, "{point:?}");
+
+            let outcome = FsHandoffStore::recover(session.path()).unwrap();
+            let entries = session.handoff_entries();
+            assert!(
+                !entries.iter().any(|n| n.starts_with("staging-")),
+                "{point:?}: residue {entries:?}"
+            );
+            if committed {
+                assert_eq!(
+                    outcome,
+                    RecoverOutcome::Repaired { revision: 2 },
+                    "{point:?}"
+                );
+                assert_eq!(session.read("transcript.json"), sc.transcript_b);
+                assert_eq!(session.read("config.json"), sc.config_b);
+                assert_eq!(session.meta()["transcript_sha"], json!("sha-b"));
+                assert_eq!(session.meta()["turns"], json!(7));
+                // Recovery is idempotent.
+                assert_eq!(
+                    FsHandoffStore::recover(session.path()).unwrap(),
+                    RecoverOutcome::Consistent { revision: 2 },
+                    "{point:?}"
+                );
+            } else {
+                assert_eq!(
+                    outcome,
+                    RecoverOutcome::Consistent { revision: 1 },
+                    "{point:?}"
+                );
+                assert!(
+                    !entries.contains(&"rev-2".to_string()),
+                    "{point:?}: orphan rev kept {entries:?}"
+                );
+                assert_eq!(session.read("transcript.json"), sc.transcript_a);
+                assert_eq!(session.read("config.json"), sc.config_a);
+                assert_eq!(session.meta()["transcript_sha"], json!("sha-a"));
+                // The same commit retries cleanly after recovery (orphan
+                // span files are reused, not rewritten or rejected).
+                assert_eq!(
+                    FsHandoffStore::commit(session.path(), &sc.req_b).unwrap(),
+                    2,
+                    "{point:?}"
+                );
+                assert_eq!(
+                    FsHandoffStore::recover(session.path()).unwrap(),
+                    RecoverOutcome::Consistent { revision: 2 },
+                    "{point:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn store_external_edit_transcript_not_overwritten() {
+        let (session, _sc) = seeded_a("external");
+        session.write("transcript.json", b"hand edited\n");
+        assert!(matches!(
+            FsHandoffStore::recover(session.path()),
+            Err(HandoffIoError::ExternalEdit(_))
+        ));
+        assert_eq!(session.read("transcript.json"), b"hand edited\n");
+        // load still returns the committed record for the caller to decide.
+        let record = FsHandoffStore::load(session.path()).unwrap().unwrap();
+        assert_eq!(record.revision, 1);
+    }
+
+    #[test]
+    fn store_unknown_schema_and_tampered_manifest() {
+        let (session, _sc) = seeded_a("tamper");
+        let manifest_rel = ".state/handoff/rev-1/manifest.json";
+        let original = String::from_utf8(session.read(manifest_rel)).unwrap();
+
+        let future = original.replace("\"schema\": 1", "\"schema\": 999");
+        assert_ne!(future, original);
+        session.write(manifest_rel, future.as_bytes());
+        assert!(matches!(
+            FsHandoffStore::recover(session.path()),
+            Err(HandoffIoError::UnsupportedVersion(999))
+        ));
+        assert!(matches!(
+            FsHandoffStore::load(session.path()),
+            Err(HandoffIoError::UnsupportedVersion(999))
+        ));
+        // Disk retained exactly as found.
+        assert_eq!(session.read(manifest_rel), future.as_bytes());
+
+        session.write(manifest_rel, original.as_bytes());
+        let tampered = original.replace("model-a", "model-z");
+        assert_ne!(tampered, original);
+        session.write(manifest_rel, tampered.as_bytes());
+        assert!(matches!(
+            FsHandoffStore::recover(session.path()),
+            Err(HandoffIoError::Corrupt(_))
+        ));
+        assert_eq!(session.read(manifest_rel), tampered.as_bytes());
+    }
+
+    #[test]
+    fn store_unmigrated_recover_load_create_nothing() {
+        let session = TempSession::new("unmigrated");
+        session.write("transcript.json", b"{\"items\": []}\n");
+        session.write("config.json", b"{}\n");
+        let before = snapshot_tree(session.path());
+        assert!(!FsHandoffStore::is_migrated(session.path()));
+        assert_eq!(
+            FsHandoffStore::recover(session.path()).unwrap(),
+            RecoverOutcome::NoRecord
+        );
+        assert!(FsHandoffStore::load(session.path()).unwrap().is_none());
+        assert_eq!(snapshot_tree(session.path()), before);
+        assert!(!session.path().join(".state").exists());
+
+        // Mis-based / invalid first imports also create nothing.
+        let sc = scenario();
+        assert!(matches!(
+            FsHandoffStore::commit(session.path(), &sc.req_b),
+            Err(HandoffIoError::Io(_))
+        ));
+        let mut bad_identity = sc.req_a.clone();
+        bad_identity.mirrors.meta_identity = json!(["not", "an", "object"]);
+        assert!(matches!(
+            FsHandoffStore::commit(session.path(), &bad_identity),
+            Err(HandoffIoError::Io(_))
+        ));
+        assert_eq!(snapshot_tree(session.path()), before);
+    }
+
+    #[test]
+    fn store_first_import_crash_before_head_cleans_residue() {
+        let session = TempSession::new("first-crash");
+        session.write("transcript.json", b"old transcript\n");
+        session.write("config.json", b"old config\n");
+        let sc = scenario();
+        let err = FsHandoffStore::commit_with_failpoint(
+            session.path(),
+            &sc.req_a,
+            FailPoint::AfterStaging,
+        )
+        .unwrap_err();
+        assert!(!err.to_string().contains("committed:"), "{err}");
+        assert!(!FsHandoffStore::is_migrated(session.path()));
+        assert!(session
+            .handoff_entries()
+            .iter()
+            .any(|n| n.starts_with("staging-")));
+
+        assert_eq!(
+            FsHandoffStore::recover(session.path()).unwrap(),
+            RecoverOutcome::NoRecord
+        );
+        let entries = session.handoff_entries();
+        assert!(
+            !entries
+                .iter()
+                .any(|n| n.starts_with("staging-") || n.starts_with("rev-")),
+            "{entries:?}"
+        );
+        // Mirrors untouched: still the pre-migration session.
+        assert_eq!(session.read("transcript.json"), b"old transcript\n");
+        assert_eq!(session.read("config.json"), b"old config\n");
+        // And the import can be retried.
+        assert_eq!(
+            FsHandoffStore::commit(session.path(), &sc.req_a).unwrap(),
+            1
+        );
+        assert_eq!(session.read("transcript.json"), sc.transcript_a);
+    }
+
+    #[test]
+    fn store_transcript_payload_when_not_regenerable() {
+        let (session, sc) = seeded_a("payload");
+        // Caller transcript carries an explicit edit the projection does not
+        // reproduce: exact bytes are stored as payload and mirrored.
+        let edited_items = vec![
+            json!({"role": "user", "content": "hello b (edited)"}),
+            json!({"role": "assistant", "content": "hi b"}),
+        ];
+        let edited = crate::agent::transcript_json_bytes(&edited_items);
+        let mut req_b = sc.req_b.clone();
+        req_b.mirrors.transcript = edited.clone();
+        let err =
+            FsHandoffStore::commit_with_failpoint(session.path(), &req_b, FailPoint::AfterHead)
+                .unwrap_err();
+        assert!(err.to_string().contains("committed:"), "{err}");
+        assert_eq!(session.read(".state/handoff/rev-2/transcript.json"), edited);
+        let record = FsHandoffStore::load(session.path()).unwrap().unwrap();
+        assert!(!record.manifest.transcript_regenerable);
+        assert_eq!(record.transcript, edited);
+        assert_eq!(
+            FsHandoffStore::recover(session.path()).unwrap(),
+            RecoverOutcome::Repaired { revision: 2 }
+        );
+        assert_eq!(session.read("transcript.json"), edited);
+        assert_eq!(session.read("config.json"), sc.config_b);
+    }
+
+    #[test]
+    fn store_regenerable_transcript_normalizes_and_regenerates() {
+        let session = TempSession::new("regenerable");
+        let sc = scenario();
+        // Same items, compact formatting: regenerable, mirror normalized to
+        // the regenerated bytes and the digest records those bytes.
+        let items = vec![
+            json!({"role": "user", "content": "hello a"}),
+            json!({"role": "assistant", "content": "hi a"}),
+        ];
+        let compact = serde_json::to_vec(&json!({"items": items})).unwrap();
+        assert_ne!(compact, sc.transcript_a);
+        let mut req = sc.req_a.clone();
+        req.mirrors.transcript = compact;
+        req.mirrors.config = None;
+        assert_eq!(FsHandoffStore::commit(session.path(), &req).unwrap(), 1);
+        assert_eq!(session.read("transcript.json"), sc.transcript_a);
+        assert!(!session
+            .path()
+            .join(".state/handoff/rev-1/transcript.json")
+            .exists());
+        let record = FsHandoffStore::load(session.path()).unwrap().unwrap();
+        assert!(record.manifest.transcript_regenerable);
+        assert_eq!(record.transcript, sc.transcript_a);
+        assert_eq!(
+            record.manifest.mirrors[TRANSCRIPT_MIRROR],
+            FileDigest::of(&sc.transcript_a)
+        );
+        // Config was absent and left alone: absent mirror, no payload.
+        assert!(record.manifest.mirrors[CONFIG_MIRROR].is_absent());
+        assert_eq!(record.config_payload, None);
+
+        // Mirror lost while old state was also absent: indistinguishable
+        // from an unfinished refresh, so recovery regenerates it.
+        std::fs::remove_file(session.path().join("transcript.json")).unwrap();
+        assert_eq!(
+            FsHandoffStore::recover(session.path()).unwrap(),
+            RecoverOutcome::Repaired { revision: 1 }
+        );
+        assert_eq!(session.read("transcript.json"), sc.transcript_a);
+        assert_eq!(
+            FsHandoffStore::recover(session.path()).unwrap(),
+            RecoverOutcome::Consistent { revision: 1 }
+        );
+    }
+
+    #[test]
+    fn store_span_incremental_second_revision() {
+        let (session, sc) = seeded_a("spans");
+        let span1 = session.path().join(".state/handoff/spans/span-1.json");
+        let bytes_before = std::fs::read(&span1).unwrap();
+        let mtime_before = std::fs::metadata(&span1).unwrap().modified().unwrap();
+        assert_eq!(
+            FsHandoffStore::commit(session.path(), &sc.req_b).unwrap(),
+            2
+        );
+        // Old span untouched (content and mtime), only the new span added.
+        assert_eq!(std::fs::read(&span1).unwrap(), bytes_before);
+        assert_eq!(
+            std::fs::metadata(&span1).unwrap().modified().unwrap(),
+            mtime_before
+        );
+        assert!(session
+            .path()
+            .join(".state/handoff/spans/span-2.json")
+            .exists());
+        let record = FsHandoffStore::load(session.path()).unwrap().unwrap();
+        assert_eq!(record.manifest.span_ids, vec![1, 2]);
+        assert_eq!(record.history.spans.len(), 2);
+        // history.json itself stores no spans.
+        let stored: Value =
+            serde_json::from_slice(&session.read(".state/handoff/rev-2/history.json")).unwrap();
+        assert_eq!(stored["spans"], json!([]));
+        assert_eq!(stored["revision"], json!(2));
+    }
+
+    #[test]
+    fn store_config_none_external_edit_and_config_some_refresh() {
+        // config None: file left alone, digest recorded, later change is an
+        // external edit that recovery refuses to overwrite.
+        let session = TempSession::new("config-none");
+        session.write("transcript.json", b"old transcript\n");
+        session.write("config.json", b"{\"model\": \"keep-me\"}\n");
+        let sc = scenario();
+        let mut req = sc.req_a.clone();
+        req.mirrors.config = None;
+        assert_eq!(FsHandoffStore::commit(session.path(), &req).unwrap(), 1);
+        assert_eq!(session.read("config.json"), b"{\"model\": \"keep-me\"}\n");
+        let record = FsHandoffStore::load(session.path()).unwrap().unwrap();
+        assert_eq!(record.config_payload, None);
+        assert_eq!(
+            record.manifest.mirrors[CONFIG_MIRROR],
+            FileDigest::of(b"{\"model\": \"keep-me\"}\n")
+        );
+        assert_eq!(
+            FsHandoffStore::recover(session.path()).unwrap(),
+            RecoverOutcome::Consistent { revision: 1 }
+        );
+        session.write("config.json", b"{\"model\": \"someone-else\"}\n");
+        assert!(matches!(
+            FsHandoffStore::recover(session.path()),
+            Err(HandoffIoError::ExternalEdit(_))
+        ));
+        assert_eq!(
+            session.read("config.json"),
+            b"{\"model\": \"someone-else\"}\n"
+        );
+
+        // config Some: refreshed at commit, and after a post-HEAD crash.
+        let (session2, sc2) = seeded_a("config-some");
+        assert_eq!(session2.read("config.json"), sc2.config_a);
+        let _ = FsHandoffStore::commit_with_failpoint(
+            session2.path(),
+            &sc2.req_b,
+            FailPoint::AfterHead,
+        )
+        .unwrap_err();
+        assert_eq!(session2.read("config.json"), sc2.config_a);
+        assert_eq!(
+            FsHandoffStore::recover(session2.path()).unwrap(),
+            RecoverOutcome::Repaired { revision: 2 }
+        );
+        assert_eq!(session2.read("config.json"), sc2.config_b);
+    }
+
+    #[test]
+    fn store_meta_identity_patch_preserves_counters_on_recover() {
+        let (session, sc) = seeded_a("meta-patch");
+        session.write(
+            ".state/meta.json",
+            br#"{"turns": 9, "tokens": 1234, "transcript_sha": "sha-a", "edit_pending": false, "accepted_revision": 1}"#,
+        );
+        let _ = FsHandoffStore::commit_with_failpoint(
+            session.path(),
+            &sc.req_b,
+            FailPoint::AfterConfigMirror,
+        )
+        .unwrap_err();
+        // Identity not yet patched; counters intact.
+        assert_eq!(session.meta()["transcript_sha"], json!("sha-a"));
+        assert_eq!(session.meta()["tokens"], json!(1234));
+        assert_eq!(
+            FsHandoffStore::recover(session.path()).unwrap(),
+            RecoverOutcome::Repaired { revision: 2 }
+        );
+        let meta = session.meta();
+        assert_eq!(meta["transcript_sha"], json!("sha-b"));
+        assert_eq!(meta["accepted_revision"], json!(2));
+        assert_eq!(meta["turns"], json!(9));
+        assert_eq!(meta["tokens"], json!(1234));
+    }
+    #[test]
+    fn apply_ops_batch_is_one_revision_and_source_map_round_trips() {
+        let history = make_history(
+            providers::CHAT,
+            "model-a",
+            vec![json!({"role": "user", "content": "hi"})],
+        );
+        // Empty batch: unchanged, no revision minted.
+        assert_eq!(apply_ops(&history, Vec::new()).unwrap(), history);
+        // Several ops: exactly one revision step, parent is the base.
+        let next = apply_ops(
+            &history,
+            vec![
+                HistoryOp::AppendNative {
+                    origin: origin(providers::CHAT, "model-a"),
+                    items: vec![RawJson::new(
+                        json!({"role": "assistant", "content": "hello"}),
+                    )],
+                },
+                HistoryOp::AmendMappedBlocks {
+                    source: SourceRef::new(1, 0),
+                    block_index: None,
+                    replacement: RawJson::new(json!({"role": "user", "content": "hi there"})),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(next.revision, history.revision + 1);
+        assert_eq!(next.parent, Some(history.revision));
+
+        // source_map persists in the manifest and load_revision reads
+        // historical records back.
+        let (session, sc) = seeded_a("source-map");
+        assert_eq!(FsHandoffStore::head_revision(session.path()), Some(1));
+        let record = FsHandoffStore::load(session.path()).unwrap().unwrap();
+        assert_eq!(record.source_map, sc.req_a.source_map);
+        assert_eq!(
+            FsHandoffStore::commit(session.path(), &sc.req_b).unwrap(),
+            2
+        );
+        assert_eq!(FsHandoffStore::head_revision(session.path()), Some(2));
+        let first = FsHandoffStore::load_revision(session.path(), 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.revision, 1);
+        assert_eq!(first.source_map, sc.req_a.source_map);
+        assert!(FsHandoffStore::load_revision(session.path(), 99)
+            .unwrap()
+            .is_none());
+        // Unmigrated: no HEAD revision, nothing created.
+        let fresh = TempSession::new("source-map-fresh");
+        assert_eq!(FsHandoffStore::head_revision(fresh.path()), None);
+    }
+
+    #[test]
+    fn fork_history_keeps_boundary_sources_and_refuses_split_cut() {
+        let (session, sc) = seeded_a("fork-history");
+        FsHandoffStore::commit(session.path(), &sc.req_b).unwrap();
+        let mut record = FsHandoffStore::load(session.path()).unwrap().unwrap();
+        // Keep the first turn only: future span material must not travel.
+        let (child, map) = fork_history(&record, 2).unwrap();
+        assert_eq!(child.revision, 1);
+        assert_eq!(child.parent, None);
+        assert_eq!(child.active_order.len(), 2);
+        let kept: Vec<String> = child
+            .spans
+            .iter()
+            .flat_map(|span| span.items.iter())
+            .map(|item| item.as_value().to_string())
+            .collect();
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|item| !item.contains("hello b")));
+        assert_eq!(map.len(), 2);
+        // Full keep carries everything, renumbered.
+        let (full, _) = fork_history(&record, 4).unwrap();
+        assert_eq!(full.active_order.len(), 4);
+        // A cut splitting one source across projection items is refused.
+        record.source_map = vec![
+            vec![SourceRef::new(1, 0)],
+            vec![SourceRef::new(1, 0)],
+            vec![SourceRef::new(1, 1)],
+        ];
+        assert!(fork_history(&record, 1).is_err());
+        assert!(fork_history(&record, 99).is_err());
     }
 }
