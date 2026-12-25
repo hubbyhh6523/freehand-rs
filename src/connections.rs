@@ -207,10 +207,12 @@ fn py_is_int(value: &Value) -> bool {
 }
 
 fn default_model(provider: &str) -> Option<&'static str> {
-    session::DEFAULT_MODELS
-        .iter()
-        .find(|(name, _)| *name == provider)
-        .and_then(|(_, model)| *model)
+    if provider.is_empty() {
+        return None;
+    }
+    providers::get_provider(Some(provider))
+        .ok()
+        .and_then(|prov| prov.descriptor().default_model)
 }
 
 // ---- connections.py ----------------------------------------------------------------------------- //
@@ -271,7 +273,8 @@ pub fn identity(config: &Map<String, Value>) -> Result<Identity> {
         }
     };
     if mode == "auto"
-        && (name != providers::RESPONSES || base != prov.api_base().trim_end_matches('/'))
+        && !(prov.descriptor().auto_auth_at_own_base
+            && base == prov.api_base().trim_end_matches('/'))
     {
         mode = "api_key".to_string();
     }
@@ -422,10 +425,10 @@ pub fn credential(config: &Map<String, Value>) -> Result<Map<String, Value>> {
     ))
     .map_err(WorkbenchError::new)?;
     let mut out = Map::new();
-    if prov.name() == providers::COPILOT {
+    if prov.descriptor().auth_kind == providers::AuthKind::SignInBridge {
         let ready = copilot::ready();
         out.insert("source".into(), json!(if ready { "sign-in" } else { "" }));
-        out.insert("variable".into(), json!("COPILOT_GITHUB_TOKEN"));
+        out.insert("variable".into(), json!(prov.api_key_env()));
         out.insert("ready".into(), json!(ready));
         out.insert("saved".into(), json!(false));
         return Ok(out);
@@ -667,7 +670,7 @@ pub fn validate(config: &Value) -> Result<Map<String, Value>> {
             .get("api_base")
             .filter(|v| truthy(Some(v)))
             .map(|v| py_str(Some(v)))
-            .unwrap_or_else(|| providers::Copilot::API_BASE.to_string());
+            .unwrap_or_else(|| providers::Provider::Copilot.api_base().to_string());
         require(
             matches!(
                 config.get("auth").and_then(Value::as_str),
@@ -675,7 +678,7 @@ pub fn validate(config: &Value) -> Result<Map<String, Value>> {
             ) && !truthy(config.get("gateway"))
                 && !truthy(config.get("request_extra"))
                 && !truthy(config.get("max_output_tokens"))
-                && base.trim_end_matches('/') == providers::Copilot::API_BASE,
+                && base.trim_end_matches('/') == providers::Provider::Copilot.api_base(),
             "Copilot uses the official SDK sign-in, not a custom API.",
         )?;
     }
@@ -1343,8 +1346,8 @@ pub async fn list_models(
         }))
         .into());
     }
-    let official =
-        py_str(cfg.get("api_base")).trim_end_matches('/') == providers::Responses::API_BASE;
+    let official = py_str(cfg.get("api_base")).trim_end_matches('/')
+        == providers::Provider::Responses.api_base();
     if provider == providers::RESPONSES && official && plan_signs(cfg) {
         // Not shortened: the server rotates the refresh token before it answers, so a refresh cut
         // off at 5 s leaves a retired token behind and the next refresh signs the person out.

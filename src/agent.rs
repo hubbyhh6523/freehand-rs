@@ -1681,13 +1681,13 @@ pub fn plan_signs(cfg: &Map<String, Value>) -> bool {
         .get("api_base")
         .filter(|v| truthy(Some(v)))
         .map(|v| py_str(Some(v)))
-        .unwrap_or_else(|| Responses::API_BASE.to_string());
-    if api_base.trim_end_matches('/') != Responses::API_BASE.trim_end_matches('/') {
+        .unwrap_or_else(|| Provider::Responses.api_base().to_string());
+    if api_base.trim_end_matches('/') != Provider::Responses.api_base().trim_end_matches('/') {
         return false;
     }
     if let Some(env) = cfg.get("api_key_env").filter(|v| truthy(Some(v))) {
         let env = py_str(Some(env));
-        if env != Responses::API_KEY_ENV && providers::api_key(Some(&env)).is_some() {
+        if env != Provider::Responses.api_key_env() && providers::api_key(Some(&env)).is_some() {
             return false;
         }
     }
@@ -2479,8 +2479,8 @@ fn route_from_cfg(provider: Provider, cfg: &Map<String, Value>) -> handoff::Rout
         .unwrap_or("unknown")
         .to_string();
     let mut route = handoff::RouteKey::new(provider.name(), model, endpoint_identity(cfg));
-    if provider == Provider::Copilot {
-        route.bridge_kind = Some("copilot-sdk".to_string());
+    if let Some(bridge_kind) = provider.descriptor().bridge_kind {
+        route.bridge_kind = Some(bridge_kind.to_string());
     }
     if route.validate().is_err() {
         // A secret-looking model name must not be persisted either.
@@ -3699,7 +3699,7 @@ impl Agent {
             let pending_len = state.pending_ops.len();
             self.compaction_handoff_snapshot = Some((Box::new(state.clone()), pending_len));
         }
-        if self.provider == Provider::Anthropic {
+        if self.provider.descriptor().strip_reasoning_on_compaction {
             let end = self.items.len();
             self.record_strip_suppressions(StripKind::Reasoning, kept_from..end);
         }
@@ -5526,7 +5526,7 @@ impl Agent {
         provider: Provider,
         force_refresh: bool,
     ) -> Result<(Option<String>, &'static str), AuthError> {
-        if provider == Provider::Copilot {
+        if provider.descriptor().auth_kind == providers::AuthKind::SignInBridge {
             return Ok((None, "copilot"));
         }
         let mode = cfg
@@ -5963,9 +5963,10 @@ impl Agent {
         if status == 0 {
             return format!("No answer from {host}{retried}: {detail}");
         }
-        if status == 401 && self.provider == Provider::Copilot {
-            return "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again."
-                .to_string();
+        if status == 401 {
+            if let Some(hint) = self.provider.descriptor().unauthorized_hint {
+                return hint.to_string();
+            }
         }
         if status == 401 {
             if !chatgpt && env.is_none() {
@@ -6403,7 +6404,7 @@ impl Agent {
         self.meta_inc("model_calls", 1);
         // Copilot reports the imported context size separately from the
         // disposable session's billed input (upstream 25f2c75).
-        let context = if self.provider == Provider::Copilot
+        let context = if self.provider.descriptor().reports_imported_context
             || self.cfg.get("provider").and_then(Value::as_str) == Some(providers::COPILOT)
         {
             resp.get("_provider_context_tokens")
@@ -6579,7 +6580,7 @@ impl Agent {
         };
         self.check_cancel()?;
         let mut kept = prepared.kept.clone();
-        if self.provider == Provider::Anthropic {
+        if self.provider.descriptor().strip_reasoning_on_compaction {
             // Thinking is bound to the old prefix. Strip it only on the
             // kept copies: the archive and rollback need the original.
             Anthropic::strip_reasoning(&mut kept);
@@ -9052,7 +9053,7 @@ impl Agent {
         };
         let used = match self.context_est {
             Some(est)
-                if self.provider == Provider::Copilot
+                if self.provider.descriptor().reports_imported_context
                     || self.cfg.get("provider").and_then(Value::as_str)
                         == Some(providers::COPILOT) =>
             {
@@ -9809,7 +9810,7 @@ impl Agent {
             // The next disposable Copilot session imports the new tool output
             // too. Keep this estimate out of billing (upstream 25f2c75).
             if !calls.is_empty()
-                && (self.provider == Provider::Copilot
+                && (self.provider.descriptor().reports_imported_context
                     || self.cfg.get("provider").and_then(Value::as_str) == Some(providers::COPILOT))
             {
                 self.context_est = Some(

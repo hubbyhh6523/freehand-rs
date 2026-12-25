@@ -766,11 +766,6 @@ pub fn takes_system(model: &str) -> bool {
 pub struct Responses;
 
 impl Responses {
-    pub const NAME: &'static str = RESPONSES;
-    pub const API_BASE: &'static str = "https://api.openai.com/v1";
-    pub const API_KEY_ENV: &'static str = "OPENAI_API_KEY";
-    pub const IMAGE_PART: &'static str = "an input_image part";
-
     pub fn user(parts: Vec<Value>) -> Value {
         json!({"type": "message", "role": "user", "content": parts})
     }
@@ -1490,11 +1485,6 @@ pub fn valid_image_source(source: Option<&Value>) -> bool {
 pub struct Chat;
 
 impl Chat {
-    pub const NAME: &'static str = CHAT;
-    pub const API_BASE: &'static str = ""; // no default: set api_base for the service you use
-    pub const API_KEY_ENV: &'static str = "OPENAI_API_KEY";
-    pub const IMAGE_PART: &'static str = "an image_url part";
-
     pub fn user(parts: &[Value]) -> Value {
         if parts
             .iter()
@@ -2219,11 +2209,6 @@ pub fn anthropic_client_plan(
 pub struct Anthropic;
 
 impl Anthropic {
-    pub const NAME: &'static str = ANTHROPIC;
-    pub const API_BASE: &'static str = "https://api.anthropic.com";
-    pub const API_KEY_ENV: &'static str = "ANTHROPIC_API_KEY";
-    pub const IMAGE_PART: &'static str = "an image block";
-
     pub fn user(parts: &[Value]) -> Value {
         let content: Vec<Value> = parts
             .iter()
@@ -2909,11 +2894,6 @@ impl Anthropic {
 pub struct Copilot;
 
 impl Copilot {
-    pub const NAME: &'static str = COPILOT;
-    pub const API_BASE: &'static str = "https://api.githubcopilot.com";
-    pub const API_KEY_ENV: &'static str = "COPILOT_GITHUB_TOKEN";
-    pub const IMAGE_PART: &'static str = Chat::IMAGE_PART;
-
     // Chat-shaped transcript helpers, inherited unchanged.
     pub fn user(parts: &[Value]) -> Value {
         Chat::user(parts)
@@ -2953,7 +2933,7 @@ impl Copilot {
     pub fn validate(cfg: &Map<String, Value>) -> std::result::Result<(), HttpStatusError> {
         let api_base = match cfg_get(cfg, "api_base").filter(|v| truthy(Some(v))) {
             Some(v) => py_str(Some(v)),
-            None => Self::API_BASE.to_string(),
+            None => Provider::Copilot.api_base().to_string(),
         };
         let auth_ok = match cfg_get(cfg, "auth") {
             None | Some(Value::Null) => true,
@@ -2961,7 +2941,7 @@ impl Copilot {
             _ => false,
         };
         if truthy(cfg_get(cfg, "gateway"))
-            || api_base.trim_end_matches('/') != Self::API_BASE
+            || api_base.trim_end_matches('/') != Provider::Copilot.api_base()
             || !auth_ok
             || truthy(cfg_get(cfg, "request_extra"))
             || truthy(cfg_get(cfg, "max_output_tokens"))
@@ -3155,17 +3135,11 @@ impl Copilot {
 
 // ---- switching APIs mid-session (/model across Responses, Anthropic Messages and Chat Completions) ------------- //
 
-pub const FORMAT_NAMES: &[(&str, &str)] = &[
-    (RESPONSES, "OpenAI Responses"),
-    (ANTHROPIC, "Anthropic Messages"),
-    (CHAT, "Chat Completions"),
-];
-
 pub fn format_name(name: &str) -> Option<&'static str> {
-    FORMAT_NAMES
+    DESCRIPTORS
         .iter()
-        .find(|(k, _)| *k == name)
-        .map(|(_, v)| *v)
+        .find(|(_, d)| d.name == name)
+        .and_then(|(_, d)| d.display_name)
 }
 
 pub const OTHER_URL_IMAGE: &str =
@@ -5092,7 +5066,7 @@ impl Anthropic {
         };
         let base_url = match cfg_get(&agent.cfg, "api_base").filter(|v| truthy(Some(v))) {
             Some(value) => py_str(Some(value)),
-            None => Self::API_BASE.to_string(),
+            None => Provider::Anthropic.api_base().to_string(),
         };
         let google = cfg_get(&agent.cfg, "auth").and_then(Value::as_str) == Some("google");
         let plan = anthropic_client_plan(&base_url, google).map_err(ProviderError::Other)?;
@@ -5202,7 +5176,7 @@ impl Anthropic {
     ) -> std::result::Result<Value, Option<u16>> {
         let base_url = match cfg_get(cfg, "api_base").filter(|v| truthy(Some(v))) {
             Some(value) => py_str(Some(value)),
-            None => Self::API_BASE.to_string(),
+            None => Provider::Anthropic.api_base().to_string(),
         };
         let google = cfg_get(cfg, "auth").and_then(Value::as_str) == Some("google");
         let plan = anthropic_client_plan(&base_url, google).map_err(|_| None)?;
@@ -5268,51 +5242,146 @@ pub enum Provider {
     Copilot,
 }
 
+/// How a format authenticates: an API key from the environment/config, or
+/// an official sign-in bridge that owns the credential (Copilot).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthKind {
+    ApiKey,
+    SignInBridge,
+}
+
+/// The format attributes that used to be scattered as per-format consts,
+/// attribute matches and `if provider == ...` special cases, in one row
+/// per format. Attributes only: behavior dispatch stays an enum match so
+/// the compiler keeps forcing a new format through every send path.
+/// Adding a format registers its attributes as one more row here.
+#[derive(Debug)]
+pub(crate) struct ProviderDescriptor {
+    pub(crate) name: &'static str,
+    pub(crate) display_name: Option<&'static str>,
+    pub(crate) api_base: &'static str,
+    pub(crate) api_key_env: &'static str,
+    pub(crate) image_part: &'static str,
+    pub(crate) default_model: Option<&'static str>,
+    pub(crate) bridge_kind: Option<&'static str>,
+    pub(crate) auth_kind: AuthKind,
+    pub(crate) unauthorized_hint: Option<&'static str>,
+    pub(crate) reports_imported_context: bool,
+    pub(crate) strip_reasoning_on_compaction: bool,
+    pub(crate) auto_auth_at_own_base: bool,
+}
+
+/// Order matches the `get_provider` error message.
+pub(crate) const DESCRIPTORS: [(Provider, ProviderDescriptor); 4] = [
+    (
+        Provider::Responses,
+        ProviderDescriptor {
+            name: RESPONSES,
+            display_name: Some("OpenAI Responses"),
+            api_base: "https://api.openai.com/v1",
+            api_key_env: "OPENAI_API_KEY",
+            image_part: "an input_image part",
+            // session::DEFAULT_MODEL, spelled out: referencing it here
+            // would add a providers -> session module edge.
+            default_model: Some("gpt-6.1-sol"),
+            bridge_kind: None,
+            auth_kind: AuthKind::ApiKey,
+            unauthorized_hint: None,
+            reports_imported_context: false,
+            strip_reasoning_on_compaction: false,
+            auto_auth_at_own_base: true,
+        },
+    ),
+    (
+        Provider::Chat,
+        ProviderDescriptor {
+            name: CHAT,
+            display_name: Some("Chat Completions"),
+            api_base: "", // no default: set api_base for the service you use
+            api_key_env: "OPENAI_API_KEY",
+            image_part: "an image_url part",
+            default_model: None,
+            bridge_kind: None,
+            auth_kind: AuthKind::ApiKey,
+            unauthorized_hint: None,
+            reports_imported_context: false,
+            strip_reasoning_on_compaction: false,
+            auto_auth_at_own_base: false,
+        },
+    ),
+    (
+        Provider::Anthropic,
+        ProviderDescriptor {
+            name: ANTHROPIC,
+            display_name: Some("Anthropic Messages"),
+            api_base: "https://api.anthropic.com",
+            api_key_env: "ANTHROPIC_API_KEY",
+            image_part: "an image block",
+            default_model: Some("claude-opus-5-5"),
+            bridge_kind: None,
+            auth_kind: AuthKind::ApiKey,
+            unauthorized_hint: None,
+            reports_imported_context: false,
+            strip_reasoning_on_compaction: true,
+            auto_auth_at_own_base: false,
+        },
+    ),
+    (
+        Provider::Copilot,
+        ProviderDescriptor {
+            name: COPILOT,
+            display_name: None,
+            api_base: "https://api.githubcopilot.com",
+            api_key_env: "COPILOT_GITHUB_TOKEN",
+            image_part: "an image_url part",
+            default_model: Some("auto"),
+            bridge_kind: Some("copilot-sdk"),
+            auth_kind: AuthKind::SignInBridge,
+            unauthorized_hint: Some(
+                "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again.",
+            ),
+            reports_imported_context: true,
+            strip_reasoning_on_compaction: false,
+            auto_auth_at_own_base: false,
+        },
+    ),
+];
+
 impl Provider {
+    pub(crate) fn descriptor(self) -> &'static ProviderDescriptor {
+        &DESCRIPTORS
+            .iter()
+            .find(|(provider, _)| *provider == self)
+            .expect("every Provider variant has a descriptor row")
+            .1
+    }
     pub fn name(self) -> &'static str {
-        match self {
-            Self::Responses => Responses::NAME,
-            Self::Chat => Chat::NAME,
-            Self::Anthropic => Anthropic::NAME,
-            Self::Copilot => Copilot::NAME,
-        }
+        self.descriptor().name
     }
     pub fn api_base(self) -> &'static str {
-        match self {
-            Self::Responses => Responses::API_BASE,
-            Self::Chat => Chat::API_BASE,
-            Self::Anthropic => Anthropic::API_BASE,
-            Self::Copilot => Copilot::API_BASE,
-        }
+        self.descriptor().api_base
     }
     pub fn api_key_env(self) -> &'static str {
-        match self {
-            Self::Responses => Responses::API_KEY_ENV,
-            Self::Chat => Chat::API_KEY_ENV,
-            Self::Anthropic => Anthropic::API_KEY_ENV,
-            Self::Copilot => Copilot::API_KEY_ENV,
-        }
+        self.descriptor().api_key_env
     }
     pub fn image_part(self) -> &'static str {
-        match self {
-            Self::Responses => Responses::IMAGE_PART,
-            Self::Chat => Chat::IMAGE_PART,
-            Self::Anthropic => Anthropic::IMAGE_PART,
-            Self::Copilot => Copilot::IMAGE_PART,
-        }
+        self.descriptor().image_part
     }
 }
 
 pub fn get_provider(name: Option<&str>) -> std::result::Result<Provider, String> {
     match name {
-        None | Some("" | RESPONSES) => Ok(Provider::Responses),
-        Some(CHAT) => Ok(Provider::Chat),
-        Some(ANTHROPIC) => Ok(Provider::Anthropic),
-        Some(COPILOT) => Ok(Provider::Copilot),
-        Some(other) => Err(format!(
-            "unknown provider '{}'; choose one of {RESPONSES}, {CHAT}, {ANTHROPIC}, {COPILOT}",
-            other.replace('\\', "\\\\").replace('\'', "\\'")
-        )),
+        None | Some("") => Ok(Provider::Responses),
+        Some(name) => DESCRIPTORS
+            .iter()
+            .find(|(_, d)| d.name == name)
+            .map(|(provider, _)| *provider)
+            .ok_or_else(|| {
+                format!(
+                    "unknown provider '{}'; choose one of {RESPONSES}, {CHAT}, {ANTHROPIC}, {COPILOT}",
+                    name.replace('\\', "\\\\").replace('\'', "\\'")
+                )
+            }),
     }
 }
 
@@ -5455,6 +5524,116 @@ mod tests {
 
     fn lines(s: &str) -> Vec<&[u8]> {
         s.lines().map(str::as_bytes).collect()
+    }
+
+    /// Equivalence snapshot for the provider descriptor table refactor:
+    /// attributes, display names, lookup errors, default models and the
+    /// four request bodies (sha256 of the serialized JSON) must not move.
+    #[test]
+    fn provider_equivalence_snapshot() {
+        use sha2::Digest;
+        let attrs = [
+            (
+                Provider::Responses,
+                "openai-responses",
+                "https://api.openai.com/v1",
+                "OPENAI_API_KEY",
+                "an input_image part",
+                Some("OpenAI Responses"),
+            ),
+            (
+                Provider::Chat,
+                "openai-chat",
+                "",
+                "OPENAI_API_KEY",
+                "an image_url part",
+                Some("Chat Completions"),
+            ),
+            (
+                Provider::Anthropic,
+                "anthropic",
+                "https://api.anthropic.com",
+                "ANTHROPIC_API_KEY",
+                "an image block",
+                Some("Anthropic Messages"),
+            ),
+            (
+                Provider::Copilot,
+                "copilot",
+                "https://api.githubcopilot.com",
+                "COPILOT_GITHUB_TOKEN",
+                "an image_url part",
+                None,
+            ),
+        ];
+        for (provider, name, base, env, image, display) in attrs {
+            assert_eq!(provider.name(), name);
+            assert_eq!(provider.api_base(), base);
+            assert_eq!(provider.api_key_env(), env);
+            assert_eq!(provider.image_part(), image);
+            assert_eq!(format_name(name), display);
+            assert_eq!(get_provider(Some(name)).unwrap(), provider);
+        }
+        assert_eq!(get_provider(None).unwrap(), Provider::Responses);
+        assert_eq!(get_provider(Some("")).unwrap(), Provider::Responses);
+        assert_eq!(
+            get_provider(Some("nope")).unwrap_err(),
+            "unknown provider 'nope'; choose one of openai-responses, openai-chat, anthropic, copilot"
+        );
+        assert_eq!(
+            crate::session::DEFAULT_MODELS,
+            [
+                ("openai-responses", Some("gpt-6.1-sol")),
+                ("anthropic", Some("claude-opus-5-5")),
+                ("openai-chat", None),
+                ("copilot", Some("auto")),
+            ]
+        );
+        let mut agent = vendor_stub("https://api.example.com/v1", "some-model", "medium");
+        agent.meta = cfg(json!({"session_id": "sess-snapshot"}));
+        let bodies = [
+            ("responses", Responses::body(&agent, false)),
+            ("chat", Chat::body(&agent)),
+            ("anthropic", Anthropic::params(&agent)),
+            ("copilot", Copilot::request_body(&agent)),
+        ];
+        let hashes: Vec<String> = bodies
+            .iter()
+            .map(|(name, body)| {
+                let digest = sha2::Sha256::digest(serde_json::to_string(body).unwrap());
+                format!("{name}={digest:x}")
+            })
+            .collect();
+        assert_eq!(
+            hashes.join(" "),
+            "responses=9c57dc7b00fac259c9ce6638653e786ed3da23b83b63e60eccb9f0e30a85e323 \
+             chat=210d4a4b8dfdb6f0a16abffb435d751a2d4b08d9d54dc0bb65781844576d5ad6 \
+             anthropic=a8250bf47e00bbe1fad0b81879f1b2fe4856dd755108059add08b186a3433cd6 \
+             copilot=2e00b099f58ca21ae0c0482e64c818861da8e4d123b92911e5ddeb2d29027447"
+        );
+    }
+
+    /// The descriptor rows, field by field: the values the attribute
+    /// consts, FORMAT_NAMES, DEFAULT_MODELS and the special cases held
+    /// before the table existed.
+    #[test]
+    fn provider_descriptor_snapshot() {
+        let rows: Vec<String> = DESCRIPTORS
+            .iter()
+            .map(|(provider, d)| format!("{provider:?} {d:?}"))
+            .collect();
+        assert_eq!(
+            rows.join("\n"),
+            concat!(
+                "Responses ProviderDescriptor { name: \"openai-responses\", display_name: Some(\"OpenAI Responses\"), api_base: \"https://api.openai.com/v1\", api_key_env: \"OPENAI_API_KEY\", image_part: \"an input_image part\", default_model: Some(\"gpt-6.1-sol\"), bridge_kind: None, auth_kind: ApiKey, unauthorized_hint: None, reports_imported_context: false, strip_reasoning_on_compaction: false, auto_auth_at_own_base: true }\n",
+                "Chat ProviderDescriptor { name: \"openai-chat\", display_name: Some(\"Chat Completions\"), api_base: \"\", api_key_env: \"OPENAI_API_KEY\", image_part: \"an image_url part\", default_model: None, bridge_kind: None, auth_kind: ApiKey, unauthorized_hint: None, reports_imported_context: false, strip_reasoning_on_compaction: false, auto_auth_at_own_base: false }\n",
+                "Anthropic ProviderDescriptor { name: \"anthropic\", display_name: Some(\"Anthropic Messages\"), api_base: \"https://api.anthropic.com\", api_key_env: \"ANTHROPIC_API_KEY\", image_part: \"an image block\", default_model: Some(\"claude-opus-5-5\"), bridge_kind: None, auth_kind: ApiKey, unauthorized_hint: None, reports_imported_context: false, strip_reasoning_on_compaction: true, auto_auth_at_own_base: false }\n",
+                "Copilot ProviderDescriptor { name: \"copilot\", display_name: None, api_base: \"https://api.githubcopilot.com\", api_key_env: \"COPILOT_GITHUB_TOKEN\", image_part: \"an image_url part\", default_model: Some(\"auto\"), bridge_kind: Some(\"copilot-sdk\"), auth_kind: SignInBridge, unauthorized_hint: Some(\"GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again.\"), reports_imported_context: true, strip_reasoning_on_compaction: false, auto_auth_at_own_base: false }",
+            )
+        );
+        for (provider, d) in &DESCRIPTORS {
+            assert_eq!(provider.descriptor().name, d.name);
+        }
     }
 
     #[test]

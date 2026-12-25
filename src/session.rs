@@ -100,11 +100,25 @@ pub const CONNECTION_SETTINGS: [&str; 14] = [
 pub const INSTRUCTION_FALLBACKS: [&str; 1] = ["CLAUDE.md"];
 pub const MODELS_TTL_S: f64 = 24.0 * 3600.0;
 /// `DEFAULT_MODELS`: provider -> the model a new session starts on.
+/// A forwarding view of the descriptor rows in `providers::DESCRIPTORS`
+/// (the single source), kept for readers that want the whole table.
 pub const DEFAULT_MODELS: [(&str, Option<&str>); 4] = [
-    (providers::RESPONSES, Some(DEFAULT_MODEL)),
-    (providers::ANTHROPIC, Some("claude-opus-5-5")),
-    (providers::CHAT, None),
-    (providers::COPILOT, Some("auto")),
+    (
+        providers::DESCRIPTORS[0].1.name,
+        providers::DESCRIPTORS[0].1.default_model,
+    ),
+    (
+        providers::DESCRIPTORS[2].1.name,
+        providers::DESCRIPTORS[2].1.default_model,
+    ),
+    (
+        providers::DESCRIPTORS[1].1.name,
+        providers::DESCRIPTORS[1].1.default_model,
+    ),
+    (
+        providers::DESCRIPTORS[3].1.name,
+        providers::DESCRIPTORS[3].1.default_model,
+    ),
 ];
 /// What a preset's address leaves open ("{region}"), filled in at sign-in: the pattern a value
 /// must match, so that no value can move the address to another host, and how one is described.
@@ -2141,10 +2155,7 @@ pub fn new_config(
         })
         .unwrap_or_else(|| providers::RESPONSES.to_string());
     let prov = providers::get_provider(Some(&name))?;
-    let default_model = DEFAULT_MODELS
-        .iter()
-        .find(|(k, _)| *k == name)
-        .and_then(|(_, v)| *v);
+    let default_model = prov.descriptor().default_model;
     let mut config = Map::new();
     config.insert("provider".into(), json!(name.clone()));
     config.insert(

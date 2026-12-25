@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/check_boundaries.py --update",
-  "head_at_generation": "342bbf5",
+  "head_at_generation": "7c3e1cf",
   "modules": {
     "count": 54,
     "names": [
@@ -1053,9 +1053,9 @@
     ]
   },
   "pub": {
-    "item_count": 1738,
+    "item_count": 1721,
     "field_count": 558,
-    "crate_count": 54,
+    "crate_count": 70,
     "by_file": {
       "acp.rs": {
         "item": 13,
@@ -1194,7 +1194,7 @@
         "field": 1
       },
       "providers.rs": {
-        "item": 179,
+        "item": 162,
         "field": 17
       },
       "safepath.rs": {
