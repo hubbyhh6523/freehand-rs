@@ -1185,11 +1185,21 @@ pub enum RecoverOutcome {
     /// been cleaned).
     NoRecord,
     /// HEAD revision whose mirrors already match the manifest.
-    Consistent { revision: u64 },
+    Consistent {
+        revision: u64,
+        /// config.json matches neither committed nor predecessor digest
+        /// (a non-route config edit after the last history commit). It
+        /// was left exactly as found; the digest refreshes on the next
+        /// history commit. This never blocks transcript repair.
+        config_external: bool,
+    },
     /// HEAD revision whose unfinished mirror refresh recovery completed.
     /// Until this returns, the session must not run a turn on either route:
     /// it is committed to the new revision, never "switched back".
-    Repaired { revision: u64 },
+    Repaired {
+        revision: u64,
+        config_external: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -2229,11 +2239,17 @@ impl FsHandoffStore {
         let record = read_committed(paths, &head)?;
         let manifest = &record.manifest;
 
-        // Classify both mirrors before writing anything: an external edit
-        // anywhere means no file is touched at all.
+        // Classify both mirrors before writing anything. A transcript
+        // external edit means no file is touched at all. A config
+        // external edit (the common case: a non-route config key written
+        // after the last history commit, leaving the recorded digest
+        // stale) is decoupled: config is left exactly as found and
+        // transcript/meta repair still proceeds, so a harmless config
+        // edit cannot block recovery of the committed history.
         enum MirrorState {
             Consistent,
             NeedsRefresh,
+            External,
         }
         let classify = |path: &Path, name: &str| -> HResult<MirrorState> {
             let current = digest_of_optional(&read_optional(path)?);
@@ -2242,15 +2258,19 @@ impl FsHandoffStore {
             } else if current == manifest.old_mirrors[name] {
                 Ok(MirrorState::NeedsRefresh)
             } else {
-                Err(HandoffIoError::ExternalEdit(format!(
-                    "{} matches neither committed revision {} nor its predecessor",
-                    path.display(),
-                    manifest.revision
-                )))
+                Ok(MirrorState::External)
             }
         };
         let transcript_state = classify(&paths.transcript, TRANSCRIPT_MIRROR)?;
+        if matches!(transcript_state, MirrorState::External) {
+            return Err(HandoffIoError::ExternalEdit(format!(
+                "{} matches neither committed revision {} nor its predecessor",
+                paths.transcript.display(),
+                manifest.revision
+            )));
+        }
         let config_state = classify(&paths.config, CONFIG_MIRROR)?;
+        let config_external = matches!(config_state, MirrorState::External);
 
         cleanup_orphans(paths, Some(manifest.revision))?;
 
@@ -2294,10 +2314,12 @@ impl FsHandoffStore {
         if repaired {
             Ok(RecoverOutcome::Repaired {
                 revision: manifest.revision,
+                config_external,
             })
         } else {
             Ok(RecoverOutcome::Consistent {
                 revision: manifest.revision,
+                config_external,
             })
         }
     }
@@ -4681,13 +4703,19 @@ mod tests {
         );
         assert_eq!(
             FsHandoffStore::recover(session.path()).unwrap(),
-            RecoverOutcome::Consistent { revision: 1 }
+            RecoverOutcome::Consistent {
+                revision: 1,
+                config_external: false
+            }
         );
         // Trait surface agrees with the inherent one.
         assert!(FsHandoffStore.is_migrated(session.path()));
         assert_eq!(
             FsHandoffStore.recover(session.path()).unwrap(),
-            RecoverOutcome::Consistent { revision: 1 }
+            RecoverOutcome::Consistent {
+                revision: 1,
+                config_external: false
+            }
         );
     }
 
@@ -4804,7 +4832,10 @@ mod tests {
             if committed {
                 assert_eq!(
                     outcome,
-                    RecoverOutcome::Repaired { revision: 2 },
+                    RecoverOutcome::Repaired {
+                        revision: 2,
+                        config_external: false
+                    },
                     "{point:?}"
                 );
                 assert_eq!(session.read("transcript.json"), sc.transcript_b);
@@ -4814,13 +4845,19 @@ mod tests {
                 // Recovery is idempotent.
                 assert_eq!(
                     FsHandoffStore::recover(session.path()).unwrap(),
-                    RecoverOutcome::Consistent { revision: 2 },
+                    RecoverOutcome::Consistent {
+                        revision: 2,
+                        config_external: false
+                    },
                     "{point:?}"
                 );
             } else {
                 assert_eq!(
                     outcome,
-                    RecoverOutcome::Consistent { revision: 1 },
+                    RecoverOutcome::Consistent {
+                        revision: 1,
+                        config_external: false
+                    },
                     "{point:?}"
                 );
                 assert!(
@@ -4839,7 +4876,10 @@ mod tests {
                 );
                 assert_eq!(
                     FsHandoffStore::recover(session.path()).unwrap(),
-                    RecoverOutcome::Consistent { revision: 2 },
+                    RecoverOutcome::Consistent {
+                        revision: 2,
+                        config_external: false
+                    },
                     "{point:?}"
                 );
             }
@@ -4984,7 +5024,10 @@ mod tests {
         assert_eq!(record.transcript, edited);
         assert_eq!(
             FsHandoffStore::recover(session.path()).unwrap(),
-            RecoverOutcome::Repaired { revision: 2 }
+            RecoverOutcome::Repaired {
+                revision: 2,
+                config_external: false
+            }
         );
         assert_eq!(session.read("transcript.json"), edited);
         assert_eq!(session.read("config.json"), sc.config_b);
@@ -5027,12 +5070,18 @@ mod tests {
         std::fs::remove_file(session.path().join("transcript.json")).unwrap();
         assert_eq!(
             FsHandoffStore::recover(session.path()).unwrap(),
-            RecoverOutcome::Repaired { revision: 1 }
+            RecoverOutcome::Repaired {
+                revision: 1,
+                config_external: false
+            }
         );
         assert_eq!(session.read("transcript.json"), sc.transcript_a);
         assert_eq!(
             FsHandoffStore::recover(session.path()).unwrap(),
-            RecoverOutcome::Consistent { revision: 1 }
+            RecoverOutcome::Consistent {
+                revision: 1,
+                config_external: false
+            }
         );
     }
 
@@ -5086,13 +5135,21 @@ mod tests {
         );
         assert_eq!(
             FsHandoffStore::recover(session.path()).unwrap(),
-            RecoverOutcome::Consistent { revision: 1 }
+            RecoverOutcome::Consistent {
+                revision: 1,
+                config_external: false
+            }
         );
+        // A later non-route config edit leaves the recorded digest
+        // stale: recovery reports it but does not fail or overwrite.
         session.write("config.json", b"{\"model\": \"someone-else\"}\n");
-        assert!(matches!(
-            FsHandoffStore::recover(session.path()),
-            Err(HandoffIoError::ExternalEdit(_))
-        ));
+        assert_eq!(
+            FsHandoffStore::recover(session.path()).unwrap(),
+            RecoverOutcome::Consistent {
+                revision: 1,
+                config_external: true
+            }
+        );
         assert_eq!(
             session.read("config.json"),
             b"{\"model\": \"someone-else\"}\n"
@@ -5110,9 +5167,41 @@ mod tests {
         assert_eq!(session2.read("config.json"), sc2.config_a);
         assert_eq!(
             FsHandoffStore::recover(session2.path()).unwrap(),
-            RecoverOutcome::Repaired { revision: 2 }
+            RecoverOutcome::Repaired {
+                revision: 2,
+                config_external: false
+            }
         );
         assert_eq!(session2.read("config.json"), sc2.config_b);
+
+        // Stale config digest must not block transcript mirror repair:
+        // post-HEAD crash leaves the transcript at the old mirror, then
+        // a non-route config edit lands before recovery.
+        let (session3, sc3) = seeded_a("config-stale-repair");
+        let _ = FsHandoffStore::commit_with_failpoint(
+            session3.path(),
+            &sc3.req_b,
+            FailPoint::AfterHead,
+        )
+        .unwrap_err();
+        session3.write("config.json", b"{\"effort\": \"low\"}\n");
+        assert_eq!(
+            FsHandoffStore::recover(session3.path()).unwrap(),
+            RecoverOutcome::Repaired {
+                revision: 2,
+                config_external: true
+            }
+        );
+        assert_eq!(
+            session3.read("transcript.json"),
+            sc3.req_b.mirrors.transcript,
+            "transcript mirror repaired despite stale config digest"
+        );
+        assert_eq!(
+            session3.read("config.json"),
+            b"{\"effort\": \"low\"}\n",
+            "external config left exactly as found"
+        );
     }
 
     #[test]
@@ -5133,7 +5222,10 @@ mod tests {
         assert_eq!(session.meta()["tokens"], json!(1234));
         assert_eq!(
             FsHandoffStore::recover(session.path()).unwrap(),
-            RecoverOutcome::Repaired { revision: 2 }
+            RecoverOutcome::Repaired {
+                revision: 2,
+                config_external: false
+            }
         );
         let meta = session.meta();
         assert_eq!(meta["transcript_sha"], json!("sha-b"));

@@ -3197,6 +3197,20 @@ impl Agent {
     /// is classified against the loaded record by the caller.
     fn recover_and_load(&mut self) -> Result<handoff::CommittedRecord, String> {
         match handoff::FsHandoffStore::recover(&self.h) {
+            Ok(
+                handoff::RecoverOutcome::Consistent {
+                    config_external: true,
+                    ..
+                }
+                | handoff::RecoverOutcome::Repaired {
+                    config_external: true,
+                    ..
+                },
+            ) => {
+                self.log(
+                    "handoff: config.json differs from the committed digest;                      left as-is, digest refreshes on the next history commit",
+                );
+            }
             Ok(_) => {}
             Err(handoff::HandoffIoError::ExternalEdit(_)) => {}
             Err(e) => return Err(self.handoff_fail(e.to_string())),
@@ -3914,14 +3928,18 @@ impl Agent {
             }
             return true;
         }
-        let config = std::fs::read(self.h.join("config.json")).ok();
         let request = handoff::CommitRequest {
             base_revision: Some(state.history.revision),
             route: state.route.clone(),
             accepted_revision: accepted_new,
             mirrors: handoff::MirrorSet {
                 transcript: raw.clone(),
-                config,
+                // Non-switch commit: config is not refreshed here. The
+                // store records the live file's digest under its lock,
+                // so an external config edit racing this commit is
+                // never overwritten by a pre-read snapshot, and the
+                // full config bytes are not copied into every revision.
+                config: None,
                 meta_identity: json!({
                     "transcript_sha": sha_hex(&raw),
                     "transcript_edit_pending": self.edited_pending,
@@ -4037,7 +4055,6 @@ impl Agent {
         )
         .map_err(|e| format!("write import-original.json: {e}"))?;
         let raw = transcript_json_bytes(&self.items);
-        let config = std::fs::read(self.h.join("config.json")).ok();
         let request = handoff::CommitRequest {
             history: history.clone(),
             base_revision: None,
@@ -4045,7 +4062,12 @@ impl Agent {
             accepted_revision: accepted,
             mirrors: handoff::MirrorSet {
                 transcript: raw.clone(),
-                config,
+                // Non-switch commit: config is not refreshed here. The
+                // store records the live file's digest under its lock,
+                // so an external config edit racing this commit is
+                // never overwritten by a pre-read snapshot, and the
+                // full config bytes are not copied into every revision.
+                config: None,
                 meta_identity: json!({
                     "transcript_sha": sha_hex(&raw),
                     "transcript_edit_pending": self.edited_pending,
@@ -4158,7 +4180,7 @@ impl Agent {
             accepted_revision: accepted,
             mirrors: handoff::MirrorSet {
                 transcript: raw.clone(),
-                config: std::fs::read(child.join("config.json")).ok(),
+                config: None,
                 meta_identity: json!({
                     "transcript_sha": sha_hex(&raw),
                     "transcript_edit_pending": edit_pending,
@@ -6748,6 +6770,36 @@ impl Agent {
     /// unchanged. The rules backend recomputes its selection here (so a directly built provider
     /// body behaves the same as one sent through `call_model`); the model backend uses the
     /// selection its async evaluation stored before the request.
+    /// Remembered forget/CCR decision ids translated to the current
+    /// projection's tool ids. Meta stores the id the decision was made
+    /// under; after a model switch the projection may remap that id
+    /// (e.g. Anthropic id compliance), and matching the stale id against
+    /// the new items would resurrect the placeholder. Policy bindings
+    /// tie the decision to its stable source, and the source map ties
+    /// the source to the current projection item.
+    fn translated_remembered(
+        &self,
+        ids: std::collections::HashSet<String>,
+    ) -> std::collections::HashSet<String> {
+        let Some(state) = self.handoff.as_deref() else {
+            return ids;
+        };
+        let mut out = ids.clone();
+        for binding in &state.history.policy_bindings {
+            if !ids.contains(&binding.decision_id) {
+                continue;
+            }
+            for (index, sources) in state.source_map.iter().enumerate() {
+                if sources.contains(&binding.source) {
+                    if let Some(item) = self.items.get(index) {
+                        out.extend(tool_result_call_ids(item));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn request_items(&self) -> std::borrow::Cow<'_, [Value]> {
         if self.compacting
             || judge::mode_for(self.cfg.get("judge"), judge::FORGET) != judge::Mode::Active
@@ -6756,8 +6808,8 @@ impl Agent {
         }
         let backend = judge::backend_for(self.cfg.get("judge"));
         if backend.kind == judge::BackendKind::Rules {
-            let remembered = forget::remembered_ids(&self.meta);
-            let remembered_ccr = forget::remembered_ccr_ids(&self.meta);
+            let remembered = self.translated_remembered(forget::remembered_ids(&self.meta));
+            let remembered_ccr = self.translated_remembered(forget::remembered_ccr_ids(&self.meta));
             let Some(gate) = judge::context_forget(
                 judge::Mode::Active,
                 &self.items,
@@ -6796,7 +6848,7 @@ impl Agent {
         std::borrow::Cow::Owned(forget::project_selected(
             &self.items,
             &self.forget_selected,
-            &forget::remembered_ccr_ids(&self.meta),
+            &self.translated_remembered(forget::remembered_ccr_ids(&self.meta)),
             &self.out_dir,
         ))
     }
@@ -6843,8 +6895,8 @@ impl Agent {
         }
         let tokens = self.meta_i64("last_context_tokens");
         let window = self.forget_context_window();
-        let remembered = forget::remembered_ids(&self.meta);
-        let remembered_ccr = forget::remembered_ccr_ids(&self.meta);
+        let remembered = self.translated_remembered(forget::remembered_ids(&self.meta));
+        let remembered_ccr = self.translated_remembered(forget::remembered_ccr_ids(&self.meta));
         let backend = judge::backend_for(self.cfg.get("judge"));
         if backend.kind == judge::BackendKind::Rules {
             let Some(mut gate) = judge::context_forget(
@@ -13915,6 +13967,397 @@ mod tests {
             "refusal must not import"
         );
         assert_eq!(agent.provider, Provider::Responses);
+    }
+
+    /// Mock Chat-completions server: records request bodies, replies with
+    /// canned assistant texts (non-streaming JSON).
+    async fn mock_chat_server(replies: Vec<String>) -> (String, Arc<Mutex<Vec<Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let rec = received.clone();
+        tokio::spawn(async move {
+            for reply in replies {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut header_end: Option<usize> = None;
+                while header_end.is_none() {
+                    let mut chunk = [0u8; 8192];
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                }
+                let Some(header_end) = header_end else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+                let len = headers
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + len {
+                    let mut chunk = [0u8; 8192];
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let body_text =
+                    String::from_utf8_lossy(&buf[header_end..(header_end + len).min(buf.len())]);
+                rec.lock()
+                    .unwrap()
+                    .push(serde_json::from_str(&body_text).unwrap_or(Value::Null));
+                let body = json!({"model": "chat-model",
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+                    "choices": [{"message": {"role": "assistant", "content": reply},
+                                 "finish_reason": "stop"}]})
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/v1"), received)
+    }
+
+    fn tree_snapshot(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fn walk(base: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else {
+                    out.insert(rel, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    #[tokio::test]
+    async fn switch_then_mock_wire_capture_first_and_next_bodies() {
+        // DoD: real target request. After switching Responses -> Chat,
+        // the first and subsequent bodies on the wire carry the target
+        // model/system/tools/history in order and none of the source
+        // route's private reasoning or continuation/cache ids.
+        let (url, received) =
+            mock_chat_server(vec!["b-one".to_string(), "b-two".to_string()]).await;
+        let items = vec![
+            responses_user("hello"),
+            json!({"type": "reasoning", "id": "rs_1",
+                   "encrypted_content": "secret-blob", "summary": []}),
+            json!({"type": "function_call", "call_id": "call_1", "name": "bash",
+                   "arguments": "{\"command\": \"ls\"}"}),
+            json!({"type": "function_call_output", "call_id": "call_1",
+                   "output": "a.txt"}),
+            responses_assistant("hi"),
+        ];
+        let (h, _work) = session("switch-wire", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = items;
+        assert!(agent.save_transcript(true));
+        agent.meta.insert("turn".into(), json!(3));
+        agent.save_meta();
+        let mut settings = switch_settings(200_000);
+        settings.insert("provider".into(), json!("openai-chat"));
+        settings.insert("api_base".into(), json!(url));
+        settings.insert("stream".into(), json!(false));
+        settings.insert("reasoning_effort".into(), json!("high"));
+        agent.switch_model("chat-model", settings).unwrap();
+        assert_eq!(agent.meta_i64("turn"), 3, "pure switch adds no user turn");
+        agent
+            .submit("next question", vec![], true, false)
+            .await
+            .unwrap();
+        agent.submit("again", vec![], true, false).await.unwrap();
+        let bodies = received.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "first + subsequent wire bodies");
+        for (index, body) in bodies.iter().enumerate() {
+            assert_eq!(body["model"], "chat-model", "body {index}");
+            let text = serde_json::to_string(body).unwrap();
+            for secret in [
+                "secret-blob",
+                "rs_1",
+                "previous_response_id",
+                "continuation_id",
+                "cache_control",
+                "prompt_cache_key",
+            ] {
+                assert!(!text.contains(secret), "body {index} leaked {secret}");
+            }
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(messages[0]["role"], "system", "body {index} system first");
+            let joined = messages
+                .iter()
+                .map(|m| m.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let hello = joined.find("hello").unwrap();
+            let tool = joined.find("a.txt").unwrap();
+            let hi = joined.find("\"hi\"").unwrap();
+            assert!(
+                hello < tool && tool < hi,
+                "history order body {index}: {joined}"
+            );
+            assert!(
+                body["tools"].as_array().is_some_and(|t| !t.is_empty()),
+                "tools schema present body {index}"
+            );
+            assert!(text.contains("\"bash\""), "bash tool present body {index}");
+        }
+        assert!(serde_json::to_string(&bodies[0])
+            .unwrap()
+            .contains("next question"));
+        assert!(
+            serde_json::to_string(&bodies[1]).unwrap().contains("b-one"),
+            "subsequent body carries B's first reply"
+        );
+    }
+
+    #[test]
+    fn switch_refusals_on_migrated_session_leave_tree_unchanged() {
+        // DoD: refusal zero-change on an already-migrated session,
+        // including HEAD/revision (whole-tree byte comparison).
+        let (h, mut agent) = migrated_session(
+            "switch-refuse-migrated",
+            json!({}),
+            vec![responses_user("hello world, this is history")],
+        );
+        let before = tree_snapshot(&h);
+        let revision_before = handoff_revision(&agent);
+        // Too-small window.
+        let mut settings = switch_settings(100);
+        settings.insert("provider".into(), json!("openai-chat"));
+        assert!(agent.switch_model("tiny", settings).is_err());
+        // Unknown window with history.
+        let mut settings = Map::new();
+        settings.insert("provider".into(), json!("anthropic"));
+        settings.insert("context_window".into(), Value::Null);
+        assert!(agent.switch_model("mystery", settings).is_err());
+        // request_extra overriding the authoritative context.
+        let mut settings = switch_settings(200_000);
+        settings.insert("provider".into(), json!("openai-chat"));
+        settings.insert("request_extra".into(), json!({"messages": []}));
+        assert!(agent.switch_model("sneaky", settings).is_err());
+        assert_eq!(handoff_revision(&agent), revision_before);
+        assert_eq!(agent.provider, Provider::Responses);
+        assert_eq!(
+            tree_snapshot(&h),
+            before,
+            "refused switches write nothing at all"
+        );
+    }
+
+    #[test]
+    fn switch_a_b_a_b_appends_tool_exchange_and_turn_count() {
+        // DoD: B really appends user/assistant/tool items, restart,
+        // switch back; nothing lost or duplicated, pure switches add
+        // no user turn.
+        let items = vec![
+            responses_user("hello"),
+            json!({"type": "reasoning", "id": "rs_1",
+                   "encrypted_content": "secret-blob", "summary": []}),
+            responses_assistant("hi"),
+        ];
+        let (h, _work) = session("switch-aba-full", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = items;
+        assert!(agent.save_transcript(true));
+        agent.meta.insert("turn".into(), json!(2));
+        agent.save_meta();
+        let mut settings = switch_settings(200_000);
+        settings.insert("provider".into(), json!("openai-chat"));
+        agent.switch_model("chat-model", settings).unwrap();
+        assert_eq!(agent.meta_i64("turn"), 2);
+        // B appends a full exchange in Chat shape.
+        agent
+            .items
+            .push(json!({"role": "user", "content": "b-question"}));
+        agent
+            .items
+            .push(json!({"role": "assistant", "content": null,
+            "tool_calls": [{"id": "call_b", "type": "function",
+                "function": {"name": "bash", "arguments": "{\"command\": \"pwd\"}"}}]}));
+        agent
+            .items
+            .push(json!({"role": "tool", "tool_call_id": "call_b",
+                                "content": "/work"}));
+        agent
+            .items
+            .push(json!({"role": "assistant", "content": "b-answer"}));
+        assert!(agent.save_transcript(true));
+        let mut restarted = agent_at(&h);
+        restarted.start().unwrap();
+        assert_eq!(restarted.provider, Provider::Chat);
+        let mut back = switch_settings(200_000);
+        back.insert("provider".into(), json!("openai-responses"));
+        restarted.switch_model("gpt-6-astra", back).unwrap();
+        assert_eq!(restarted.meta_i64("turn"), 2, "no turn minted by switches");
+        let text = serde_json::to_string(&restarted.items).unwrap();
+        for needle in ["hello", "hi", "b-question", "/work", "b-answer"] {
+            assert_eq!(
+                text.matches(needle).count(),
+                1,
+                "{needle} exactly once: {text}"
+            );
+        }
+        assert!(text.contains("call_b"), "B tool call paired: {text}");
+        assert!(
+            !text.contains("secret-blob"),
+            "unknown-origin private kept out"
+        );
+        let state = restarted.handoff.as_deref().unwrap();
+        let span_text = serde_json::to_string(&state.history.spans).unwrap();
+        assert!(span_text.contains("secret-blob"), "source span preserved");
+        assert!(span_text.contains("b-answer"), "B native span preserved");
+    }
+
+    #[test]
+    fn switch_forget_ccr_selection_survives_id_remap_and_restart() {
+        // Section 10.7: tool id remapping + existing forget/CCR choice
+        // + switch + restart + switch back. The placeholder must keep
+        // corresponding to the original result even though Anthropic
+        // remaps the invalid call id.
+        let big = "x".repeat(9000);
+        let items = vec![
+            responses_user("run it"),
+            json!({"type": "function_call", "call_id": "call:1/x", "name": "bash",
+                   "arguments": "{\"command\": \"cargo test\"}"}),
+            json!({"type": "function_call_output", "call_id": "call:1/x",
+                   "output": big}),
+            responses_assistant("done"),
+        ];
+        let (h, mut agent) = migrated_session(
+            "switch-ccr-remap",
+            json!({"context_window": 200000,
+                   "judge": {"modes": {judge::FORGET: "active"}}}),
+            items,
+        );
+        // CCR archive in place + remembered decision under the source id.
+        let archive = forget::ccr_archive_path(&big, big.chars().count());
+        let name = archive.rsplit('/').next().unwrap().to_string();
+        std::fs::create_dir_all(&agent.out_dir).unwrap();
+        std::fs::write(agent.out_dir.join(&name), &big).unwrap();
+        agent.meta.insert("ccr_stored".into(), json!(["call:1/x"]));
+        agent
+            .meta
+            .insert("last_context_tokens".into(), json!(150000));
+        assert!(agent.save_transcript(true));
+        agent.save_meta();
+        // Switch to Anthropic: the id is remapped for compliance.
+        let mut settings = switch_settings(200_000);
+        settings.insert("provider".into(), json!("anthropic"));
+        agent.switch_model("claude-demo", settings).unwrap();
+        let items_text = serde_json::to_string(&agent.items).unwrap();
+        assert!(
+            !items_text.contains("call:1/x"),
+            "id remapped: {items_text}"
+        );
+        let sent = serde_json::to_string(&agent.request_items()).unwrap();
+        assert!(
+            !sent.contains(&big),
+            "CCR placeholder still applies after remap"
+        );
+        assert!(sent.contains("ccr-"), "placeholder names archive: {sent}");
+        // Restart on B: still placeholdered, source result intact.
+        let mut restarted = agent_at(&h);
+        restarted.start().unwrap();
+        restarted
+            .meta
+            .insert("last_context_tokens".into(), json!(150000));
+        let sent = serde_json::to_string(&restarted.request_items()).unwrap();
+        assert!(!sent.contains(&big), "placeholder survives restart");
+        let span_text =
+            serde_json::to_string(&restarted.handoff.as_deref().unwrap().history.spans).unwrap();
+        assert!(span_text.contains(&big), "source result preserved");
+        // Switch back to A: original id and placeholder correspondence.
+        let mut back = switch_settings(200_000);
+        back.insert("provider".into(), json!("openai-responses"));
+        restarted.switch_model("gpt-6-astra", back).unwrap();
+        let sent = serde_json::to_string(&restarted.request_items()).unwrap();
+        assert!(!sent.contains(&big), "placeholder applies back on A");
+    }
+
+    #[test]
+    fn switch_bare_transcript_first_migration() {
+        // Compatibility: a hand-edited bare-array transcript imports on
+        // first switch, original bytes retained.
+        let (h, _work) = session("switch-bare", json!({}));
+        let items = vec![responses_user("bare hello"), responses_assistant("bare hi")];
+        std::fs::write(
+            h.join("transcript.json"),
+            serde_json::to_string(&items).unwrap(),
+        )
+        .unwrap();
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let mut settings = switch_settings(200_000);
+        settings.insert("provider".into(), json!("openai-chat"));
+        agent.switch_model("chat-model", settings).unwrap();
+        assert_eq!(agent.provider, Provider::Chat);
+        let text = serde_json::to_string(&agent.items).unwrap();
+        assert!(text.contains("bare hello") && text.contains("bare hi"));
+        let original = std::fs::read(h.join(".state/handoff/import-original.json")).unwrap();
+        assert_eq!(
+            original,
+            serde_json::to_string(&items).unwrap().into_bytes(),
+            "bare original bytes retained"
+        );
+    }
+
+    #[test]
+    fn switch_large_session_import_switch_append_restart() {
+        // Compatibility: a few thousand items migrate, switch, append
+        // incrementally and restart without loss.
+        let mut items = Vec::new();
+        for i in 0..1500 {
+            items.push(responses_user(&format!("question {i}")));
+            items.push(responses_assistant(&format!("answer {i}")));
+        }
+        let (h, _work) = session("switch-large", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = items;
+        assert!(agent.save_transcript(true));
+        agent.save_meta();
+        let mut settings = switch_settings(2_000_000);
+        settings.insert("provider".into(), json!("openai-chat"));
+        agent.switch_model("chat-model", settings).unwrap();
+        assert_eq!(agent.items.len(), 3000);
+        agent
+            .items
+            .push(json!({"role": "user", "content": "one more"}));
+        assert!(agent.save_transcript(true));
+        let mut restarted = agent_at(&h);
+        restarted.start().unwrap();
+        assert_eq!(restarted.items.len(), 3001);
+        let text = serde_json::to_string(&restarted.items).unwrap();
+        assert!(text.contains("question 0") && text.contains("answer 1499"));
+        assert!(text.contains("one more"));
     }
 
     #[test]
