@@ -1,0 +1,21 @@
+name: Boundaries
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  boundaries:
+    name: boundary ratchet + fmt (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Boundary ratchet
+        run: python3 scripts/check_boundaries.py
+      - name: Format check
+        run: cargo fmt --check

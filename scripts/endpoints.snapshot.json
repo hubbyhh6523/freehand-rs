@@ -1,0 +1,299 @@
+{
+  "schema_version": 1,
+  "generated_by": "scripts/check_boundaries.py --update",
+  "rust_routes": [
+    {
+      "method": "GET",
+      "path": "/api/archived",
+      "handler": "src/server.rs:2772"
+    },
+    {
+      "method": "GET",
+      "path": "/api/commands",
+      "handler": "src/server.rs:2791"
+    },
+    {
+      "method": "GET",
+      "path": "/api/files",
+      "handler": "src/server.rs:2815"
+    },
+    {
+      "method": "GET",
+      "path": "/api/mcp/{}/tools",
+      "handler": "src/server.rs:2823"
+    },
+    {
+      "method": "GET",
+      "path": "/api/model-icons/{}.svg",
+      "handler": "src/server.rs:4083"
+    },
+    {
+      "method": "GET",
+      "path": "/api/models",
+      "handler": "src/server.rs:2755"
+    },
+    {
+      "method": "GET",
+      "path": "/api/ping",
+      "handler": "src/server.rs:2726"
+    },
+    {
+      "method": "GET",
+      "path": "/api/search",
+      "handler": "src/server.rs:2807"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/{}",
+      "handler": "src/server.rs:2847"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/{}/changes",
+      "handler": "src/server.rs:3033"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/{}/context",
+      "handler": "src/server.rs:3068"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/{}/download",
+      "handler": "src/server.rs:2973"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/{}/events",
+      "handler": "src/server.rs:4171"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/{}/export",
+      "handler": "src/server.rs:3072"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/{}/file",
+      "handler": "src/server.rs:2961"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/{}/file-info",
+      "handler": "src/server.rs:2973"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/{}/file-preview",
+      "handler": "src/server.rs:2973"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/{}/images/{}",
+      "handler": "src/server.rs:2934"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/{}/models",
+      "handler": "src/server.rs:3143"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/{}/pdf",
+      "handler": "src/server.rs:2701"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/{}/queued-images/{}",
+      "handler": "src/server.rs:2934"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/{}/rewind-preview",
+      "handler": "src/server.rs:3051"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sessions/{}/state",
+      "handler": "src/server.rs:3148"
+    },
+    {
+      "method": "GET",
+      "path": "/api/settings",
+      "handler": "src/server.rs:2803"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sidebar",
+      "handler": "src/server.rs:2769"
+    },
+    {
+      "method": "GET",
+      "path": "/api/state",
+      "handler": "src/server.rs:2735"
+    },
+    {
+      "method": "GET",
+      "path": "/api/ticket",
+      "handler": "src/server.rs:2672"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workbench/bootstrap.js",
+      "handler": "src/server.rs:2688"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workbench/{}",
+      "handler": "src/server.rs:2698",
+      "actions": [
+        "advanced",
+        "connections",
+        "csv",
+        "files",
+        "git",
+        "git-commit",
+        "git-diff",
+        "git-summary",
+        "health",
+        "limits",
+        "model-metadata",
+        "scripts",
+        "skills",
+        "state",
+        "tasks",
+        "terminals",
+        "trash",
+        "usage",
+        "workspaces"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/login",
+      "handler": "src/server.rs:3233"
+    },
+    {
+      "method": "POST",
+      "path": "/api/logout",
+      "handler": "src/server.rs:3255"
+    },
+    {
+      "method": "POST",
+      "path": "/api/mcp",
+      "handler": "src/server.rs:3260"
+    },
+    {
+      "method": "POST",
+      "path": "/api/model-icons",
+      "handler": "src/server.rs:3162"
+    },
+    {
+      "method": "POST",
+      "path": "/api/projects",
+      "handler": "src/server.rs:3209"
+    },
+    {
+      "method": "POST",
+      "path": "/api/provider",
+      "handler": "src/server.rs:3250"
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions",
+      "handler": "src/server.rs:3204"
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions/{}/{}",
+      "handler": "src/server.rs:3344",
+      "actions": [
+        "branch",
+        "config",
+        "delete",
+        "file-action",
+        "flag",
+        "interrupt",
+        "message",
+        "put-back",
+        "revert-files",
+        "rewind",
+        "shell",
+        "suggestion",
+        "title",
+        "undo",
+        "unqueue"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/settings",
+      "handler": "src/server.rs:3214"
+    },
+    {
+      "method": "POST",
+      "path": "/api/shutdown",
+      "handler": "src/server.rs:3182"
+    },
+    {
+      "method": "POST",
+      "path": "/api/trust",
+      "handler": "src/server.rs:3198"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workbench/{}",
+      "handler": "src/server.rs:3179",
+      "actions": [
+        "advanced",
+        "cleanup",
+        "connection",
+        "connection-models",
+        "editor",
+        "endpoint-key",
+        "git",
+        "limits-install",
+        "open-folder",
+        "promote",
+        "purge",
+        "repair-config",
+        "restore",
+        "save-as",
+        "scripts",
+        "skill",
+        "state",
+        "terminal"
+      ]
+    }
+  ],
+  "js_exemptions": [
+    {
+      "route": "GET /api/sessions/{}/rewind-preview",
+      "reason": "JS 真调用但提取器看不见：app.js:5681-5682 经变量拼接 const base=`/api/sessions/${id}`; api(`${base}/rewind-preview?n=${n}`)，字面量不以 /api 开头。非死端点，删 JS 调用时本豁免不会自动变 stale，需人工复核。"
+    },
+    {
+      "route": "GET /api/workbench/csv",
+      "reason": "无任何调用方（src/web、desktop、tests 均无 csv action 引用；页面 CSV 预览走 sessions file-preview 的 kind=csv，app.js:2476）。handler workbench.rs:1923 为 parity 保留，疑似死端点【待 crui 决定删否】，删 handler 时本豁免随 --update 消失。"
+    },
+    {
+      "route": "GET /api/workbench/state",
+      "reason": "页面不经此端点读状态：服务端 bootstrap.js 注入 window.freehandSavedState（server.rs:2688-2693，auth.js 以 script 标签加载）。GET state 仅 server.rs:5702 测试引用，保留作外部/桌面读取面。"
+    },
+    {
+      "route": "POST /api/logout",
+      "reason": "Web 页无调用：现 UI 退出/删凭据走 connection/settings（workbench.js），sign_out handler server.rs:2069/3255 仅测试 server.rs:5147 引用。parity/外部调用保留【待 crui 决定删否】。"
+    },
+    {
+      "route": "POST /api/provider",
+      "reason": "Web 页无调用：现 UI 设默认走 post connection operation=activate（workbench.js:1406/1509/2028），use_service handler server.rs:2032/3250 仅测试 server.rs:5157 引用。parity/外部调用保留【待 crui 决定删否】。"
+    },
+    {
+      "route": "POST /api/shutdown",
+      "reason": "非 Web 调用方：daemon 停后台服务 src/daemon.rs:351、桌面壳 desktop/main.js:376 与 desktop/updates.js:118。页面不调是设计如此。"
+    },
+    {
+      "route": "POST /api/workbench/state",
+      "reason": "JS 真调用但覆盖口径看不见：state.js:54 字面量 fetch POST /api/workbench/state（草稿同步），另 desktop/main.js:364 同调。workbench action 覆盖只认 panels/workbench 动态名，字面量方法不可判，故登记；非死端点。"
+    }
+  ]
+}

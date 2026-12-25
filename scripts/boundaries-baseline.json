@@ -1,0 +1,1483 @@
+{
+  "schema_version": 1,
+  "generated_by": "scripts/check_boundaries.py --update",
+  "head_at_generation": "7d6eec4",
+  "modules": {
+    "count": 54,
+    "names": [
+      "acp",
+      "acp_mcp",
+      "agent",
+      "attachments",
+      "auth",
+      "brand",
+      "calltrace",
+      "cli",
+      "compaction",
+      "connections",
+      "control",
+      "copilot",
+      "daemon",
+      "export",
+      "fold",
+      "forget",
+      "gitflow",
+      "handoff",
+      "harbor",
+      "hooks",
+      "html_preview",
+      "imagefiles",
+      "inputs",
+      "judge",
+      "judgebackend",
+      "limits",
+      "mcp",
+      "memory",
+      "meter",
+      "modelicons",
+      "modelmetadata",
+      "osutil",
+      "progress",
+      "providers",
+      "safepath",
+      "scan",
+      "server",
+      "session",
+      "shellenv",
+      "snapshots",
+      "stats",
+      "style",
+      "suggestions",
+      "term",
+      "terminal_theme",
+      "terminals",
+      "testlog",
+      "tui",
+      "turngate",
+      "ui",
+      "usercommands",
+      "workbench",
+      "workbench_state",
+      "wsclient"
+    ]
+  },
+  "edges": {
+    "count": 230,
+    "pairs": [
+      [
+        "acp",
+        "acp_mcp"
+      ],
+      [
+        "acp",
+        "agent"
+      ],
+      [
+        "acp",
+        "control"
+      ],
+      [
+        "acp",
+        "mcp"
+      ],
+      [
+        "acp",
+        "osutil"
+      ],
+      [
+        "acp",
+        "session"
+      ],
+      [
+        "acp_mcp",
+        "mcp"
+      ],
+      [
+        "acp_mcp",
+        "osutil"
+      ],
+      [
+        "acp_mcp",
+        "session"
+      ],
+      [
+        "agent",
+        "auth"
+      ],
+      [
+        "agent",
+        "calltrace"
+      ],
+      [
+        "agent",
+        "compaction"
+      ],
+      [
+        "agent",
+        "copilot"
+      ],
+      [
+        "agent",
+        "fold"
+      ],
+      [
+        "agent",
+        "forget"
+      ],
+      [
+        "agent",
+        "handoff"
+      ],
+      [
+        "agent",
+        "imagefiles"
+      ],
+      [
+        "agent",
+        "judge"
+      ],
+      [
+        "agent",
+        "judgebackend"
+      ],
+      [
+        "agent",
+        "memory"
+      ],
+      [
+        "agent",
+        "osutil"
+      ],
+      [
+        "agent",
+        "progress"
+      ],
+      [
+        "agent",
+        "providers"
+      ],
+      [
+        "agent",
+        "session"
+      ],
+      [
+        "agent",
+        "shellenv"
+      ],
+      [
+        "agent",
+        "testlog"
+      ],
+      [
+        "agent",
+        "turngate"
+      ],
+      [
+        "agent",
+        "ui"
+      ],
+      [
+        "attachments",
+        "providers"
+      ],
+      [
+        "auth",
+        "osutil"
+      ],
+      [
+        "brand",
+        "meter"
+      ],
+      [
+        "cli",
+        "acp"
+      ],
+      [
+        "cli",
+        "acp_mcp"
+      ],
+      [
+        "cli",
+        "agent"
+      ],
+      [
+        "cli",
+        "auth"
+      ],
+      [
+        "cli",
+        "calltrace"
+      ],
+      [
+        "cli",
+        "connections"
+      ],
+      [
+        "cli",
+        "copilot"
+      ],
+      [
+        "cli",
+        "daemon"
+      ],
+      [
+        "cli",
+        "export"
+      ],
+      [
+        "cli",
+        "hooks"
+      ],
+      [
+        "cli",
+        "judge"
+      ],
+      [
+        "cli",
+        "mcp"
+      ],
+      [
+        "cli",
+        "memory"
+      ],
+      [
+        "cli",
+        "osutil"
+      ],
+      [
+        "cli",
+        "providers"
+      ],
+      [
+        "cli",
+        "safepath"
+      ],
+      [
+        "cli",
+        "scan"
+      ],
+      [
+        "cli",
+        "server"
+      ],
+      [
+        "cli",
+        "session"
+      ],
+      [
+        "cli",
+        "stats"
+      ],
+      [
+        "cli",
+        "style"
+      ],
+      [
+        "cli",
+        "ui"
+      ],
+      [
+        "cli",
+        "usercommands"
+      ],
+      [
+        "compaction",
+        "osutil"
+      ],
+      [
+        "compaction",
+        "providers"
+      ],
+      [
+        "connections",
+        "agent"
+      ],
+      [
+        "connections",
+        "auth"
+      ],
+      [
+        "connections",
+        "copilot"
+      ],
+      [
+        "connections",
+        "osutil"
+      ],
+      [
+        "connections",
+        "providers"
+      ],
+      [
+        "connections",
+        "session"
+      ],
+      [
+        "connections",
+        "workbench"
+      ],
+      [
+        "control",
+        "agent"
+      ],
+      [
+        "control",
+        "attachments"
+      ],
+      [
+        "control",
+        "compaction"
+      ],
+      [
+        "control",
+        "export"
+      ],
+      [
+        "control",
+        "hooks"
+      ],
+      [
+        "control",
+        "imagefiles"
+      ],
+      [
+        "control",
+        "inputs"
+      ],
+      [
+        "control",
+        "judge"
+      ],
+      [
+        "control",
+        "mcp"
+      ],
+      [
+        "control",
+        "memory"
+      ],
+      [
+        "control",
+        "osutil"
+      ],
+      [
+        "control",
+        "providers"
+      ],
+      [
+        "control",
+        "server"
+      ],
+      [
+        "control",
+        "session"
+      ],
+      [
+        "control",
+        "snapshots"
+      ],
+      [
+        "control",
+        "suggestions"
+      ],
+      [
+        "control",
+        "ui"
+      ],
+      [
+        "control",
+        "workbench"
+      ],
+      [
+        "copilot",
+        "auth"
+      ],
+      [
+        "copilot",
+        "osutil"
+      ],
+      [
+        "daemon",
+        "agent"
+      ],
+      [
+        "daemon",
+        "auth"
+      ],
+      [
+        "daemon",
+        "osutil"
+      ],
+      [
+        "daemon",
+        "server"
+      ],
+      [
+        "export",
+        "agent"
+      ],
+      [
+        "export",
+        "providers"
+      ],
+      [
+        "export",
+        "session"
+      ],
+      [
+        "fold",
+        "compaction"
+      ],
+      [
+        "gitflow",
+        "auth"
+      ],
+      [
+        "gitflow",
+        "workbench"
+      ],
+      [
+        "handoff",
+        "agent"
+      ],
+      [
+        "handoff",
+        "imagefiles"
+      ],
+      [
+        "handoff",
+        "osutil"
+      ],
+      [
+        "handoff",
+        "providers"
+      ],
+      [
+        "harbor",
+        "agent"
+      ],
+      [
+        "harbor",
+        "mcp"
+      ],
+      [
+        "hooks",
+        "agent"
+      ],
+      [
+        "hooks",
+        "auth"
+      ],
+      [
+        "hooks",
+        "mcp"
+      ],
+      [
+        "hooks",
+        "osutil"
+      ],
+      [
+        "hooks",
+        "session"
+      ],
+      [
+        "html_preview",
+        "auth"
+      ],
+      [
+        "imagefiles",
+        "osutil"
+      ],
+      [
+        "inputs",
+        "agent"
+      ],
+      [
+        "inputs",
+        "attachments"
+      ],
+      [
+        "inputs",
+        "osutil"
+      ],
+      [
+        "inputs",
+        "session"
+      ],
+      [
+        "judge",
+        "fold"
+      ],
+      [
+        "judge",
+        "forget"
+      ],
+      [
+        "judge",
+        "testlog"
+      ],
+      [
+        "judge",
+        "turngate"
+      ],
+      [
+        "judgebackend",
+        "auth"
+      ],
+      [
+        "judgebackend",
+        "judge"
+      ],
+      [
+        "limits",
+        "agent"
+      ],
+      [
+        "limits",
+        "auth"
+      ],
+      [
+        "mcp",
+        "acp_mcp"
+      ],
+      [
+        "mcp",
+        "agent"
+      ],
+      [
+        "mcp",
+        "auth"
+      ],
+      [
+        "mcp",
+        "osutil"
+      ],
+      [
+        "memory",
+        "auth"
+      ],
+      [
+        "memory",
+        "osutil"
+      ],
+      [
+        "providers",
+        "agent"
+      ],
+      [
+        "providers",
+        "auth"
+      ],
+      [
+        "providers",
+        "calltrace"
+      ],
+      [
+        "providers",
+        "copilot"
+      ],
+      [
+        "providers",
+        "imagefiles"
+      ],
+      [
+        "providers",
+        "wsclient"
+      ],
+      [
+        "server",
+        "agent"
+      ],
+      [
+        "server",
+        "attachments"
+      ],
+      [
+        "server",
+        "auth"
+      ],
+      [
+        "server",
+        "connections"
+      ],
+      [
+        "server",
+        "control"
+      ],
+      [
+        "server",
+        "copilot"
+      ],
+      [
+        "server",
+        "daemon"
+      ],
+      [
+        "server",
+        "export"
+      ],
+      [
+        "server",
+        "gitflow"
+      ],
+      [
+        "server",
+        "html_preview"
+      ],
+      [
+        "server",
+        "mcp"
+      ],
+      [
+        "server",
+        "modelicons"
+      ],
+      [
+        "server",
+        "osutil"
+      ],
+      [
+        "server",
+        "providers"
+      ],
+      [
+        "server",
+        "session"
+      ],
+      [
+        "server",
+        "terminals"
+      ],
+      [
+        "server",
+        "ui"
+      ],
+      [
+        "server",
+        "usercommands"
+      ],
+      [
+        "server",
+        "workbench"
+      ],
+      [
+        "server",
+        "workbench_state"
+      ],
+      [
+        "session",
+        "agent"
+      ],
+      [
+        "session",
+        "auth"
+      ],
+      [
+        "session",
+        "compaction"
+      ],
+      [
+        "session",
+        "connections"
+      ],
+      [
+        "session",
+        "copilot"
+      ],
+      [
+        "session",
+        "export"
+      ],
+      [
+        "session",
+        "handoff"
+      ],
+      [
+        "session",
+        "imagefiles"
+      ],
+      [
+        "session",
+        "judge"
+      ],
+      [
+        "session",
+        "mcp"
+      ],
+      [
+        "session",
+        "memory"
+      ],
+      [
+        "session",
+        "modelmetadata"
+      ],
+      [
+        "session",
+        "osutil"
+      ],
+      [
+        "session",
+        "providers"
+      ],
+      [
+        "session",
+        "safepath"
+      ],
+      [
+        "session",
+        "snapshots"
+      ],
+      [
+        "session",
+        "ui"
+      ],
+      [
+        "shellenv",
+        "osutil"
+      ],
+      [
+        "snapshots",
+        "auth"
+      ],
+      [
+        "snapshots",
+        "osutil"
+      ],
+      [
+        "snapshots",
+        "safepath"
+      ],
+      [
+        "snapshots",
+        "session"
+      ],
+      [
+        "stats",
+        "agent"
+      ],
+      [
+        "stats",
+        "session"
+      ],
+      [
+        "style",
+        "meter"
+      ],
+      [
+        "suggestions",
+        "agent"
+      ],
+      [
+        "suggestions",
+        "session"
+      ],
+      [
+        "term",
+        "brand"
+      ],
+      [
+        "term",
+        "meter"
+      ],
+      [
+        "term",
+        "style"
+      ],
+      [
+        "term",
+        "tui"
+      ],
+      [
+        "terminal_theme",
+        "style"
+      ],
+      [
+        "terminals",
+        "osutil"
+      ],
+      [
+        "tui",
+        "meter"
+      ],
+      [
+        "tui",
+        "osutil"
+      ],
+      [
+        "tui",
+        "usercommands"
+      ],
+      [
+        "turngate",
+        "testlog"
+      ],
+      [
+        "ui",
+        "agent"
+      ],
+      [
+        "ui",
+        "attachments"
+      ],
+      [
+        "ui",
+        "auth"
+      ],
+      [
+        "ui",
+        "brand"
+      ],
+      [
+        "ui",
+        "calltrace"
+      ],
+      [
+        "ui",
+        "cli"
+      ],
+      [
+        "ui",
+        "connections"
+      ],
+      [
+        "ui",
+        "copilot"
+      ],
+      [
+        "ui",
+        "export"
+      ],
+      [
+        "ui",
+        "hooks"
+      ],
+      [
+        "ui",
+        "inputs"
+      ],
+      [
+        "ui",
+        "mcp"
+      ],
+      [
+        "ui",
+        "meter"
+      ],
+      [
+        "ui",
+        "osutil"
+      ],
+      [
+        "ui",
+        "providers"
+      ],
+      [
+        "ui",
+        "session"
+      ],
+      [
+        "ui",
+        "snapshots"
+      ],
+      [
+        "ui",
+        "style"
+      ],
+      [
+        "ui",
+        "term"
+      ],
+      [
+        "ui",
+        "terminal_theme"
+      ],
+      [
+        "ui",
+        "tui"
+      ],
+      [
+        "ui",
+        "usercommands"
+      ],
+      [
+        "usercommands",
+        "auth"
+      ],
+      [
+        "usercommands",
+        "session"
+      ],
+      [
+        "workbench",
+        "agent"
+      ],
+      [
+        "workbench",
+        "auth"
+      ],
+      [
+        "workbench",
+        "compaction"
+      ],
+      [
+        "workbench",
+        "connections"
+      ],
+      [
+        "workbench",
+        "control"
+      ],
+      [
+        "workbench",
+        "gitflow"
+      ],
+      [
+        "workbench",
+        "judge"
+      ],
+      [
+        "workbench",
+        "limits"
+      ],
+      [
+        "workbench",
+        "mcp"
+      ],
+      [
+        "workbench",
+        "memory"
+      ],
+      [
+        "workbench",
+        "osutil"
+      ],
+      [
+        "workbench",
+        "providers"
+      ],
+      [
+        "workbench",
+        "safepath"
+      ],
+      [
+        "workbench",
+        "server"
+      ],
+      [
+        "workbench",
+        "session"
+      ],
+      [
+        "workbench",
+        "terminals"
+      ],
+      [
+        "workbench",
+        "ui"
+      ],
+      [
+        "workbench",
+        "workbench_state"
+      ],
+      [
+        "workbench_state",
+        "auth"
+      ]
+    ],
+    "bidirectional": [
+      [
+        "acp_mcp",
+        "mcp"
+      ],
+      [
+        "agent",
+        "handoff"
+      ],
+      [
+        "agent",
+        "providers"
+      ],
+      [
+        "agent",
+        "session"
+      ],
+      [
+        "agent",
+        "ui"
+      ],
+      [
+        "cli",
+        "ui"
+      ],
+      [
+        "connections",
+        "session"
+      ],
+      [
+        "connections",
+        "workbench"
+      ],
+      [
+        "control",
+        "server"
+      ],
+      [
+        "control",
+        "workbench"
+      ],
+      [
+        "daemon",
+        "server"
+      ],
+      [
+        "export",
+        "session"
+      ],
+      [
+        "gitflow",
+        "workbench"
+      ],
+      [
+        "server",
+        "workbench"
+      ],
+      [
+        "session",
+        "snapshots"
+      ],
+      [
+        "session",
+        "ui"
+      ]
+    ]
+  },
+  "pub": {
+    "item_count": 1738,
+    "field_count": 558,
+    "crate_count": 54,
+    "by_file": {
+      "acp.rs": {
+        "item": 13,
+        "field": 2
+      },
+      "acp_mcp.rs": {
+        "item": 18,
+        "field": 4
+      },
+      "agent.rs": {
+        "item": 120,
+        "field": 70
+      },
+      "attachments.rs": {
+        "item": 7,
+        "field": 0
+      },
+      "auth.rs": {
+        "item": 44,
+        "field": 8
+      },
+      "brand.rs": {
+        "item": 26,
+        "field": 11
+      },
+      "calltrace.rs": {
+        "item": 16,
+        "field": 11
+      },
+      "cli.rs": {
+        "item": 12,
+        "field": 0
+      },
+      "compaction.rs": {
+        "item": 23,
+        "field": 5
+      },
+      "connections.rs": {
+        "item": 22,
+        "field": 0
+      },
+      "control.rs": {
+        "item": 69,
+        "field": 3
+      },
+      "copilot.rs": {
+        "item": 21,
+        "field": 7
+      },
+      "daemon.rs": {
+        "item": 12,
+        "field": 0
+      },
+      "export.rs": {
+        "item": 13,
+        "field": 0
+      },
+      "fold.rs": {
+        "item": 6,
+        "field": 7
+      },
+      "forget.rs": {
+        "item": 19,
+        "field": 19
+      },
+      "gitflow.rs": {
+        "item": 17,
+        "field": 0
+      },
+      "handoff.rs": {
+        "item": 73,
+        "field": 85
+      },
+      "harbor.rs": {
+        "item": 25,
+        "field": 15
+      },
+      "hooks.rs": {
+        "item": 21,
+        "field": 9
+      },
+      "html_preview.rs": {
+        "item": 10,
+        "field": 0
+      },
+      "imagefiles.rs": {
+        "item": 7,
+        "field": 0
+      },
+      "inputs.rs": {
+        "item": 27,
+        "field": 11
+      },
+      "judge.rs": {
+        "item": 56,
+        "field": 58
+      },
+      "judgebackend.rs": {
+        "item": 15,
+        "field": 7
+      },
+      "limits.rs": {
+        "item": 11,
+        "field": 0
+      },
+      "main.rs": {
+        "item": 0,
+        "field": 0
+      },
+      "mcp.rs": {
+        "item": 37,
+        "field": 5
+      },
+      "memory.rs": {
+        "item": 47,
+        "field": 20
+      },
+      "meter.rs": {
+        "item": 42,
+        "field": 12
+      },
+      "modelicons.rs": {
+        "item": 8,
+        "field": 0
+      },
+      "modelmetadata.rs": {
+        "item": 15,
+        "field": 0
+      },
+      "osutil.rs": {
+        "item": 28,
+        "field": 0
+      },
+      "progress.rs": {
+        "item": 10,
+        "field": 1
+      },
+      "providers.rs": {
+        "item": 179,
+        "field": 17
+      },
+      "safepath.rs": {
+        "item": 8,
+        "field": 0
+      },
+      "scan.rs": {
+        "item": 5,
+        "field": 5
+      },
+      "server.rs": {
+        "item": 32,
+        "field": 4
+      },
+      "session.rs": {
+        "item": 80,
+        "field": 0
+      },
+      "shellenv.rs": {
+        "item": 4,
+        "field": 0
+      },
+      "snapshots.rs": {
+        "item": 41,
+        "field": 3
+      },
+      "stats.rs": {
+        "item": 9,
+        "field": 8
+      },
+      "style.rs": {
+        "item": 13,
+        "field": 0
+      },
+      "suggestions.rs": {
+        "item": 22,
+        "field": 4
+      },
+      "term.rs": {
+        "item": 16,
+        "field": 0
+      },
+      "terminal_theme.rs": {
+        "item": 13,
+        "field": 3
+      },
+      "terminals.rs": {
+        "item": 7,
+        "field": 4
+      },
+      "testlog.rs": {
+        "item": 18,
+        "field": 15
+      },
+      "tui.rs": {
+        "item": 134,
+        "field": 39
+      },
+      "turngate.rs": {
+        "item": 19,
+        "field": 16
+      },
+      "ui.rs": {
+        "item": 175,
+        "field": 63
+      },
+      "usercommands.rs": {
+        "item": 7,
+        "field": 0
+      },
+      "workbench.rs": {
+        "item": 46,
+        "field": 4
+      },
+      "workbench_state.rs": {
+        "item": 6,
+        "field": 0
+      },
+      "wsclient.rs": {
+        "item": 14,
+        "field": 3
+      }
+    }
+  },
+  "statics": {
+    "count": 39,
+    "thread_local_count": 3,
+    "entries": [
+      {
+        "file": "auth.rs",
+        "name": "GOOGLE",
+        "type": "OnceLock<tokio::sync::Mutex<GoogleCreds>>"
+      },
+      {
+        "file": "auth.rs",
+        "name": "PRIVATE_HOMES",
+        "type": "OnceLock<Mutex<HashSet<PathBuf>>>"
+      },
+      {
+        "file": "cli.rs",
+        "name": "RUNTIME",
+        "type": "OnceLock<tokio::runtime::Runtime>"
+      },
+      {
+        "file": "cli.rs",
+        "name": "SIGINT",
+        "type": "std::sync::atomic::AtomicBool"
+      },
+      {
+        "file": "copilot.rs",
+        "name": "PROBED",
+        "type": "std::sync::OnceLock<bool>"
+      },
+      {
+        "file": "daemon.rs",
+        "name": "SIGTERM",
+        "type": "AtomicBool"
+      },
+      {
+        "file": "export.rs",
+        "name": "KNOWN_CALLS",
+        "type": "std::cell::Cell<usize>"
+      },
+      {
+        "file": "gitflow.rs",
+        "name": "GH_WHICH",
+        "type": "std::cell::RefCell<Option<Option<PathBuf>>>"
+      },
+      {
+        "file": "gitflow.rs",
+        "name": "PRS",
+        "type": "Mutex<Option<PrCache>>"
+      },
+      {
+        "file": "handoff.rs",
+        "name": "COUNTER",
+        "type": "AtomicU64"
+      },
+      {
+        "file": "harbor.rs",
+        "name": "COUNTER",
+        "type": "AtomicU64"
+      },
+      {
+        "file": "hooks.rs",
+        "name": "COUNTER",
+        "type": "std::sync::atomic::AtomicU64"
+      },
+      {
+        "file": "hooks.rs",
+        "name": "LAST",
+        "type": "Mutex<Option<Instant>>"
+      },
+      {
+        "file": "html_preview.rs",
+        "name": "COUNTER",
+        "type": "AtomicU64"
+      },
+      {
+        "file": "inputs.rs",
+        "name": "COUNTER",
+        "type": "AtomicUsize"
+      },
+      {
+        "file": "inputs.rs",
+        "name": "COUNTER",
+        "type": "AtomicUsize"
+      },
+      {
+        "file": "limits.rs",
+        "name": "CACHE",
+        "type": "OnceLock<Mutex<HashMap<String, (f64, Value)>>>"
+      },
+      {
+        "file": "limits.rs",
+        "name": "TEST_ENV",
+        "type": "std::cell::RefCell<Option<(std::ffi::OsString, PathBuf)>>"
+      },
+      {
+        "file": "memory.rs",
+        "name": "NEXT_ID",
+        "type": "AtomicU64"
+      },
+      {
+        "file": "meter.rs",
+        "name": "ORIGIN",
+        "type": "OnceLock<Instant>"
+      },
+      {
+        "file": "modelicons.rs",
+        "name": "INDEX",
+        "type": "OnceLock<Map<String, Value>>"
+      },
+      {
+        "file": "modelmetadata.rs",
+        "name": "DATA",
+        "type": "OnceLock<Option<Map<String, Value>>>"
+      },
+      {
+        "file": "modelmetadata.rs",
+        "name": "EFFORTS",
+        "type": "OnceLock<Map<String, Value>>"
+      },
+      {
+        "file": "modelmetadata.rs",
+        "name": "MODELS",
+        "type": "OnceLock<Map<String, Value>>"
+      },
+      {
+        "file": "osutil.rs",
+        "name": "COUNTER",
+        "type": "AtomicU64"
+      },
+      {
+        "file": "server.rs",
+        "name": "FILES",
+        "type": "OnceLock<HashMap<String, (Vec<u8>, &'static str)>>"
+      },
+      {
+        "file": "session.rs",
+        "name": "CACHE",
+        "type": "Mutex<Option<Cached>>"
+      },
+      {
+        "file": "session.rs",
+        "name": "CACHE",
+        "type": "Mutex<Option<Cached>>"
+      },
+      {
+        "file": "session.rs",
+        "name": "CACHE",
+        "type": "Mutex<Option<std::collections::HashMap<PathBuf, Entry>>>"
+      },
+      {
+        "file": "session.rs",
+        "name": "ENV_LOCK",
+        "type": "std::sync::Mutex<()>"
+      },
+      {
+        "file": "snapshots.rs",
+        "name": "NEXT",
+        "type": "AtomicU64"
+      },
+      {
+        "file": "style.rs",
+        "name": "ASKED",
+        "type": "Mutex<Option<Option<String>>>"
+      },
+      {
+        "file": "suggestions.rs",
+        "name": "NEXT",
+        "type": "AtomicUsize"
+      },
+      {
+        "file": "terminals.rs",
+        "name": "COUNTER",
+        "type": "AtomicU64"
+      },
+      {
+        "file": "ui.rs",
+        "name": "INPUT",
+        "type": "std::sync::OnceLock<Arc<Mutex<std::sync::mpsc::Receiver<UiEvent>>>>"
+      },
+      {
+        "file": "ui.rs",
+        "name": "MODELS_SEEN",
+        "type": "Mutex<Option<ModelsSeen>>"
+      },
+      {
+        "file": "ui.rs",
+        "name": "MODELS_WARMING",
+        "type": "Mutex<Option<HashSet<ModelsKey>>>"
+      },
+      {
+        "file": "ui.rs",
+        "name": "RUNTIME",
+        "type": "std::sync::OnceLock<Arc<tokio::runtime::Runtime>>"
+      },
+      {
+        "file": "ui.rs",
+        "name": "WARM",
+        "type": "std::sync::atomic::AtomicBool"
+      }
+    ]
+  }
+}
