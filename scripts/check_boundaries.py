@@ -21,6 +21,11 @@ Extraction rules (task spec section 3):
   file-scoped dynamic-name call sites (panels/workbench get/post/request,
   app.js at()).
 
+The SSE contract section (P3 wire-types route C, minimal) snapshots the
+event type/field sets Rust emits against the types/fields app.js reads;
+see scripts/sse-contract.snapshot.json. REST response fields are not
+covered yet.
+
 Known blind spots: macro-generated references are invisible to static
 extraction; JS method (GET vs POST) cannot be determined for literal paths;
 at() names are checked against the union of GET/POST session actions.
@@ -179,17 +184,38 @@ def _cfg_implies_test(expr):
     return False
 
 
-def remove_test_mods(stripped):
-    """Blank out #[cfg(test)] mod name { ... } blocks (newlines preserved)."""
-    out = list(stripped)
+def _test_mod_ranges(stripped):
+    ranges = []
     for m in _CFG_ATTR.finditer(stripped):
         if not _cfg_implies_test(m.group(1)):
             continue
         item = _NEXT_ITEM.match(stripped, m.end())
         if not item or item.group(1) != "{":
             continue
-        end = _brace_end(stripped, item.end() - 1)
-        for j in range(m.start(), end):
+        ranges.append((m.start(), _brace_end(stripped, item.end() - 1)))
+    return ranges
+
+
+def remove_test_mods(stripped):
+    """Blank out #[cfg(test)] mod name { ... } blocks (newlines preserved)."""
+    out = list(stripped)
+    for start, end in _test_mod_ranges(stripped):
+        for j in range(start, end):
+            if out[j] != "\n":
+                out[j] = " "
+    return "".join(out)
+
+
+def blank_test_mods_raw(raw):
+    """Blank #[cfg(test)] mod blocks in raw source (literals elsewhere kept).
+
+    The SSE contract extraction needs string literals, so it cannot work on
+    the stripped text; test ranges are located on the stripped twin (same
+    length/newlines) and blanked in the raw text.
+    """
+    out = list(raw)
+    for start, end in _test_mod_ranges(strip_rust(raw)):
+        for j in range(start, end):
             if out[j] != "\n":
                 out[j] = " "
     return "".join(out)
@@ -665,6 +691,206 @@ def extract_js():
 
 
 # --------------------------------------------------------------------------
+# SSE contract (P3 wire-types, route C minimal: SSE only, no REST fields)
+# --------------------------------------------------------------------------
+#
+# Rust side, anchored on the emit channel so provider-wire "type" values
+# (input_text, function_call, ...) never enter the set:
+# - typed event constructions `obj(json!({"type": "...", ...}))` in
+#   control.rs / server.rs: the type value plus the object's top-level keys;
+# - `.insert("field", ...)` on event-shaped receivers (event/entry/last/
+#   idle/stopped/hello/ordered) in the same two files;
+# - agent.rs `observe("retry"|"transport_fallback", json!({...}))` payloads,
+#   which control.rs extends verbatim into the emitted event;
+# - the envelope fields Inner::emit stamps (seq/boot/session/turn), which
+#   appear in no construction literal.
+# JS side (src/web/app.js, the only file reading ev.*):
+# - `switch (ev.type)` case names, `ev.type === "..."`, string lists tested
+#   with `.includes(ev.type)`, and the CALL_THROUGH / FOLDS_LIVE sets;
+# - `ev.<field>` reads.
+# Comparison mirrors the route snapshot: the Rust sets must match the
+# snapshot exactly (growth is a manual snapshot edit, --update only locks
+# in shrinkage), and every JS type/field must exist on the Rust side or
+# carry a js_exemptions entry with a reason.
+
+_SSE_ENVELOPE_FIELDS = {"seq", "boot", "session", "turn"}
+_SSE_INSERT_RECEIVERS = ("event", "entry", "last", "idle", "stopped", "hello", "ordered")
+
+
+def _json_object_end(src, open_index):
+    """Index just past the } matching src[open_index], string-aware."""
+    depth, j, n = 0, open_index, len(src)
+    while j < n:
+        ch = src[j]
+        if ch == '"':
+            j += 1
+            while j < n and src[j] != '"':
+                j += 2 if src[j] == "\\" else 1
+            j += 1
+            continue
+        if ch in "{[(":
+            depth += 1
+        elif ch in "}])":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+        j += 1
+    return n
+
+
+def _json_top_keys(body):
+    """Top-level "key": names of a json! object literal body (braces incl.)."""
+    keys, depth, i, n = [], 0, 0, len(body)
+    while i < n:
+        ch = body[i]
+        if ch == '"':
+            j = i + 1
+            while j < n and body[j] != '"':
+                j += 2 if body[j] == "\\" else 1
+            k = j + 1
+            while k < n and body[k] in " \t\n":
+                k += 1
+            if depth == 1 and k < n and body[k] == ":":
+                keys.append(body[i + 1 : j])
+            i = j + 1
+            continue
+        if ch in "{[(":
+            depth += 1
+        elif ch in "}])":
+            depth -= 1
+        i += 1
+    return keys
+
+
+def extract_sse():
+    rust_types, rust_fields = set(), set(_SSE_ENVELOPE_FIELDS)
+    for fname in ("control.rs", "server.rs"):
+        raw = blank_test_mods_raw((SRC / fname).read_text(encoding="utf-8"))
+        for m in re.finditer(r"obj\(json!\(\{", raw):
+            open_index = m.end() - 1
+            body = raw[open_index : _json_object_end(raw, open_index)]
+            keys = _json_top_keys(body)
+            type_match = re.search(r'"type"\s*:\s*"([^"]+)"', body)
+            if type_match and "type" in keys:
+                rust_types.add(type_match.group(1))
+                rust_fields.update(keys)
+        insert = re.compile(
+            r"\b(?:%s)\.insert\(\"([a-z_][a-z0-9_]*)\"" % "|".join(_SSE_INSERT_RECEIVERS)
+        )
+        rust_fields.update(insert.findall(raw))
+    agent = blank_test_mods_raw((SRC / "agent.rs").read_text(encoding="utf-8"))
+    for m in re.finditer(
+        r'observe\(\s*"(?:retry|transport_fallback)"\s*,\s*&?json!\(\{', agent
+    ):
+        open_index = m.end() - 1
+        body = agent[open_index : _json_object_end(agent, open_index)]
+        rust_fields.update(_json_top_keys(body))
+
+    app = (WEB / "app.js").read_text(encoding="utf-8")
+    js_types = set(re.findall(r'\bev\.type\s*===\s*"([^"]+)"', app))
+    switch = re.search(r"switch \(ev\.type\) \{", app)
+    if not switch:
+        raise CheckerError("app.js switch (ev.type) not found; SSE extraction anchor moved")
+    open_index = switch.end() - 1
+    block = app[open_index : _json_object_end(app, open_index)]
+    js_types.update(re.findall(r'\bcase "([^"]+)":', block))
+    for lst in re.findall(r"\[([^\]]*)\]\.includes\(ev\.type\)", app):
+        js_types.update(re.findall(r'"([^"]+)"', lst))
+    for name in ("CALL_THROUGH", "FOLDS_LIVE"):
+        m = re.search(r"const %s = new Set\(\[([^\]]*)\]\)" % name, app)
+        if m:
+            js_types.update(re.findall(r'"([^"]+)"', m.group(1)))
+    js_fields = set(re.findall(r"\bev\.([A-Za-z_]\w*)", app))
+    return {
+        "rust_types": sorted(rust_types),
+        "rust_fields": sorted(rust_fields),
+        "js_types": sorted(js_types),
+        "js_fields": sorted(js_fields),
+    }
+
+
+def sse_uncovered(sse):
+    """(unknown_types, unknown_fields): JS reads with no Rust counterpart."""
+    return (
+        sorted(set(sse["js_types"]) - set(sse["rust_types"])),
+        sorted(set(sse["js_fields"]) - set(sse["rust_fields"])),
+    )
+
+
+def build_sse_snapshot(sse, old_snapshot):
+    unknown_types, unknown_fields = sse_uncovered(sse)
+    old_reasons = {}
+    if old_snapshot:
+        for entry in old_snapshot.get("js_exemptions", []):
+            key = ("type", entry["type"]) if "type" in entry else ("field", entry.get("field"))
+            old_reasons[key] = entry.get("reason", "TODO")
+    exemptions = [
+        {"type": name, "reason": old_reasons.get(("type", name), "TODO")}
+        for name in unknown_types
+    ] + [
+        {"field": name, "reason": old_reasons.get(("field", name), "TODO")}
+        for name in unknown_fields
+    ]
+    return {
+        "schema_version": 1,
+        "generated_by": "scripts/check_boundaries.py --update",
+        "event_types": sse["rust_types"],
+        "event_fields": sse["rust_fields"],
+        "js_exemptions": exemptions,
+    }
+
+
+def compare_sse(sse, snapshot):
+    fails = []
+    for label, new, old in (
+        ("event type", set(sse["rust_types"]), set(snapshot["event_types"])),
+        ("event field", set(sse["rust_fields"]), set(snapshot["event_fields"])),
+    ):
+        for name in sorted(new - old):
+            fails.append(
+                f"FAIL sse: new {label} {name} not in snapshot. "
+                "Update scripts/sse-contract.snapshot.json in this PR with justification."
+            )
+        for name in sorted(old - new):
+            fails.append(
+                f"FAIL sse: snapshot {label} {name} no longer emitted (stale); "
+                "run --update to lock in the shrinkage"
+            )
+    unknown_types, unknown_fields = sse_uncovered(sse)
+    exemptions = {}
+    for entry in snapshot.get("js_exemptions", []):
+        key = ("type", entry["type"]) if "type" in entry else ("field", entry.get("field"))
+        exemptions[key] = entry.get("reason", "")
+    needed = {("type", n) for n in unknown_types} | {("field", n) for n in unknown_fields}
+    for kind, name in sorted(needed):
+        if (kind, name) not in exemptions:
+            fails.append(
+                f"FAIL sse: JS reads event {kind} {name} but Rust never emits it "
+                "and no js_exemptions entry covers it"
+            )
+        elif exemptions[(kind, name)].strip() in ("", "TODO"):
+            fails.append(
+                f"FAIL sse: exemption for event {kind} {name} reason is TODO; "
+                "fill in why the page reads a field Rust does not emit"
+            )
+    for kind, name in sorted(set(exemptions) - needed):
+        fails.append(
+            f"FAIL sse: exemption for event {kind} {name} is stale "
+            "(Rust emits it now or JS stopped reading it); run --update"
+        )
+    return fails
+
+
+def sse_growth_reasons(sse, snapshot):
+    reasons = []
+    for name in sorted(set(sse["rust_types"]) - set(snapshot["event_types"])):
+        reasons.append(f"new SSE event type {name}")
+    for name in sorted(set(sse["rust_fields"]) - set(snapshot["event_fields"])):
+        reasons.append(f"new SSE event field {name}")
+    return reasons
+
+
+# --------------------------------------------------------------------------
 # Dump
 # --------------------------------------------------------------------------
 
@@ -673,10 +899,11 @@ def extract_all():
     rust = extract_rust(modules)
     routes = extract_routes()
     js = extract_js()
-    return rust, routes, js
+    sse = extract_sse()
+    return rust, routes, js, sse
 
 
-def dump(rust, routes, js):
+def dump(rust, routes, js, sse):
     edges = rust["edges"]
     out_degree = {}
     for a, _b in edges:
@@ -713,6 +940,10 @@ def dump(rust, routes, js):
         f"JS workbench dynamic: GET {len(js['workbench_dynamic']['GET'])},"
         f" POST {len(js['workbench_dynamic']['POST'])}",
         f"JS at() names: {len(js['session_at_names'])} ({', '.join(js['session_at_names'])})",
+        f"SSE contract: Rust {len(sse['rust_types'])} types / {len(sse['rust_fields'])} fields,"
+        f" JS reads {len(sse['js_types'])} types / {len(sse['js_fields'])} fields",
+        "SSE types: " + ", ".join(sse["rust_types"]),
+        "SSE fields: " + ", ".join(sse["rust_fields"]),
     ]
     return "\n".join(lines)
 
@@ -723,6 +954,7 @@ def dump(rust, routes, js):
 
 BASELINE_PATH = ROOT / "scripts" / "boundaries-baseline.json"
 SNAPSHOT_PATH = ROOT / "scripts" / "endpoints.snapshot.json"
+SSE_SNAPSHOT_PATH = ROOT / "scripts" / "sse-contract.snapshot.json"
 
 
 def _head_short():
@@ -1045,7 +1277,7 @@ def _write_json(path, data):
     return True
 
 
-def run_update(rust, routes, js):
+def run_update(rust, routes, js, sse):
     if rust["statics"]["static_mut_count"]:
         print(
             "FAIL static mut: hard ban, refusing to write it into the baseline",
@@ -1054,8 +1286,13 @@ def run_update(rust, routes, js):
         return 1
     old_baseline = _load_json(BASELINE_PATH) if BASELINE_PATH.exists() else None
     old_snapshot = _load_json(SNAPSHOT_PATH) if SNAPSHOT_PATH.exists() else None
+    old_sse_snapshot = (
+        _load_json(SSE_SNAPSHOT_PATH) if SSE_SNAPSHOT_PATH.exists() else None
+    )
     if old_baseline is not None and old_snapshot is not None:
         reasons = growth_reasons(rust, routes, old_baseline, old_snapshot)
+        if old_sse_snapshot is not None:
+            reasons += sse_growth_reasons(sse, old_sse_snapshot)
         if reasons:
             print("Refusing baseline growth:", file=sys.stderr)
             for reason in reasons:
@@ -1068,22 +1305,28 @@ def run_update(rust, routes, js):
             return 1
     baseline = build_baseline(rust)
     snapshot = build_snapshot(routes, js, old_snapshot)
+    sse_snapshot = build_sse_snapshot(sse, old_sse_snapshot)
     changed = [
         str(p.relative_to(ROOT))
-        for p, data in ((BASELINE_PATH, baseline), (SNAPSHOT_PATH, snapshot))
+        for p, data in (
+            (BASELINE_PATH, baseline),
+            (SNAPSHOT_PATH, snapshot),
+            (SSE_SNAPSHOT_PATH, sse_snapshot),
+        )
         if _write_json(p, data)
     ]
     print("updated: " + (", ".join(changed) if changed else "baselines already up to date"))
-    fails = compare(rust, routes, js, baseline, snapshot)
+    fails = compare(rust, routes, js, baseline, snapshot) + compare_sse(sse, sse_snapshot)
     for line in fails:
         print(line, file=sys.stderr)
     return 1 if fails else 0
 
 
-def run_check(rust, routes, js):
+def run_check(rust, routes, js, sse):
     baseline = _load_json(BASELINE_PATH)
     snapshot = _load_json(SNAPSHOT_PATH)
-    fails = compare(rust, routes, js, baseline, snapshot)
+    sse_snapshot = _load_json(SSE_SNAPSHOT_PATH)
+    fails = compare(rust, routes, js, baseline, snapshot) + compare_sse(sse, sse_snapshot)
     if fails:
         for line in fails:
             print(line, file=sys.stderr)
@@ -1098,7 +1341,8 @@ def run_check(rust, routes, js):
         f"boundaries OK: {len(rust['edges'])} edges ({len(rust['bidirectional'])} bidirectional), "
         f"pub {rust['pub']['item_count']}+{rust['pub']['field_count']}, "
         f"statics {rust['statics']['count']}, routes GET {get_n}/POST {post_n} patterns, "
-        f"JS refs {js['literal_hits']}"
+        f"JS refs {js['literal_hits']}, "
+        f"SSE {len(sse['rust_types'])} types/{len(sse['rust_fields'])} fields"
     )
     return 0
 
@@ -1110,16 +1354,16 @@ def main(argv):
         print(f"usage: check_boundaries.py [--dump|--json|--update]", file=sys.stderr)
         return 2
     try:
-        rust, routes, js = extract_all()
+        rust, routes, js, sse = extract_all()
         if argv == ["--json"]:
-            print(json.dumps({"rust": rust, "routes": routes, "js": js}, indent=2, sort_keys=True))
+            print(json.dumps({"rust": rust, "routes": routes, "js": js, "sse": sse}, indent=2, sort_keys=True))
             return 0
         if argv == ["--dump"]:
-            print(dump(rust, routes, js))
+            print(dump(rust, routes, js, sse))
             return 0
         if argv == ["--update"]:
-            return run_update(rust, routes, js)
-        return run_check(rust, routes, js)
+            return run_update(rust, routes, js, sse)
+        return run_check(rust, routes, js, sse)
     except CheckerError as exc:
         print(f"check_boundaries: {exc}", file=sys.stderr)
         return 2
