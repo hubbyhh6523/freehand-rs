@@ -32,14 +32,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
-use crate::agent::{plan_signs, VERSION};
+use crate::agent::VERSION;
 use crate::auth;
+pub use crate::control::ApiError;
 use crate::control::{history, history_each, ControlError, Controller, IMAGES_MAX};
 use crate::html_preview::{HtmlPreviews, HTML_FILES};
 use crate::workbench::{self, Failure as WorkbenchFailure, Workbench, WorkbenchError};
 use crate::{
-    attachments, connections, copilot, export, gitflow, mcp, modelicons, providers, session, ui,
-    usercommands, workbench_state,
+    attachments, connections, copilot, export, gitflow, mcp, modelicons, present, providers,
+    session, ui, usercommands, workbench_state,
 };
 
 const PING_S: f64 = 15.0; // a comment line this often keeps an idle event stream open
@@ -145,42 +146,6 @@ fn keys() -> Vec<(String, String, String, String)> {
         })
         .collect()
 }
-
-#[derive(Debug, Clone)]
-pub struct ApiError {
-    pub status: u16,
-    pub payload: Map<String, Value>,
-}
-
-impl ApiError {
-    pub fn new(status: u16, message: impl Into<String>) -> Self {
-        Self::code(status, message, "error")
-    }
-
-    pub fn code(status: u16, message: impl Into<String>, code: &str) -> Self {
-        let mut payload = Map::new();
-        payload.insert("error".into(), json!(message.into()));
-        payload.insert("code".into(), json!(code));
-        ApiError { status, payload }
-    }
-
-    pub fn extra(mut self, key: &str, value: Value) -> Self {
-        self.payload.insert(key.into(), value);
-        self
-    }
-
-    pub fn message(&self) -> String {
-        py_str(self.payload.get("error"))
-    }
-}
-
-impl std::fmt::Display for ApiError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.message())
-    }
-}
-
-impl std::error::Error for ApiError {}
 
 /// How a route can fail, and the reply each failure gets (the original's except chain).
 #[derive(Debug)]
@@ -1715,8 +1680,8 @@ impl Hub {
             "image_max_bytes": attachments::budget(&fresh),
             "model": fresh.get("model").cloned().unwrap_or(Value::Null),
             "reasoning_effort": fresh.get("reasoning_effort").cloned().unwrap_or(Value::Null),
-            "models_scope": ui::models_scope(&fresh),
-            "service": ui::service_text(&fresh, ""),
+            "models_scope": present::models_scope(&fresh),
+            "service": present::service_text(&fresh, ""),
             "connection": fresh.get("connection_id").cloned()
                 .filter(|v| truthy(Some(v))).unwrap_or(json!("current")),
             // An open conversation can still use a different connection from the
@@ -1728,7 +1693,7 @@ impl Hub {
             "trust": cwd.and_then(session::trust),
             "project": cwd.map(session::project_key),
             "efforts": session::model_efforts(&fresh, None),
-            "default_efforts": ui::EFFORTS,
+            "default_efforts": present::EFFORTS,
             "theme": settings.get("web_theme").cloned()
                 .filter(|v| truthy(Some(v))).unwrap_or(json!("dark")),
             // Not set, the page shows thoughts as text (the terminal, short of room,
@@ -1873,7 +1838,7 @@ impl Hub {
         }
         if name == providers::RESPONSES && base == own {
             return Some(
-                if plan_signs(settings) {
+                if session::plan_signs(settings) {
                     "chatgpt"
                 } else {
                     "openai"

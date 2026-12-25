@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 
 use crate::agent::{base_model, default_config, Agent};
-use crate::{auth, connections, mcp, modelmetadata, osutil, providers, safepath, ui};
+use crate::{auth, connections, copilot, mcp, modelmetadata, osutil, present, providers, safepath};
 
 pub const DEFAULT_MODEL: &str = "gpt-6.1-sol";
 pub const DEFAULT_CATALOG_URL: &str = "https://models.dev/api.json";
@@ -208,6 +208,209 @@ pub const CONTEXT_WINDOWS: &[(&str, i64)] = &[
 
 /// Built-in service presets for `freehand login <service>` (label, provider, api_key_env,
 /// api_base, default_model), in the Python dict's order.
+/// `freehand login <service>` saves an API key under the variable the provider reads it from:
+/// (service, label, provider, variable name).
+pub const KEY_SERVICES: &[(&str, &str, &str, &str)] = &[
+    ("openai", "OpenAI", providers::RESPONSES, "OPENAI_API_KEY"),
+    (
+        "anthropic",
+        "Anthropic",
+        providers::ANTHROPIC,
+        "ANTHROPIC_API_KEY",
+    ),
+    (
+        "openrouter",
+        "OpenRouter",
+        providers::CHAT,
+        "OPENROUTER_API_KEY",
+    ),
+    ("aimlapi", "AI/ML API", providers::CHAT, "AIMLAPI_API_KEY"),
+    ("gemini", "Google Gemini", providers::CHAT, "GEMINI_API_KEY"),
+    ("deepseek", "DeepSeek", providers::CHAT, "DEEPSEEK_API_KEY"),
+    ("kimi", "Moonshot Kimi", providers::CHAT, "MOONSHOT_API_KEY"),
+    (
+        "kimi-cn",
+        "Moonshot Kimi (CN)",
+        providers::CHAT,
+        "MOONSHOT_API_KEY",
+    ),
+    ("qwen", "Alibaba Qwen", providers::CHAT, "DASHSCOPE_API_KEY"),
+    (
+        "qwen-cn",
+        "Alibaba Qwen (CN)",
+        providers::CHAT,
+        "DASHSCOPE_API_KEY",
+    ),
+    ("zai", "Z.ai GLM", providers::CHAT, "ZAI_API_KEY"),
+    ("zhipu", "Zhipu GLM (CN)", providers::CHAT, "ZHIPU_API_KEY"),
+    ("minimax", "MiniMax", providers::CHAT, "MINIMAX_API_KEY"),
+    (
+        "minimax-cn",
+        "MiniMax (CN)",
+        providers::CHAT,
+        "MINIMAX_API_KEY",
+    ),
+    ("xai", "xAI", providers::CHAT, "XAI_API_KEY"),
+    ("groq", "Groq", providers::CHAT, "GROQ_API_KEY"),
+    ("mistral", "Mistral", providers::CHAT, "MISTRAL_API_KEY"),
+    (
+        "bedrock",
+        "Amazon Bedrock",
+        providers::ANTHROPIC,
+        "AWS_BEARER_TOKEN_BEDROCK",
+    ),
+    (
+        "bedrock-openai",
+        "Bedrock (OpenAI API)",
+        providers::CHAT,
+        "AWS_BEARER_TOKEN_BEDROCK",
+    ),
+    (
+        "azure",
+        "Azure OpenAI",
+        providers::RESPONSES,
+        "AZURE_OPENAI_API_KEY",
+    ),
+    (
+        "azure-claude",
+        "Azure Foundry Claude",
+        providers::ANTHROPIC,
+        "ANTHROPIC_FOUNDRY_API_KEY",
+    ),
+];
+
+/// Services that take the person's Google Cloud sign-in instead of a key: `login` only names
+/// the project. (service, label, provider)
+pub const GOOGLE_SERVICES: &[(&str, &str, &str)] = &[
+    ("vertex", "Google Vertex AI", providers::CHAT),
+    ("vertex-claude", "Vertex AI Claude", providers::ANTHROPIC),
+];
+
+/// Save an API key under *name* in auth.json (nowhere else) and, when it is the only credential
+/// there is or *default* is set, make its provider (and service preset) the one new sessions
+/// use. Returns what to tell the person, and whether another provider/service is still the
+/// default.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_key(
+    label: &str,
+    provider: Option<&str>,
+    name: &str,
+    key: &str,
+    default: bool,
+    service: Option<&str>,
+    places: Option<&Map<String, Value>>,
+    model: Option<&str>,
+) -> Result<(Vec<String>, bool), String> {
+    let store = auth::Store::new(None);
+    let others = store.has_login()
+        || copilot::ready()
+        || KEY_SERVICES
+            .iter()
+            .any(|(_, _, _, var)| providers::api_key(Some(var)).is_some());
+    store
+        .set_api_key(name, Some(key))
+        .map_err(|e| e.to_string())?;
+    let mut said = vec![format!(
+        "Saved in {} (only your account can read it). It is used when {name} is not set in the environment.",
+        store.path.display()
+    )];
+    let Some(provider) = provider else {
+        said.push(format!(
+            "Name it in the settings that use it: \"api_key_env\": \"{name}\"."
+        ));
+        return Ok((said, false));
+    };
+    let extra = service_settings(service.unwrap_or_default(), places, model)?;
+    let settings = load_settings();
+    let current = settings
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or(providers::RESPONSES);
+    let same_service = current == provider
+        && extra
+            .iter()
+            .filter(|(k, _)| k.as_str() != "model")
+            .all(|(k, v)| settings.get(k) == Some(v));
+    if default || (!same_service && !others) {
+        // the only credential there is: use it
+        let dropped = set_default_provider(provider, Some(&extra))?;
+        said.push(format!(
+            "New sessions use {label}{}",
+            if dropped.is_empty() {
+                ".".to_string()
+            } else {
+                format!(
+                    " (removed the previous provider's {} from {}).",
+                    dropped.join(", "),
+                    settings_path().display()
+                )
+            }
+        ));
+        return Ok((said, false));
+    }
+    Ok((said, !same_service))
+}
+
+/// On a machine reached over SSH, or in a container, the browser that signs in is on another
+/// computer, and the sign-in ends at 127.0.0.1 on this one, which that browser cannot reach.
+/// What to do about it, or None here.
+pub fn remote_sign_in(port: u16) -> Option<String> {
+    if std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
+        return Some(format!(
+            "This is a remote machine: the sign-in ends at 127.0.0.1:{port} here. Forward that port from \
+             your own computer first (ssh -L {port}:127.0.0.1:{port} <this host>), then open the link there."
+        ));
+    }
+    if Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists() {
+        return Some(format!(
+            "This is a container: the sign-in ends at 127.0.0.1:{port} inside it, which your browser cannot \
+             reach. Sign in on your own machine instead (see docs/container.md), or publish the port."
+        ));
+    }
+    None
+}
+
+/// Whether the ChatGPT sign-in signs this config's calls (agent.py `plan_signs`).
+pub fn plan_signs(cfg: &Map<String, Value>) -> bool {
+    let provider = cfg
+        .get("provider")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(providers::RESPONSES);
+    if provider != providers::RESPONSES {
+        return false;
+    }
+    let mode = cfg
+        .get("auth")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto");
+    if mode != "auto" {
+        return mode == "chatgpt";
+    }
+    let api_base = cfg
+        .get("api_base")
+        .filter(|v| truthy(Some(v)))
+        .map(|v| py_str(Some(v)))
+        .unwrap_or_else(|| providers::Provider::Responses.api_base().to_string());
+    if api_base.trim_end_matches('/')
+        != providers::Provider::Responses
+            .api_base()
+            .trim_end_matches('/')
+    {
+        return false;
+    }
+    if let Some(env) = cfg.get("api_key_env").filter(|v| truthy(Some(v))) {
+        let env = py_str(Some(env));
+        if env != providers::Provider::Responses.api_key_env()
+            && providers::api_key(Some(&env)).is_some()
+        {
+            return false;
+        }
+    }
+    auth::Store::new(None).has_login()
+}
+
 pub fn services() -> Map<String, Value> {
     let spec = |pairs: &[(&str, Value)]| -> Value {
         Value::Object(
@@ -3731,7 +3934,10 @@ pub fn export_markdown(d: &Path, max_output_lines: usize) -> String {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                out.push(format!("> ◉ The model viewed {}", ui::viewed_note(&viewed)));
+                out.push(format!(
+                    "> ◉ The model viewed {}",
+                    present::viewed_note(&viewed)
+                ));
                 out.push(String::new());
             }
             "transcript_edit" => {
@@ -3751,7 +3957,7 @@ pub fn export_markdown(d: &Path, max_output_lines: usize) -> String {
                 );
                 out.push(format!(
                     "> ↺ {who} the context: {}",
-                    ui::edit_note(&note_data)
+                    present::edit_note(&note_data)
                 ));
                 out.push(String::new());
             }

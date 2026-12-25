@@ -33,84 +33,6 @@ pub const DIST: &str = "freehand-ai"; // the distribution name; the command and 
 pub const SOURCE: &str = "git+https://github.com/microsoft/FreeHand"; // where install.sh builds it from; not on PyPI yet
 pub const CHECK_MODEL: &str = "gpt-6.1-sol"; // live checks use this model by default, not the benchmark model (gpt-6-astra)
 
-/// `freehand login <service>` saves an API key under the variable the provider reads it from:
-/// (service, label, provider, variable name).
-pub const KEY_SERVICES: &[(&str, &str, &str, &str)] = &[
-    ("openai", "OpenAI", providers::RESPONSES, "OPENAI_API_KEY"),
-    (
-        "anthropic",
-        "Anthropic",
-        providers::ANTHROPIC,
-        "ANTHROPIC_API_KEY",
-    ),
-    (
-        "openrouter",
-        "OpenRouter",
-        providers::CHAT,
-        "OPENROUTER_API_KEY",
-    ),
-    ("aimlapi", "AI/ML API", providers::CHAT, "AIMLAPI_API_KEY"),
-    ("gemini", "Google Gemini", providers::CHAT, "GEMINI_API_KEY"),
-    ("deepseek", "DeepSeek", providers::CHAT, "DEEPSEEK_API_KEY"),
-    ("kimi", "Moonshot Kimi", providers::CHAT, "MOONSHOT_API_KEY"),
-    (
-        "kimi-cn",
-        "Moonshot Kimi (CN)",
-        providers::CHAT,
-        "MOONSHOT_API_KEY",
-    ),
-    ("qwen", "Alibaba Qwen", providers::CHAT, "DASHSCOPE_API_KEY"),
-    (
-        "qwen-cn",
-        "Alibaba Qwen (CN)",
-        providers::CHAT,
-        "DASHSCOPE_API_KEY",
-    ),
-    ("zai", "Z.ai GLM", providers::CHAT, "ZAI_API_KEY"),
-    ("zhipu", "Zhipu GLM (CN)", providers::CHAT, "ZHIPU_API_KEY"),
-    ("minimax", "MiniMax", providers::CHAT, "MINIMAX_API_KEY"),
-    (
-        "minimax-cn",
-        "MiniMax (CN)",
-        providers::CHAT,
-        "MINIMAX_API_KEY",
-    ),
-    ("xai", "xAI", providers::CHAT, "XAI_API_KEY"),
-    ("groq", "Groq", providers::CHAT, "GROQ_API_KEY"),
-    ("mistral", "Mistral", providers::CHAT, "MISTRAL_API_KEY"),
-    (
-        "bedrock",
-        "Amazon Bedrock",
-        providers::ANTHROPIC,
-        "AWS_BEARER_TOKEN_BEDROCK",
-    ),
-    (
-        "bedrock-openai",
-        "Bedrock (OpenAI API)",
-        providers::CHAT,
-        "AWS_BEARER_TOKEN_BEDROCK",
-    ),
-    (
-        "azure",
-        "Azure OpenAI",
-        providers::RESPONSES,
-        "AZURE_OPENAI_API_KEY",
-    ),
-    (
-        "azure-claude",
-        "Azure Foundry Claude",
-        providers::ANTHROPIC,
-        "ANTHROPIC_FOUNDRY_API_KEY",
-    ),
-];
-
-/// Services that take the person's Google Cloud sign-in instead of a key: `login` only names
-/// the project. (service, label, provider)
-pub const GOOGLE_SERVICES: &[(&str, &str, &str)] = &[
-    ("vertex", "Google Vertex AI", providers::CHAT),
-    ("vertex-claude", "Vertex AI Claude", providers::ANTHROPIC),
-];
-
 pub const UNTRUSTED_HEADLESS: &str =
     "This folder is not trusted, so its AGENTS.md and project skills are left out. To load them, \
     run `freehand` here once and trust the folder.";
@@ -884,14 +806,17 @@ fn parse_into(parser: &Parser, args: &[String], ns: &mut Namespace) -> Result<()
 // ---- the parser tree (cli.py main's argparse definitions) ------------------------------------------------------- //
 
 fn key_service_choices() -> Vec<&'static str> {
-    KEY_SERVICES.iter().map(|(name, _, _, _)| *name).collect()
+    session::KEY_SERVICES
+        .iter()
+        .map(|(name, _, _, _)| *name)
+        .collect()
 }
 
 fn build_parser() -> Parser {
     let login_choices: Vec<&'static str> = {
         let mut v = vec!["chatgpt", "copilot"];
         v.extend(key_service_choices());
-        v.extend(GOOGLE_SERVICES.iter().map(|(name, _, _)| *name));
+        v.extend(session::GOOGLE_SERVICES.iter().map(|(name, _, _)| *name));
         v
     };
     let logout_choices: Vec<&'static str> = {
@@ -1666,72 +1591,10 @@ fn key_target(ns: &Namespace) -> Option<(String, Option<&'static str>, String)> 
         return Some((name.to_string(), None, name.to_string()));
     }
     let service = ns_str(ns, "service").unwrap_or_default();
-    KEY_SERVICES
+    session::KEY_SERVICES
         .iter()
         .find(|(name, _, _, _)| *name == service)
         .map(|(_, label, provider, var)| (label.to_string(), Some(*provider), var.to_string()))
-}
-
-/// Save an API key under *name* in auth.json (nowhere else) and, when it is the only credential
-/// there is or *default* is set, make its provider (and service preset) the one new sessions
-/// use. Returns what to tell the person, and whether another provider/service is still the
-/// default.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn save_key(
-    label: &str,
-    provider: Option<&str>,
-    name: &str,
-    key: &str,
-    default: bool,
-    service: Option<&str>,
-    places: Option<&Map<String, Value>>,
-    model: Option<&str>,
-) -> Result<(Vec<String>, bool), String> {
-    let store = auth::Store::new(None);
-    let others = store.has_login()
-        || copilot::ready()
-        || KEY_SERVICES
-            .iter()
-            .any(|(_, _, _, var)| providers::api_key(Some(var)).is_some());
-    store
-        .set_api_key(name, Some(key))
-        .map_err(|e| e.to_string())?;
-    let mut said = vec![format!(
-        "Saved in {} (only your account can read it). It is used when {name} is not set in the environment.",
-        store.path.display()
-    )];
-    let Some(provider) = provider else {
-        said.push(format!(
-            "Name it in the settings that use it: \"api_key_env\": \"{name}\"."
-        ));
-        return Ok((said, false));
-    };
-    let extra = session::service_settings(service.unwrap_or_default(), places, model)?;
-    let settings = session::load_settings();
-    let current = ns_str(&settings, "provider").unwrap_or(providers::RESPONSES);
-    let same_service = current == provider
-        && extra
-            .iter()
-            .filter(|(k, _)| k.as_str() != "model")
-            .all(|(k, v)| settings.get(k) == Some(v));
-    if default || (!same_service && !others) {
-        // the only credential there is: use it
-        let dropped = session::set_default_provider(provider, Some(&extra))?;
-        said.push(format!(
-            "New sessions use {label}{}",
-            if dropped.is_empty() {
-                ".".to_string()
-            } else {
-                format!(
-                    " (removed the previous provider's {} from {}).",
-                    dropped.join(", "),
-                    session::settings_path().display()
-                )
-            }
-        ));
-        return Ok((said, false));
-    }
-    Ok((said, !same_service))
 }
 
 /// A line typed at a terminal, or *offered* when nothing is typed or nobody is there to type it.
@@ -1795,7 +1658,7 @@ fn ask_places(ns: &Namespace, label: &str) -> Option<Map<String, Value>> {
 /// that: requests are signed with their Google Cloud sign-in, which Google's own tools keep.
 fn login_google(ns: &Namespace) -> i32 {
     let service = ns_str(ns, "service").unwrap_or_default();
-    let (_, label, provider) = GOOGLE_SERVICES
+    let (_, label, provider) = session::GOOGLE_SERVICES
         .iter()
         .find(|(name, _, _)| *name == service)
         .copied()
@@ -1873,7 +1736,7 @@ fn login_key(ns: &Namespace, label: &str, provider: Option<&str>, name: &str) ->
         eprintln!("No key given; nothing was saved.");
         return 1;
     }
-    let (said, other_default) = match save_key(
+    let (said, other_default) = match session::save_key(
         label,
         provider,
         name,
@@ -1908,25 +1771,6 @@ fn login_key(ns: &Namespace, label: &str, provider: Option<&str>, name: &str) ->
         );
     }
     0
-}
-
-/// On a machine reached over SSH, or in a container, the browser that signs in is on another
-/// computer, and the sign-in ends at 127.0.0.1 on this one, which that browser cannot reach.
-/// What to do about it, or None here.
-pub fn remote_sign_in(port: u16) -> Option<String> {
-    if std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
-        return Some(format!(
-            "This is a remote machine: the sign-in ends at 127.0.0.1:{port} here. Forward that port from \
-             your own computer first (ssh -L {port}:127.0.0.1:{port} <this host>), then open the link there."
-        ));
-    }
-    if Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists() {
-        return Some(format!(
-            "This is a container: the sign-in ends at 127.0.0.1:{port} inside it, which your browser cannot \
-             reach. Sign in on your own machine instead (see docs/container.md), or publish the port."
-        ));
-    }
-    None
 }
 
 fn open_browser(url: &str) {
@@ -2028,7 +1872,11 @@ fn cmd_login(ns: &Namespace) -> i32 {
     if service == "copilot" && !key_env {
         return login_copilot(ns);
     }
-    if GOOGLE_SERVICES.iter().any(|(name, _, _)| *name == service) && !key_env {
+    if session::GOOGLE_SERVICES
+        .iter()
+        .any(|(name, _, _)| *name == service)
+        && !key_env
+    {
         return login_google(ns);
     }
     if let Some((label, provider, name)) = key_target(ns) {
@@ -2036,7 +1884,7 @@ fn cmd_login(ns: &Namespace) -> i32 {
     }
     let store = auth::Store::new(None);
     let port = ns_i64(ns, "port") as u16;
-    let hint = remote_sign_in(port);
+    let hint = session::remote_sign_in(port);
     if let Some(hint) = &hint {
         eprintln!("{hint}");
     }
@@ -2175,7 +2023,7 @@ fn cmd_status(_ns: &Namespace) -> i32 {
         println!("Not signed in with ChatGPT (`freehand login`).");
     }
     let saved = store.api_keys();
-    let mut names: BTreeSet<String> = KEY_SERVICES
+    let mut names: BTreeSet<String> = session::KEY_SERVICES
         .iter()
         .map(|(_, _, _, var)| var.to_string())
         .collect();
@@ -5496,16 +5344,19 @@ mod tests {
 
     #[test]
     fn key_services_cover_the_login_choices() {
-        assert_eq!(KEY_SERVICES.len(), 21);
+        assert_eq!(session::KEY_SERVICES.len(), 21);
         // aimlapi sits right after openrouter, in both preset lists.
-        let names: Vec<&str> = KEY_SERVICES.iter().map(|(name, _, _, _)| *name).collect();
+        let names: Vec<&str> = session::KEY_SERVICES
+            .iter()
+            .map(|(name, _, _, _)| *name)
+            .collect();
         let at = names.iter().position(|name| *name == "openrouter").unwrap();
         assert_eq!(names[at + 1], "aimlapi");
         assert_eq!(
-            KEY_SERVICES[at + 1],
+            session::KEY_SERVICES[at + 1],
             ("aimlapi", "AI/ML API", providers::CHAT, "AIMLAPI_API_KEY")
         );
-        assert_eq!(GOOGLE_SERVICES.len(), 2);
+        assert_eq!(session::GOOGLE_SERVICES.len(), 2);
         let ns = parse(&["login", "--key-env", "MY_KEY"]).unwrap();
         let (label, provider, name) = key_target(&ns).unwrap();
         assert_eq!(

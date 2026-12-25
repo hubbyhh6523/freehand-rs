@@ -68,6 +68,8 @@ mod modelmetadata;
 #[allow(dead_code)]
 mod osutil;
 #[allow(dead_code)]
+mod present;
+#[allow(dead_code)]
 mod progress;
 #[allow(dead_code)]
 mod providers;

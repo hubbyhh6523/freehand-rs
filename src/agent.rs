@@ -1659,41 +1659,6 @@ pub struct OneShotReply {
     pub tool_calls: usize,
 }
 
-/// Whether the ChatGPT sign-in signs this config's calls (agent.py `plan_signs`).
-pub fn plan_signs(cfg: &Map<String, Value>) -> bool {
-    let provider = cfg
-        .get("provider")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(providers::RESPONSES);
-    if provider != providers::RESPONSES {
-        return false;
-    }
-    let mode = cfg
-        .get("auth")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("auto");
-    if mode != "auto" {
-        return mode == "chatgpt";
-    }
-    let api_base = cfg
-        .get("api_base")
-        .filter(|v| truthy(Some(v)))
-        .map(|v| py_str(Some(v)))
-        .unwrap_or_else(|| Provider::Responses.api_base().to_string());
-    if api_base.trim_end_matches('/') != Provider::Responses.api_base().trim_end_matches('/') {
-        return false;
-    }
-    if let Some(env) = cfg.get("api_key_env").filter(|v| truthy(Some(v))) {
-        let env = py_str(Some(env));
-        if env != Provider::Responses.api_key_env() && providers::api_key(Some(&env)).is_some() {
-            return false;
-        }
-    }
-    auth::Store::new(None).has_login()
-}
-
 // ---- shared state (the callbacks a send needs, reachable while &mut Agent is lent to a provider) ---------------- //
 
 type Observer = Box<dyn FnMut(&str, &Value) + Send>;
@@ -4804,7 +4769,8 @@ impl Agent {
                 .items
                 .iter()
                 .position(|item| {
-                    crate::ui::user_item_text(item).contains(&text) && index <= self.items.len()
+                    crate::present::user_item_text(item).contains(&text)
+                        && index <= self.items.len()
                 })
                 .map(|at| (at, text));
         }
@@ -5593,7 +5559,7 @@ impl Agent {
         if mode == "google" {
             return Ok((Some(auth::google_token(force_refresh).await?), "google"));
         }
-        if plan_signs(cfg) {
+        if crate::session::plan_signs(cfg) {
             return Ok((
                 Some(auth::Store::new(None).access_token(force_refresh).await?),
                 "chatgpt",

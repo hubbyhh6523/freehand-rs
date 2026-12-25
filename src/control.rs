@@ -37,7 +37,7 @@ fn py_str(v: Option<&Value>) -> String {
 use crate::snapshots::{SnapshotEvent, Snapshots};
 use crate::suggestions::Suggestions;
 use crate::{
-    attachments, compaction, export, hooks, inputs, judge, memory, providers, session, ui,
+    attachments, compaction, export, hooks, inputs, judge, memory, present, providers, session,
 };
 
 pub const OUTPUT_MAX: usize = 20000; // characters of a command's output sent to an interface; the whole is in the session
@@ -70,6 +70,42 @@ impl std::fmt::Display for ControlError {
 
 impl std::error::Error for ControlError {}
 
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    pub status: u16,
+    pub payload: Map<String, Value>,
+}
+
+impl ApiError {
+    pub fn new(status: u16, message: impl Into<String>) -> Self {
+        Self::code(status, message, "error")
+    }
+
+    pub fn code(status: u16, message: impl Into<String>, code: &str) -> Self {
+        let mut payload = Map::new();
+        payload.insert("error".into(), json!(message.into()));
+        payload.insert("code".into(), json!(code));
+        ApiError { status, payload }
+    }
+
+    pub fn extra(mut self, key: &str, value: Value) -> Self {
+        self.payload.insert(key.into(), value);
+        self
+    }
+
+    pub fn message(&self) -> String {
+        py_str(self.payload.get("error"))
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message())
+    }
+}
+
+impl std::error::Error for ApiError {}
+
 pub fn edit_event(data: &Map<String, Value>, you: bool) -> Map<String, Value> {
     if truthy(data.get("viewed")) {
         let viewed = data
@@ -79,12 +115,12 @@ pub fn edit_event(data: &Map<String, Value>, you: bool) -> Map<String, Value> {
             .unwrap_or_default();
         return obj(json!({
             "type": "context_edit", "viewed": true,
-            "note": ui::viewed_note(&viewed),
+            "note": present::viewed_note(&viewed),
         }));
     }
     obj(json!({
         "type": "context_edit", "you": you,
-        "note": ui::edit_note(data),
+        "note": present::edit_note(data),
         "tokens_before": data.get("tokens_before").cloned().unwrap_or(Value::Null),
         "tokens_after": data.get("tokens_after_est").cloned().unwrap_or(Value::Null),
     }))
@@ -234,7 +270,7 @@ fn history_each_records(
                 push!(edit_event(&data, truthy(e.get("you"))));
             }
             "compaction" | "compaction_failed" => push!(obj(json!({
-                "type": "compaction", "note": ui::compaction_note(e),
+                "type": "compaction", "note": present::compaction_note(e),
             }))),
             "interrupt" => {
                 if let Some(last) = pending.as_mut() {
@@ -1227,7 +1263,7 @@ impl Inner {
             "compaction_start" => self.emit(obj(json!({"type": "compaction_start"}))),
             "compaction" | "compaction_failed" => {
                 let mut event = obj(json!({
-                    "type": "compaction", "note": ui::compaction_note(&data),
+                    "type": "compaction", "note": present::compaction_note(&data),
                 }));
                 event.insert("state".into(), Value::Object(self.state_map()));
                 self.emit(event);
@@ -1936,7 +1972,7 @@ impl Controller {
     /// an image (by its bytes), and only from the working directory, its Git worktrees,
     /// the session or the temp directories, so a reply cannot put an unrelated file of
     /// the machine on the page.
-    pub fn image_file(&self, raw: &str) -> Result<(Vec<u8>, String), crate::server::ApiError> {
+    pub fn image_file(&self, raw: &str) -> Result<(Vec<u8>, String), ApiError> {
         const IMAGE_FILE_MAX: u64 = 20_000_000;
         let cfg = self.inner.agent_cfg();
         let workdir = cfg
@@ -1962,19 +1998,15 @@ impl Controller {
             || (!roots.iter().any(|root| path.starts_with(root))
                 && !crate::workbench::in_related_worktree(&roots[0], &path))
         {
-            return Err(crate::server::ApiError::new(404, "No such image here."));
+            return Err(ApiError::new(404, "No such image here."));
         }
         if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > IMAGE_FILE_MAX {
-            return Err(crate::server::ApiError::new(
-                413,
-                "The image is too large to show.",
-            ));
+            return Err(ApiError::new(413, "The image is too large to show."));
         }
-        let data = std::fs::read(&path)
-            .map_err(|_| crate::server::ApiError::new(404, "No such image here."))?;
+        let data = std::fs::read(&path).map_err(|_| ApiError::new(404, "No such image here."))?;
         let kind = providers::image_mime(&data);
         if kind.is_empty() {
-            return Err(crate::server::ApiError::new(404, "That is not an image."));
+            return Err(ApiError::new(404, "That is not an image."));
         }
         Ok((data, kind.to_string()))
     }
@@ -2250,18 +2282,18 @@ impl Inner {
             "next_question": cfg.get("next_question") == Some(&Value::Bool(true)),
             "suggestion_turn": suggestion_turn,
             "provider": provider,
-            "models_scope": ui::models_scope(&cfg),
+            "models_scope": present::models_scope(&cfg),
             // Which saved connection it runs on: the picker keeps recent and favorite
             // models per connection.
             "connection": cfg.get("connection_id").cloned()
                 .filter(|v| truthy(Some(v))).unwrap_or(json!("current")),
             "account": self.account(&cfg, &meta),
-            "service": ui::service_text(&cfg, &py_str(meta.get("auth"))),
+            "service": present::service_text(&cfg, &py_str(meta.get("auth"))),
             "context_tokens": meta.get("last_context_tokens").cloned()
                 .filter(|v| truthy(Some(v))).unwrap_or(json!(0)),
             "context_window": cfg.get("context_window").cloned().unwrap_or(Value::Null),
-            "context_share": ui::context_share(&cfg, &meta),
-            "cost": ui::cost_text_meta(&meta, false),
+            "context_share": present::context_share(&cfg, &meta),
+            "cost": present::cost_text_meta(&meta, false),
             "model_calls": meta.get("model_calls").cloned().unwrap_or(json!(0)),
             "since": if busy { json!(asked_at) }
                 else if elsewhere { elsewhere_since.map(|at| json!(at)).unwrap_or(Value::Null) }
@@ -2306,12 +2338,12 @@ impl Inner {
     /// are not where a person in the browser signs in, and a service of its own address
     /// that needs no key is not "not signed in".
     fn account(&self, cfg: &Map<String, Value>, meta: &Map<String, Value>) -> String {
-        let text = ui::plan_text(cfg, meta);
+        let text = present::plan_text(cfg, meta);
         let problem = session::credentials_problem(cfg).ok().flatten();
         if problem.is_none()
             && (text.starts_with("Not signed in")
                 || text.ends_with("no API key")
-                || text.ends_with(ui::NAME_A_KEY))
+                || text.ends_with(present::NAME_A_KEY))
         {
             let base = py_str(cfg.get("api_base"));
             return format!(
@@ -2571,7 +2603,7 @@ impl Inner {
                         format!(
                             "{} takes the effort {}.",
                             py_str(Some(&model)),
-                            ui::efforts_text(&offered)
+                            present::efforts_text(&offered)
                         )
                     },
                 ));
@@ -3210,7 +3242,9 @@ impl Controller {
         let found: Vec<usize> = items
             .iter()
             .enumerate()
-            .filter(|(_, item)| !snippet.is_empty() && ui::user_item_text(item).contains(&snippet))
+            .filter(|(_, item)| {
+                !snippet.is_empty() && present::user_item_text(item).contains(&snippet)
+            })
             .map(|(i, _)| i)
             .collect();
         if let Some(record) = record {

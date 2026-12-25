@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/check_boundaries.py --update",
-  "head_at_generation": "7c3e1cf",
+  "head_at_generation": "1bfbea7",
   "modules": {
-    "count": 54,
+    "count": 55,
     "names": [
       "acp",
       "acp_mcp",
@@ -37,6 +37,7 @@
       "modelicons",
       "modelmetadata",
       "osutil",
+      "present",
       "progress",
       "providers",
       "safepath",
@@ -62,7 +63,7 @@
     ]
   },
   "edges": {
-    "count": 230,
+    "count": 231,
     "pairs": [
       [
         "acp",
@@ -150,6 +151,10 @@
       ],
       [
         "agent",
+        "present"
+      ],
+      [
+        "agent",
         "progress"
       ],
       [
@@ -171,10 +176,6 @@
       [
         "agent",
         "turngate"
-      ],
-      [
-        "agent",
-        "ui"
       ],
       [
         "attachments",
@@ -290,10 +291,6 @@
       ],
       [
         "connections",
-        "agent"
-      ],
-      [
-        "connections",
         "auth"
       ],
       [
@@ -362,11 +359,11 @@
       ],
       [
         "control",
-        "providers"
+        "present"
       ],
       [
         "control",
-        "server"
+        "providers"
       ],
       [
         "control",
@@ -379,10 +376,6 @@
       [
         "control",
         "suggestions"
-      ],
-      [
-        "control",
-        "ui"
       ],
       [
         "control",
@@ -561,6 +554,18 @@
         "osutil"
       ],
       [
+        "present",
+        "auth"
+      ],
+      [
+        "present",
+        "providers"
+      ],
+      [
+        "present",
+        "session"
+      ],
+      [
         "providers",
         "agent"
       ],
@@ -635,6 +640,10 @@
       [
         "server",
         "osutil"
+      ],
+      [
+        "server",
+        "present"
       ],
       [
         "server",
@@ -718,6 +727,10 @@
       ],
       [
         "session",
+        "present"
+      ],
+      [
+        "session",
         "providers"
       ],
       [
@@ -727,10 +740,6 @@
       [
         "session",
         "snapshots"
-      ],
-      [
-        "session",
-        "ui"
       ],
       [
         "shellenv",
@@ -834,10 +843,6 @@
       ],
       [
         "ui",
-        "cli"
-      ],
-      [
-        "ui",
         "connections"
       ],
       [
@@ -866,7 +871,7 @@
       ],
       [
         "ui",
-        "osutil"
+        "present"
       ],
       [
         "ui",
@@ -954,6 +959,10 @@
       ],
       [
         "workbench",
+        "present"
+      ],
+      [
+        "workbench",
         "providers"
       ],
       [
@@ -971,10 +980,6 @@
       [
         "workbench",
         "terminals"
-      ],
-      [
-        "workbench",
-        "ui"
       ],
       [
         "workbench",
@@ -1003,24 +1008,12 @@
         "session"
       ],
       [
-        "agent",
-        "ui"
-      ],
-      [
-        "cli",
-        "ui"
-      ],
-      [
         "connections",
         "session"
       ],
       [
         "connections",
         "workbench"
-      ],
-      [
-        "control",
-        "server"
       ],
       [
         "control",
@@ -1039,23 +1032,23 @@
         "workbench"
       ],
       [
+        "present",
+        "session"
+      ],
+      [
         "server",
         "workbench"
       ],
       [
         "session",
         "snapshots"
-      ],
-      [
-        "session",
-        "ui"
       ]
     ]
   },
   "pub": {
-    "item_count": 1721,
+    "item_count": 1724,
     "field_count": 558,
-    "crate_count": 70,
+    "crate_count": 76,
     "by_file": {
       "acp.rs": {
         "item": 13,
@@ -1066,7 +1059,7 @@
         "field": 4
       },
       "agent.rs": {
-        "item": 120,
+        "item": 119,
         "field": 70
       },
       "attachments.rs": {
@@ -1086,7 +1079,7 @@
         "field": 11
       },
       "cli.rs": {
-        "item": 12,
+        "item": 9,
         "field": 0
       },
       "compaction.rs": {
@@ -1098,8 +1091,8 @@
         "field": 0
       },
       "control.rs": {
-        "item": 69,
-        "field": 3
+        "item": 74,
+        "field": 5
       },
       "copilot.rs": {
         "item": 21,
@@ -1189,6 +1182,10 @@
         "item": 28,
         "field": 0
       },
+      "present.rs": {
+        "item": 19,
+        "field": 0
+      },
       "progress.rs": {
         "item": 10,
         "field": 1
@@ -1206,11 +1203,11 @@
         "field": 5
       },
       "server.rs": {
-        "item": 32,
-        "field": 4
+        "item": 28,
+        "field": 2
       },
       "session.rs": {
-        "item": 80,
+        "item": 84,
         "field": 0
       },
       "shellenv.rs": {
@@ -1258,7 +1255,7 @@
         "field": 16
       },
       "ui.rs": {
-        "item": 175,
+        "item": 158,
         "field": 63
       },
       "usercommands.rs": {

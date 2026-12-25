@@ -28,7 +28,8 @@ use crate::server::{ApiError, Hub};
 use crate::terminals::Terminal;
 use crate::workbench_state;
 use crate::{
-    auth, compaction, connections, gitflow, judge, limits, memory, providers, safepath, session, ui,
+    auth, compaction, connections, gitflow, judge, limits, memory, present, providers, safepath,
+    session,
 };
 
 fn now_s() -> f64 {
@@ -1554,7 +1555,7 @@ impl Workbench {
                         state = "interrupted".to_string();
                     }
                     let config = read_json(&Path::new(&path).join("config.json"));
-                    let service = ui::service_text(&config, &py_str(meta.get("auth")));
+                    let service = present::service_text(&config, &py_str(meta.get("auth")));
                     row.insert(
                         "updated".into(),
                         s.get("updated").cloned().unwrap_or(Value::Null),
@@ -1575,7 +1576,7 @@ impl Workbench {
                     // would cost by key.
                     row.insert(
                         "plan".into(),
-                        json!(ui::PLAN_SERVICES.contains(&service.as_str())),
+                        json!(present::PLAN_SERVICES.contains(&service.as_str())),
                     );
                     row.insert("service".into(), json!(service));
                     row.insert(

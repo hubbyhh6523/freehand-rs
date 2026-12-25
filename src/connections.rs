@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
-use crate::agent::plan_signs;
+use crate::session::plan_signs;
 pub use crate::workbench::WorkbenchError;
 use crate::workbench::{endpoint, require, require_status, validate_advanced};
 use crate::{auth, copilot, providers, session};
