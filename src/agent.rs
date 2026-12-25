@@ -1926,6 +1926,8 @@ pub struct Agent {
     pub steerable: bool,
     pub ws_off: bool,
     pub no_stream_options: bool,
+    /// Capability-failure memory scoped per route (ws_off, no_stream_options).
+    pub capability_memory: std::collections::HashMap<String, (bool, bool)>,
     pub request_ends: Vec<i64>,
     /// Empty means the default `freehand/<version>` (see `user_agent()`).
     pub user_agent: String,
@@ -2021,6 +2023,7 @@ impl Agent {
             steerable: false,
             ws_off: false,
             no_stream_options: false,
+            capability_memory: std::collections::HashMap::new(),
             request_ends: Vec::new(),
             user_agent: String::new(),
             last_transport: String::new(),
@@ -4171,6 +4174,108 @@ impl Agent {
     }
 }
 
+/// Outcome of a shared model switch (P2), for Web/TUI status display.
+/// Diagnostics carry kinds/counts only, never content or credentials.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SwitchOutcome {
+    pub status: String,
+    pub model: String,
+    pub protocol_only: usize,
+    pub omissions: Map<String, Value>,
+    pub revision: Option<u64>,
+    pub window_source: String,
+    pub estimate: u64,
+}
+
+impl SwitchOutcome {
+    fn noop(model: &str, window_source: String) -> Self {
+        Self {
+            status: "applied".into(),
+            model: model.into(),
+            protocol_only: 0,
+            omissions: Map::new(),
+            revision: None,
+            window_source,
+            estimate: 0,
+        }
+    }
+    fn applied(
+        model: &str,
+        protocol_only: usize,
+        omissions: Map<String, Value>,
+        revision: Option<u64>,
+        window_source: String,
+        estimate: u64,
+    ) -> Self {
+        Self {
+            status: "applied".into(),
+            model: model.into(),
+            protocol_only,
+            omissions,
+            revision,
+            window_source,
+            estimate,
+        }
+    }
+    pub fn to_json(&self) -> Value {
+        json!({
+            "status": self.status, "applied_model": self.model,
+            "pending_model": Value::Null, "protocol_only": self.protocol_only,
+            "omissions": self.omissions, "revision": self.revision,
+            "window_source": self.window_source, "estimate": self.estimate,
+            "problem": Value::Null,
+        })
+    }
+}
+
+fn route_key_id(route: &handoff::RouteKey) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        route.provider,
+        route.model,
+        route.endpoint_identity,
+        route.bridge_kind.as_deref().unwrap_or("")
+    )
+}
+
+/// config.json bytes with the switch change set merged over the file
+/// (external keys preserved); a corrupt file refuses the switch.
+fn merged_config_bytes(
+    home: &Path,
+    settings: &Map<String, Value>,
+    model: &str,
+    provider: &str,
+) -> Result<Vec<u8>, String> {
+    let mut cfg: Map<String, Value> = match std::fs::read(home.join("config.json")) {
+        Ok(raw) => serde_json::from_slice::<Value>(&raw)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .ok_or_else(|| "config.json is not a JSON object; old model kept".to_string())?,
+        Err(_) => Map::new(),
+    };
+    for (key, value) in settings {
+        cfg.insert(key.clone(), value.clone());
+    }
+    cfg.insert("model".into(), json!(model));
+    cfg.insert("provider".into(), json!(provider));
+    let mut out = String::new();
+    write_json_py(&Value::Object(cfg), false, Some(1), 0, &mut out);
+    out.push('\n');
+    Ok(out.into_bytes())
+}
+
+fn image_digests(items: &[Value]) -> Vec<String> {
+    let text = serde_json::to_string(items).unwrap_or_default();
+    let mut out = Vec::new();
+    for part in text.split(imagefiles::PREFIX).skip(1) {
+        let digest: String = part.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+        if digest.len() == 64 && !out.contains(&digest) {
+            out.push(digest);
+        }
+    }
+    out
+}
+
 impl Agent {
     // ---- config / prompt / transcript files ---------------------------------------------------------------------- //
     pub fn load_config(&mut self) {
@@ -4275,67 +4380,546 @@ impl Agent {
         }
     }
 
-    /// Interactive, between turns: move the session to another API (agent.py `switch_api`).
-    pub fn switch_api(
+    /// Shared lossless model switch (P2): plan against the authoritative
+    /// history, preflight budget/body, commit one revision, and only then
+    /// move runtime state. `settings` is the resolved target change set
+    /// (gateway route + model_changes + model/effort); internal keys
+    /// `_window_source` / `_vision` carry capability provenance and are
+    /// never persisted. A refusal before the commit point leaves config,
+    /// transcript, HEAD and runtime untouched (an unmigrated session is
+    /// not imported on refusal); an error starting `recovery-required:`
+    /// means HEAD already moved and mirrors must be recovered, never
+    /// reported as switched back.
+    pub fn switch_model(
         &mut self,
         model: &str,
-        provider: &str,
-        settings: Map<String, Value>,
-    ) -> Result<(), String> {
-        // A migrated session's authoritative history must not be
-        // overwritten by the lossy format conversion; the lossless
-        // switch lands in P2.
+        mut settings: Map<String, Value>,
+    ) -> Result<SwitchOutcome, String> {
+        if self.purpose != handoff::RequestPurpose::Conversation {
+            return Err("model switching is a conversation checkpoint".to_string());
+        }
+        let window_source = settings
+            .remove("_window_source")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "unknown".to_string());
+        let vision = settings.remove("_vision").and_then(|v| v.as_bool());
+        self.ensure_items();
         self.handoff_probe()?;
+        self.load_transcript_if_edited("between turns");
+        if let Some(error) = &self.transcript_load_error {
+            return Err(error.clone());
+        }
+        if let Some(error) = &self.handoff_error {
+            if error.contains("committed:") {
+                return Err(format!(
+                    "recovery-required: {error}; recover the committed switch before the next turn"
+                ));
+            }
+        }
+        // Half a tool exchange must not be handed over; existing repair
+        // semantics stay, switching does not synthesize results.
+        let mut target_cfg = self.cfg.clone();
+        for (key, value) in &settings {
+            target_cfg.insert(key.clone(), value.clone());
+        }
+        target_cfg.insert("model".into(), json!(model));
+        let provider_name = target_cfg
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or(self.provider.name())
+            .to_string();
+        let target_provider = providers::get_provider(Some(&provider_name))?;
+        target_cfg.insert("provider".into(), json!(provider_name));
+        let from_route = self.current_route();
+        let to_route = route_from_cfg(target_provider, &target_cfg);
+        let unchanged = settings
+            .iter()
+            .all(|(key, value)| self.cfg.get(key) == Some(value))
+            && py_str(self.cfg.get("model")) == model
+            && self.provider == target_provider;
+        if unchanged && from_route == to_route {
+            return Ok(SwitchOutcome::noop(model, window_source));
+        }
+        // request_extra must not override the authoritative context.
+        if let Some(extra) = target_cfg.get("request_extra").and_then(Value::as_object) {
+            for key in [
+                "model",
+                "messages",
+                "input",
+                "items",
+                "system",
+                "instructions",
+                "prompt",
+                "tools",
+                "tool_choice",
+            ] {
+                if extra.contains_key(key) {
+                    return Err(format!(
+                        "request_extra overrides {key}; refusing this switch (remove it or pick another model)"
+                    ));
+                }
+            }
+        }
+        if self.items.is_empty() && self.handoff.is_none() {
+            // Empty history keeps the custom-model semantics; no import.
+            let config_bytes = merged_config_bytes(&self.h, &settings, model, &provider_name)?;
+            crate::osutil::write_atomic_durable(&self.h.join("config.json"), &config_bytes)
+                .map_err(|e| format!("write config.json: {e}"))?;
+            self.apply_switch_runtime(target_provider, target_cfg, Vec::new(), None);
+            self.journal(
+                "model_switch",
+                obj(json!({"from": from_route.model, "to": model, "empty": true})),
+            );
+            return Ok(SwitchOutcome::applied(
+                model,
+                0,
+                Map::new(),
+                None,
+                window_source,
+                0,
+            ));
+        }
+        // Checkpoint unsaved migrated changes so base_revision is HEAD.
         if self.handoff.is_some() {
+            let dirty = self.handoff.as_deref().is_some_and(|state| {
+                !state.pending_ops.is_empty()
+                    || (state.materialized && self.items != state.projection_items)
+                    || state.route != state.committed_route
+            });
+            if dirty && !self.save_transcript(false) {
+                return Err(
+                    "could not checkpoint the current history before switching; old model kept"
+                        .to_string(),
+                );
+            }
+        }
+        // Authoritative history: committed, or a temporary import shape
+        // for planning only (import commits only after preflight passes).
+        let (history, accepted_revision) = match self.handoff.as_deref() {
+            Some(state) => (state.history.clone(), state.accepted_revision),
+            None => {
+                let captured =
+                    imagefiles::capture(&self.items, self.provider.name(), &self.cfg, &self.h);
+                let items = captured.as_deref().unwrap_or(&self.items);
+                let span_items: Vec<handoff::RawJson> =
+                    items.iter().cloned().map(handoff::RawJson::new).collect();
+                let active_order: Vec<handoff::SourceRef> = (0..span_items.len())
+                    .map(|i| handoff::SourceRef::new(1, i))
+                    .collect();
+                let mut history = handoff::HistoryV1 {
+                    version: 1,
+                    revision: 1,
+                    parent: None,
+                    spans: vec![handoff::NativeSpan {
+                        id: 1,
+                        origin: handoff::Origin {
+                            native_format: from_route.format(),
+                            route: None,
+                        },
+                        items: span_items,
+                    }],
+                    active_order,
+                    overlays: Vec::new(),
+                    policy_bindings: Vec::new(),
+                };
+                history.policy_bindings = desired_bindings(&history, &self.meta);
+                (history, None)
+            }
+        };
+        let has_images = serde_json::to_string(&self.items)
+            .map(|text| {
+                text.contains("freehand-image:")
+                    || text.contains("\"image_url\"")
+                    || text.contains("\"input_image\"")
+                    || text.contains("\"type\":\"image\"")
+                    || text.contains("\"type\": \"image\"")
+            })
+            .unwrap_or(false);
+        let supports_images = vision.unwrap_or(false);
+        if has_images && vision == Some(false) {
+            return Err(format!(
+                "{model} does not accept images; old model kept (pick a vision model)"
+            ));
+        }
+        // Frozen attachment references must still be readable.
+        if has_images {
+            for digest in image_digests(&self.items) {
+                let path = self.h.join(imagefiles::DIRECTORY).join(&digest);
+                if !path.is_file() {
+                    return Err("a frozen image attachment is missing; old model kept".to_string());
+                }
+            }
+        }
+        let next_config: Value = {
+            let mut clean = target_cfg.clone();
+            for key in [
+                "api_key",
+                "apikey",
+                "token",
+                "authorization",
+                "password",
+                "secret",
+            ] {
+                clean.remove(key);
+            }
+            clean.retain(|key, value| {
+                let lower = key.to_ascii_lowercase();
+                lower == "pricing_per_token"
+                    || !(lower.ends_with("_api_key") || lower.ends_with("_token"))
+                    || !value.as_str().is_some_and(|v| !v.is_empty())
+            });
+            Value::Object(clean)
+        };
+        let options = handoff::ProjectionOptions {
+            // Private replay only when staying on the exact same route.
+            proven_private_replay: if from_route == to_route {
+                vec![to_route.clone()]
+            } else {
+                Vec::new()
+            },
+            target_supports_images: supports_images,
+        };
+        let plan = handoff::plan_switch(
+            &history,
+            Some(from_route.clone()),
+            to_route.clone(),
+            next_config,
+            &options,
+        )
+        .map_err(|e| match e {
+            handoff::PlanError::Blocking(ref omissions) => format!(
+                "switch refused: {} (old model kept; counts {})",
+                e,
+                Value::Object(handoff::omission_counts(omissions))
+            ),
+            other => format!("switch refused: {other} (old model kept)"),
+        })?;
+        // Budget preflight against the real next body (system/tools/
+        // images/provider overhead included by construction).
+        let body = self.dry_run_body(target_provider, &target_cfg, &plan.projection.items);
+        let body_model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if !body_model.contains(model) && body_model != model {
+            return Err(format!(
+                "switch refused: assembled body names model {body_model}, not {model}; old model kept"
+            ));
+        }
+        let estimate = (serde_json::to_string(&body).map(|t| t.len()).unwrap_or(0) / 4) as u64
+            + plan.projection.items.len() as u64 * 8;
+        let window = target_cfg
+            .get("context_window")
+            .and_then(Value::as_i64)
+            .filter(|w| *w > 0);
+        let reserve = target_cfg
+            .get("max_output_tokens")
+            .and_then(Value::as_i64)
+            .filter(|v| *v > 0)
+            .unwrap_or(16_384) as u64;
+        match window {
+            None => {
+                return Err(format!(
+                    "switch refused: no reliable context window for {model} and the session has history; \
+                     set model_options context_window or pick a known model (old model kept)"
+                ));
+            }
+            Some(window) if estimate + reserve > window as u64 => {
+                return Err(format!(
+                    "switch refused: estimated next request {estimate} tokens + {reserve} reserve exceeds \
+                     {model} window {window} ({window_source}); compact first or pick a larger window (old model kept)"
+                ));
+            }
+            _ => {}
+        }
+        if let Ok(Some(problem)) = crate::session::credentials_problem(&target_cfg) {
+            return Err(format!("switch refused: {problem} (old model kept)"));
+        }
+        // Preflight passed: import first if needed, then switch commit.
+        let (history, accepted_revision) = if self.handoff.is_none() {
+            self.import_handoff()?;
+            let state = self.handoff.as_deref().expect("imported");
+            (state.history.clone(), state.accepted_revision)
+        } else {
+            (history, accepted_revision)
+        };
+        if handoff::FsHandoffStore::head_revision(&self.h) != Some(history.revision) {
             return Err(
-                "this session uses handoff history; switching API format is not wired yet (P2)"
+                "switch refused: history revision moved during preflight; old model kept"
                     .to_string(),
             );
         }
-        self.load_transcript_if_edited("between turns");
-        let old = self.provider.name();
-        let captured = imagefiles::capture(&self.items, old, &self.cfg, &self.h);
-        let items = providers::convert(captured.as_deref().unwrap_or(&self.items), old, provider)
-            .ok_or_else(|| {
-            format!("a session cannot move from {old} to {provider}; start a new one with /new")
-        })?;
-        let before = self.items.len();
-        let previous = py_str_always(self.cfg.get("model"));
-        self.items = items;
-        self.cfg.insert("model".into(), json!(model));
-        self.cfg.insert("provider".into(), json!(provider));
-        self.cfg.extend(settings);
+        // Re-plan on the committed history when import just landed (the
+        // temporary plan's base was the same shape, but the committed
+        // record is authoritative).
+        let plan = if plan.base_revision == history.revision {
+            plan
+        } else {
+            handoff::plan_switch(
+                &history,
+                Some(from_route.clone()),
+                to_route.clone(),
+                plan.next_config.clone(),
+                &options,
+            )
+            .map_err(|e| format!("switch refused: {e} (old model kept)"))?
+        };
+        let protocol_only = plan.projection.protocol_only_count();
+        let omissions = handoff::omission_counts(&plan.projection.omissions);
+        let projection_items = plan.projection.items.clone();
+        let source_map = plan.projection.source_map.clone();
+        let new_history = handoff::apply_ops(
+            &history,
+            vec![handoff::HistoryOp::ReplaceActive {
+                active_order: history.active_order.clone(),
+            }],
+        )
+        .map_err(|e| format!("switch refused: {e} (old model kept)"))?;
+        let raw = transcript_json_bytes(&projection_items);
+        let config_bytes = merged_config_bytes(&self.h, &settings, model, &provider_name)?;
+        let request = handoff::CommitRequest {
+            history: new_history.clone(),
+            base_revision: Some(history.revision),
+            route: to_route.clone(),
+            accepted_revision,
+            mirrors: handoff::MirrorSet {
+                transcript: raw.clone(),
+                config: Some(config_bytes),
+                meta_identity: json!({
+                    "transcript_sha": sha_hex(&raw),
+                    "transcript_edit_pending": false,
+                    "accepted_revision": accepted_revision,
+                    "handoff_revision": new_history.revision,
+                }),
+            },
+            plan: Some(plan),
+            source_map: source_map.clone(),
+        };
+        let revision = match handoff::FsHandoffStore::commit(&self.h, &request) {
+            Ok(revision) => revision,
+            Err(e) => {
+                let message = e.to_string();
+                if message.contains("committed:") {
+                    self.handoff_fail(message.clone());
+                    return Err(format!(
+                        "recovery-required: switch committed at revision {} but mirror refresh failed ({message}); \
+                         recover before the next turn, do not assume the old model",
+                        new_history.revision
+                    ));
+                }
+                return Err(format!("switch refused: {message} (old model kept)"));
+            }
+        };
+        // Committed consistently: now move runtime state (9.2 resets).
+        let memory_anchor = self.memory_processed_user.clone();
+        self.apply_switch_runtime(
+            target_provider,
+            target_cfg,
+            projection_items.clone(),
+            Some((new_history, to_route, source_map, accepted_revision)),
+        );
+        if let Some((index, text)) = memory_anchor {
+            // Re-anchor the memory cursor to the same user text in the
+            // new projection; unresolvable means invalidate (the lesson
+            // note already in history prevents duplicate recall).
+            self.memory_processed_user = self
+                .items
+                .iter()
+                .position(|item| {
+                    crate::ui::user_item_text(item).contains(&text) && index <= self.items.len()
+                })
+                .map(|at| (at, text));
+        }
+        self.transcript_sha = sha_hex(&raw);
+        self.transcript_stat = file_stat(&self.h.join("transcript.json"));
+        self.saved_len = self.items.len();
+        self.saved_bytes = raw.len();
+        self.edited_pending = false;
+        self.handoff_error = None;
+        self.handoff_identity_meta();
+        if protocol_only > 0 {
+            self.notes.push(format!(
+                "[harness] switched to {model}; {protocol_only} provider-private protocol field(s) were not sent to the new route (kept in the local history)."
+            ));
+        }
+        self.journal(
+            "model_switch",
+            obj(json!({
+                "from": from_route.model, "to": model,
+                "from_provider": from_route.provider, "to_provider": provider_name,
+                "revision": revision, "protocol_only": protocol_only,
+                "omissions": omissions.clone(), "window_source": window_source,
+                "estimate": estimate,
+            })),
+        );
+        self.save_meta();
+        Ok(SwitchOutcome::applied(
+            model,
+            protocol_only,
+            omissions,
+            Some(revision),
+            window_source,
+            estimate,
+        ))
+    }
+
+    /// Move runtime state to a committed switch target: provider, cfg,
+    /// working view, handoff binding, and the 9.2 reset list. Cumulative
+    /// token/cost/tool counters and the turn gate are preserved.
+    #[allow(clippy::type_complexity)]
+    fn apply_switch_runtime(
+        &mut self,
+        provider: Provider,
+        cfg: Map<String, Value>,
+        items: Vec<Value>,
+        binding: Option<(
+            handoff::HistoryV1,
+            handoff::RouteKey,
+            Vec<Vec<handoff::SourceRef>>,
+            Option<u64>,
+        )>,
+    ) {
+        let old_route = self.current_route();
+        self.capability_memory.insert(
+            route_key_id(&old_route),
+            (self.ws_off, self.no_stream_options),
+        );
         Copilot::close(self);
-        self.provider = providers::get_provider(Some(provider))?;
-        // A fresh provider in Python: forget the applied window, then restore
-        // a same-model measurement from meta (upstream 25f2c75).
+        self.provider = provider;
+        self.cfg = cfg;
+        self.items = items;
+        if let Some((history, route, source_map, accepted_revision)) = binding {
+            let sha = sha_hex(&transcript_json_bytes(&self.items));
+            self.handoff = Some(Box::new(HandoffState {
+                history,
+                route: route.clone(),
+                committed_route: route,
+                projection_items: self.items.clone(),
+                source_map,
+                accepted_revision,
+                pending_ops: Vec::new(),
+                suppression_kinds: Vec::new(),
+                committed_transcript_sha: sha.clone(),
+                observed_external_sha: sha,
+                rejected_external_sha: String::new(),
+                materialized: true,
+            }));
+        }
         self.copilot_applied = None;
         self.copilot_ceiling = 0;
         if self.provider == Provider::Copilot {
             Copilot::apply_window(self);
         }
-        self.last_wire = None;
-        self.keepalive_off = false;
+        self.clear_route_caches();
+        self.meta.insert("last_context_tokens".into(), json!(0));
+        self.meta.remove("compaction_usage");
+        let (ws_off, no_stream) = self
+            .capability_memory
+            .get(&route_key_id(&self.current_route()))
+            .copied()
+            .unwrap_or((false, false));
+        self.ws_off = ws_off;
+        self.no_stream_options = no_stream;
+        self.fold_state = judge::FoldState::default();
+        self.compact_suggest_state = judge::CompactSuggestState::default();
+        self.forget_selected.clear();
         self.load_prompt();
-        self.request_ends = Vec::new();
-        self.last_wire = None;
-        self.keepalive_off = false;
-        self.edited_pending = false;
-        if before > 0 {
-            self.notes.push(format!(
-                "[harness] the person switched the model from {previous} to {model}. {} was converted to the {} API format; earlier reasoning could not be carried over.",
-                self.h.join("transcript.json").display(),
-                providers::format_name(provider).unwrap_or(provider)
-            ));
-            self.journal(
-                "api_switch",
-                obj(json!({"model": model, "before": old, "after": provider,
-                           "items_before": before, "items_after": self.items.len()})),
-            );
-            self.save_transcript(true);
-            self.save_meta();
+        self.refresh_tools();
+    }
+
+    /// Assemble the real next request body for a target without sending
+    /// it (budget + final-body preflight, mock capture in tests).
+    pub fn dry_run_body(
+        &self,
+        provider: Provider,
+        cfg: &Map<String, Value>,
+        items: &[Value],
+    ) -> Value {
+        let mut temp = Agent::inert(self.h.clone());
+        temp.cfg = cfg.clone();
+        temp.provider = provider;
+        temp.items = items.to_vec();
+        temp.tools = self.tools.clone();
+        temp.user = self.user.clone();
+        temp.meta = self.meta.clone();
+        temp.subagent_depth = self.subagent_depth;
+        temp.interactive = self.interactive;
+        let raw = std::fs::read_to_string(self.h.join("prompt.md"))
+            .unwrap_or_else(|_| "You are a coding agent.\n".to_string());
+        temp.prompt = raw
+            .replace(
+                "{transcript_path}",
+                &self.h.join("transcript.json").to_string_lossy(),
+            )
+            .replace("{image_part}", provider.image_part());
+        if cfg.get("progress_updates") == Some(&Value::Bool(true)) {
+            temp.prompt.push_str(progress::PROMPT);
         }
-        Ok(())
+        match provider {
+            Provider::Responses => Responses::body(&temp, false),
+            Provider::Chat => Chat::body(&temp),
+            Provider::Anthropic => Anthropic::params(&temp),
+            Provider::Copilot => Copilot::request_body(&temp),
+        }
+    }
+
+    /// Stable source/turn anchor for a messages record written before
+    /// the user item at `items_len` is appended. `None` for unmigrated
+    /// sessions (legacy records keep the items index only).
+    pub fn turn_anchor(&self, items_len: usize) -> Option<Value> {
+        let state = self.handoff.as_deref()?;
+        let next_source = state
+            .source_map
+            .get(items_len)
+            .and_then(|sources| sources.first())
+            .map(|source| json!({"span_id": source.span_id, "item_index": source.item_index}));
+        Some(json!({
+            "kind": "handoff",
+            "revision": state.history.revision,
+            "items": items_len,
+            "next_source": next_source,
+        }))
+    }
+
+    /// Resolve a messages-record anchor to a projection cut index.
+    /// `None` when the anchor cannot be resolved unambiguously (the
+    /// caller must refuse rather than guess by snippet).
+    pub fn anchor_cut(&self, anchor: &Value) -> Option<usize> {
+        let state = self.handoff.as_deref()?;
+        if anchor.get("kind").and_then(Value::as_str) != Some("handoff") {
+            return None;
+        }
+        match anchor.get("next_source") {
+            Some(Value::Null) | None => {
+                // Anchor was at the end of the projection then; only
+                // valid if nothing was appended since in source terms.
+                let at = anchor.get("items").and_then(Value::as_u64)? as usize;
+                (at <= state.source_map.len()).then_some(at)
+            }
+            Some(next) => {
+                let span_id = next.get("span_id").and_then(Value::as_u64)?;
+                let item_index = next.get("item_index").and_then(Value::as_u64)? as usize;
+                let target = handoff::SourceRef::new(span_id, item_index);
+                state
+                    .source_map
+                    .iter()
+                    .position(|sources| sources.contains(&target))
+            }
+        }
+    }
+
+    /// Interactive, between turns: move the session to another API.
+    /// Legacy entry kept for callers that already resolved a provider;
+    /// it delegates to the shared lossless switch (P2).
+    pub fn switch_api(
+        &mut self,
+        model: &str,
+        provider: &str,
+        mut settings: Map<String, Value>,
+    ) -> Result<(), String> {
+        settings.insert("provider".into(), json!(provider));
+        self.switch_model(model, settings).map(|_| ())
     }
 
     pub fn append_note(&mut self, text: &str) {
@@ -12186,7 +12770,7 @@ mod tests {
         let mut agent = agent_at(&h);
         agent.start().unwrap();
         agent.items = vec![json!({"role": "user", "content": [
-            {"type": "image_url", "image_url": {"url": "plot.png", "detail": "low"}}]})];
+            {"type": "image_url", "image_url": {"url": "plot.png", "detail": "auto"}}]})];
         agent.save_transcript(true);
         let stored = std::fs::read_to_string(h.join("transcript.json")).unwrap();
         assert!(stored.contains("freehand-image:"), "{stored}");
@@ -12196,9 +12780,16 @@ mod tests {
         std::fs::remove_file(work.join("plot.png")).unwrap();
         let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
         for target in ["openai-responses", "anthropic", "openai-chat", "copilot"] {
-            agent
-                .switch_api("demo", target, Map::new())
-                .unwrap_or_else(|e| panic!("switch to {target}: {e}"));
+            let mut settings = Map::new();
+            settings.insert("context_window".into(), json!(400_000));
+            settings.insert("_window_source".into(), json!("configured"));
+            settings.insert("_vision".into(), json!(true));
+            // Copilot without its bridge installed is a preflight
+            // refusal now (invalid route), not a silent switch.
+            if let Err(e) = agent.switch_api("demo", target, settings) {
+                assert_eq!(target, "copilot", "switch to {target}: {e}");
+                continue;
+            }
             let body = match target {
                 "openai-responses" => Responses::body(&agent, false),
                 "anthropic" => Anthropic::params(&agent),
@@ -13207,6 +13798,170 @@ mod tests {
                "content": [{"type": "output_text", "text": text}]})
     }
 
+    fn switch_settings(window: i64) -> Map<String, Value> {
+        let mut settings = Map::new();
+        settings.insert("context_window".into(), json!(window));
+        settings.insert("_window_source".into(), json!("configured"));
+        settings.insert("_vision".into(), json!(true));
+        settings
+    }
+
+    #[test]
+    fn switch_a_b_a_lossless_and_restart() {
+        let items = vec![
+            responses_user("hello"),
+            json!({"type": "reasoning", "id": "rs_1",
+                   "encrypted_content": "secret-blob", "summary": []}),
+            responses_assistant("hi"),
+        ];
+        let (h, _work) = session("switch-aba", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = items;
+        assert!(agent.save_transcript(true));
+        agent.save_meta();
+        assert!(
+            !h.join(".state/handoff").exists(),
+            "unmigrated before switch"
+        );
+        agent.ws_off = true;
+        agent.meta.insert("input_tokens".into(), json!(1234));
+        agent.meta.insert("last_context_tokens".into(), json!(999));
+        let mut settings = switch_settings(200_000);
+        settings.insert("provider".into(), json!("openai-chat"));
+        let outcome = agent.switch_model("chat-model", settings).unwrap();
+        assert_eq!(outcome.status, "applied");
+        assert!(
+            outcome.protocol_only >= 1,
+            "private reasoning omitted: {outcome:?}"
+        );
+        assert_eq!(agent.provider, Provider::Chat);
+        assert_eq!(agent.cfg["model"], "chat-model");
+        assert!(!agent.ws_off, "route capability memory reset for new route");
+        assert_eq!(agent.meta["input_tokens"], 1234, "cumulative counters kept");
+        assert_eq!(
+            agent.meta["last_context_tokens"], 0,
+            "usage baseline cleared"
+        );
+        let mirror = std::fs::read_to_string(h.join("transcript.json")).unwrap();
+        assert!(
+            !mirror.contains("secret-blob"),
+            "mirror is the B projection"
+        );
+        // Mock-provider capture: first and subsequent real bodies.
+        let body = Chat::body(&agent);
+        let text = serde_json::to_string(&body).unwrap();
+        assert!(text.contains("chat-model") && text.contains("hello") && text.contains("hi"));
+        assert!(
+            !text.contains("secret-blob") && !text.contains("rs_1"),
+            "{text}"
+        );
+        agent.items.push(json!({"role": "user", "content": "next"}));
+        assert!(agent.save_transcript(true));
+        let body2 = serde_json::to_string(&Chat::body(&agent)).unwrap();
+        assert!(body2.contains("next") && !body2.contains("secret-blob"));
+        // Source span still holds the private reasoning locally.
+        let state = agent.handoff.as_deref().unwrap();
+        let span_text = serde_json::to_string(&state.history.spans).unwrap();
+        assert!(span_text.contains("secret-blob"), "source preserved");
+        // Restart on B, then switch back to A.
+        let mut restarted = agent_at(&h);
+        restarted.start().unwrap();
+        assert_eq!(restarted.cfg["model"], "chat-model");
+        assert_eq!(restarted.provider, Provider::Chat);
+        let mut back = switch_settings(200_000);
+        back.insert("provider".into(), json!("openai-responses"));
+        restarted.switch_model("gpt-6-astra", back).unwrap();
+        assert_eq!(restarted.provider, Provider::Responses);
+        let text = serde_json::to_string(&restarted.items).unwrap();
+        assert!(text.contains("hello") && text.contains("next"), "{text}");
+        // Unknown-origin private reasoning is not replayed even back on A.
+        let body = serde_json::to_string(&Responses::body(&restarted, false)).unwrap();
+        assert!(!body.contains("secret-blob"), "{body}");
+    }
+
+    #[test]
+    fn switch_refusals_leave_everything_unchanged() {
+        let (h, _work) = session("switch-refuse", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.items = vec![responses_user("hello world, this is history")];
+        assert!(agent.save_transcript(true));
+        agent.save_meta();
+        let config_before = std::fs::read(h.join("config.json")).unwrap();
+        let transcript_before = std::fs::read(h.join("transcript.json")).unwrap();
+        // Unknown window.
+        let mut settings = Map::new();
+        settings.insert("provider".into(), json!("openai-chat"));
+        settings.insert("context_window".into(), Value::Null);
+        assert!(agent.switch_model("mystery", settings).is_err());
+        // Too-small window.
+        let mut settings = switch_settings(100);
+        settings.insert("provider".into(), json!("openai-chat"));
+        let error = agent.switch_model("tiny", settings).unwrap_err();
+        assert!(error.contains("window"), "{error}");
+        // request_extra overriding messages.
+        let mut settings = switch_settings(200_000);
+        settings.insert("provider".into(), json!("openai-chat"));
+        settings.insert("request_extra".into(), json!({"messages": []}));
+        assert!(agent.switch_model("sneaky", settings).is_err());
+        assert_eq!(std::fs::read(h.join("config.json")).unwrap(), config_before);
+        assert_eq!(
+            std::fs::read(h.join("transcript.json")).unwrap(),
+            transcript_before
+        );
+        assert!(
+            !h.join(".state/handoff").exists(),
+            "refusal must not import"
+        );
+        assert_eq!(agent.provider, Provider::Responses);
+    }
+
+    #[test]
+    fn switch_same_route_noop_and_dual_process_sync() {
+        let (h, mut agent) =
+            migrated_session("switch-dual", json!({}), vec![responses_user("hello")]);
+        let revision_before = handoff_revision(&agent);
+        let mut settings = Map::new();
+        settings.insert("provider".into(), json!("openai-responses"));
+        settings.insert(
+            "model".into(),
+            agent.cfg.get("model").cloned().unwrap_or(Value::Null),
+        );
+        let model = py_str(agent.cfg.get("model"));
+        let outcome = agent.switch_model(&model, settings).unwrap();
+        assert_eq!(outcome.status, "applied");
+        assert_eq!(
+            handoff_revision(&agent),
+            revision_before,
+            "noop mints no revision"
+        );
+        // Second process holding the session sequentially sees the
+        // committed switch with the same transcript hash.
+        let mut other = agent_at(&h);
+        other.start().unwrap();
+        let mut settings = switch_settings(200_000);
+        settings.insert("provider".into(), json!("anthropic"));
+        agent.switch_model("claude-demo", settings).unwrap();
+        assert!(other.sync(), "other process takes up committed switch");
+        assert_eq!(other.cfg["model"], "claude-demo");
+        assert_eq!(other.transcript_sha, agent.transcript_sha);
+    }
+
+    #[test]
+    fn switch_anchor_cut_resolves_and_refuses_unknown() {
+        let (_h, agent) = migrated_session(
+            "switch-anchor",
+            json!({}),
+            vec![responses_user("one"), responses_assistant("two")],
+        );
+        let anchor = agent.turn_anchor(1).unwrap();
+        assert_eq!(agent.anchor_cut(&anchor), Some(1));
+        let bogus = json!({"kind": "handoff", "revision": 1, "items": 1,
+                           "next_source": {"span_id": 99, "item_index": 0}});
+        assert_eq!(agent.anchor_cut(&bogus), None);
+    }
+
     #[test]
     fn handoff_import_append_save_restart() {
         let items = vec![responses_user("hello"), responses_assistant("hi")];
@@ -13636,10 +14391,13 @@ mod tests {
     fn handoff_switch_api_rejected_and_unmigrated_untouched() {
         let (_h, mut agent) =
             migrated_session("handoff-switch", json!({}), vec![responses_user("hello")]);
-        let items_before = agent.items.clone();
-        assert!(agent.switch_api("other", "anthropic", Map::new()).is_err());
-        assert_eq!(agent.items, items_before);
-        assert_eq!(agent.provider, Provider::Responses);
+        // P2: a migrated session switches through the lossless path.
+        let mut settings = Map::new();
+        settings.insert("context_window".into(), json!(200_000));
+        settings.insert("_window_source".into(), json!("configured"));
+        agent.switch_api("other", "anthropic", settings).unwrap();
+        assert_eq!(agent.provider, Provider::Anthropic);
+        assert_eq!(agent.cfg["model"], "other");
 
         let (h, _work) = session("handoff-unmigrated", json!({}));
         let mut agent = agent_at(&h);

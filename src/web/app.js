@@ -2964,16 +2964,34 @@ async function drawService(name, fresh = false) {
 function drawModel() {
   const from = view.state || (view.overview && view.overview.ready ? view.overview : {});
   const chip = $("model");
-  // what was chosen while the model works shows as what the next message gets
-  const next = (view.state ? view.state.pending : view.next) || {};
+  // With a session the chip names the model in effect, plus its effort; a queued switch is a
+  // separate mark, never the main label. Without one, the draft pick (view.next) is the label.
+  const next = view.state ? {} : view.next || {};
   const model = next.model || from.model || "", effort = next.reasoning_effort || from.reasoning_effort;
   chip.replaceChildren(modelName(model, modelLabel(model)));
   const source = modelOrigin(model, pickerName(), hasMultipleSources(view.models));
   if (source) chip.append(el("span", "source raw", source));
   const offered = effortsFor(model);
   if (effort && offered.length) chip.append(el("span", "effort", effortName(effort, offered)));
-  chip.title = [model, source, !(next.model || next.reasoning_effort) ? "Model and reasoning effort"
-    : view.state ? "Set when the model is done, for your next message" : "For the session your message starts",
+  const queued = view.state ? pendingModel() : null;
+  const recovery = view.state && recoveryRequired();
+  let mark = "";
+  if (recovery) {
+    const badge = el("span", "source", "切换待恢复");
+    badge.title = handoffOf()?.problem?.message || "The model switch needs recovery before your next message";
+    chip.append(badge);
+    mark = badge.title;
+  } else if (queued && queued !== model) {
+    const badge = el("span", "source", `完成当前队列后切换到 ${modelLabel(queued)}`);
+    badge.title = queued;                        // the full name, where the label may shorten it
+    chip.append(badge);
+    mark = `完成当前队列后切换到 ${queued}`;
+  }
+  if (!mark && view.state?.pending?.reasoning_effort
+      && view.state.pending.reasoning_effort !== effort)
+    mark = `Reasoning effort ${view.state.pending.reasoning_effort} after the current queue finishes`;
+  chip.title = [model, source, mark || (!(next.model || next.reasoning_effort) ? "Model and reasoning effort"
+    : "For the session your message starts"),
   view.state?.account || ""].filter(Boolean).join("\n");          // which key and endpoint: asked, not always said
   chip.append(icon("down"));
   // whose plan or key the open conversation uses (or a new one would), beside Settings where it is changed
@@ -4068,7 +4086,11 @@ async function createSession() {
 }
 
 async function ensureSession(onOpen) {
-  if (view.session) return true;
+  if (view.session) {
+    // A committed switch awaiting recovery holds the next message until it is recovered.
+    if (recoveryRequired()) { recoveryToast(handoffOf()); return false; }
+    return true;
+  }
   const load = sessionLoad;
   if (view.opening) await view.opening.catch(() => {});   // the project just chosen, not the one before it
   if (load !== sessionLoad) return false;                 // navigation while waiting must not redirect this send
@@ -4078,12 +4100,24 @@ async function ensureSession(onOpen) {
   const chosen = view.next || {};                     // picked on the new-session page: now the session's
   view.next = null;
   keep("next", null);
+  if (recoveryRequired()) { recoveryToast(handoffOf()); return false; }
   for (const key of ["model", "reasoning_effort"]) {
     if (chosen[key] && chosen[key] !== view.state[key]
         && (key !== "model" || chosen.models_scope === view.state.models_scope)) {
-      const { state } = await api(at("config"), { key, value: chosen[key] });
+      let resp;
+      try {
+        resp = await api(at("config"), { key, value: chosen[key] });
+      } catch (err) {
+        if (err.state && view.session === id) setState(err.state);
+        throw err;
+      }
       if (view.session !== id) return false;         // Do not apply settings or send to a different conversation.
-      setState(state);
+      setState(resp.state);
+      // Stop before the effort (or the first message) when the switch needs recovery.
+      if (resp.handoff?.status === "recovery-required" || recoveryRequired()) {
+        recoveryToast(resp.handoff || handoffOf());
+        return false;
+      }
     }
   }
   return true;
@@ -4929,7 +4963,31 @@ function prefetchModels() {
   return loading;
 }
 
-const modelNow = () => (view.state ? view.state.pending?.model || view.state.model : nextModel().model);
+// Three names, kept apart: the model in effect (applied), one queued behind the current
+// queue (pending), and the target a pick is compared against (pending, else applied).
+// Picking the applied model while one is queued cancels the queue. Before a session,
+// applied and target are both the draft pick.
+const handoffOf = () => view.state?.handoff || null;
+const appliedModel = () => (view.state ? view.state.model || handoffOf()?.applied_model : nextModel().model);
+const pendingModel = () => (view.state ? view.state.pending?.model || handoffOf()?.pending_model || null : null);
+const targetModel = () => pendingModel() || appliedModel();
+const recoveryRequired = () => handoffOf()?.status === "recovery-required"
+  || view.state?.lifecycle === "recovery-required";
+// Diagnostics as kinds and counts only, never content: what the new route was not sent.
+function handoffNote(handoff) {
+  if (!handoff) return "";
+  const parts = [];
+  if (handoff.protocol_only > 0)
+    parts.push(`${handoff.protocol_only} provider-private protocol field(s) not sent to the new route (kept locally)`);
+  const omitted = Object.entries(handoff.omissions || {})
+    .map(([kind, count]) => [kind, typeof count === "number" ? count : count?.count || 0])
+    .filter(([, count]) => count > 0)
+    .map(([kind, count]) => `${kind}×${count}`);
+  if (omitted.length) parts.push(`not sent to the new route: ${omitted.join(", ")} (kept locally)`);
+  return parts.length ? ` · ${parts.join(" · ")}` : "";
+}
+const recoveryToast = (handoff) => toast("The model switch is committed but needs recovery "
+  + `before your next message; recover it first, then send${handoff?.problem?.message ? ` (${handoff.problem.message})` : ""}`);
 
 const pickerConnection = () => (view.state ? view.state.connection : view.overview?.connection) || "current";
 const pickerName = () => view.overview?.connection_names?.[pickerConnection()]
@@ -4952,10 +5010,21 @@ async function chooseModel(picked) {
     const fitted = fitEffort(before, effortsFor(picked));
     if (fitted !== before) chooseNext("reasoning_effort", fitted);
     toast(`model: ${picked}, for this new session${effortChange(before, picked)}`);
-  } else if (picked !== modelNow() || view.state.pending?.model) {
-    setState((await api(at("config"), { key: "model", value: picked })).state);
-    toast((view.state.busy ? `model: ${picked}, from your next message` : `model: ${picked}`)
-      + (view.state.busy ? "" : effortChange(before, picked)));
+  } else if (picked !== targetModel()) {
+    const cancelling = Boolean(pendingModel()) && picked === appliedModel();
+    try {
+      const resp = await api(at("config"), { key: "model", value: picked });
+      setState(resp.state);
+      const handoff = resp.handoff || handoffOf();
+      if (handoff?.status === "pending")
+        toast(`model: ${picked}, switches after the current queue finishes${handoffNote(handoff)}`);
+      else if (handoff?.status === "recovery-required") recoveryToast(handoff);
+      else toast(`model: ${picked}${cancelling ? " (queued switch cancelled)" : ""}`
+        + `${effortChange(before, picked)}${handoffNote(handoff)}`);
+    } catch (err) {
+      if (err.state) setState(err.state);        // the unchanged state first, then the problem
+      toast(err.handoff?.problem?.message || err.message || "The model was not switched.");
+    }
   }
 }
 
@@ -4982,15 +5051,25 @@ async function chooseConnectionModel(source, model) {
 }
 
 async function setEffort(effort) {
-  if (!view.session) chooseNext("reasoning_effort", effort);
-  else setState((await api(at("config"), { key: "reasoning_effort", value: effort })).state);
+  if (!view.session) { chooseNext("reasoning_effort", effort); return; }
+  try {
+    const resp = await api(at("config"), { key: "reasoning_effort", value: effort });
+    setState(resp.state);
+    const handoff = resp.handoff || handoffOf();
+    if (handoff?.status === "pending")
+      toast(`reasoning effort: ${effort}, applies after the current queue finishes`);
+    else if (handoff?.status === "recovery-required") recoveryToast(handoff);
+  } catch (err) {
+    if (err.state) setState(err.state);
+    toast(err.handoff?.problem?.message || err.message || "The reasoning effort was not set.");
+  }
 }
 const effortNow = () => (view.state ? view.state.pending?.reasoning_effort || view.state.reasoning_effort
   : nextModel().reasoning_effort);
 // The efforts a model takes at this service. The server lists them for the open session's model, the default one
 // and every listed model; any other name (typed, or behind a gateway) is offered every level but "none".
 function effortsFor(model) {
-  if (view.state && model === modelNow() && view.state.efforts) return view.state.efforts;
+  if (view.state && model === appliedModel() && view.state.efforts) return view.state.efforts;
   if (view.modelEfforts?.[model]) return view.modelEfforts[model];
   if (!view.state && model === view.overview?.model && view.overview?.efforts) return view.overview.efforts;
   return view.overview?.default_efforts || ["low", "medium", "high", "xhigh", "max"];
@@ -5104,19 +5183,22 @@ function pickModelAndEffort() {
   };
   const addRow = (source, name, starred) => {
     const listed = starred !== undefined;
-    const current = source.id === pickerConnection() && name === modelNow();
-    const button = el("button", current ? "current" : "");
+    const here = source.id === pickerConnection();
+    const current = here && name === appliedModel();          // in effect now
+    const queued = here && !current && name === pendingModel();   // switches after the queue
+    const button = el("button", current ? "current" : queued ? "queued" : "");
     const index = shown.length, row = { source, name, button };
     shown.push(row);
     button.id = `model-option-${index}`;
     button.type = "button";
     button.tabIndex = -1;
-    button.title = name;
+    button.title = queued ? `${name}\n完成当前队列后切换到 ${name}` : name;
     button.dataset.connection = source.id;
     button.setAttribute("role", "option");
     button.setAttribute("aria-selected", String(current));
     button.append(listed ? modelName(name, modelLabel(name)) : el("span", "name", `Use “${name}”`));
     if (current) button.append(icon("check"));
+    if (queued) button.append(el("span", "source queued", "queued"));
     // The switcher already names the connection. Keep distinguishing gateway prefixes even when not searching.
     const label = switcher.hidden || query() ? source.name : "";
     const origin = listed ? modelOrigin(name, label, hasMultipleSources(source.models))
@@ -5163,8 +5245,11 @@ function pickModelAndEffort() {
       }
       if (!source.models) { loading = true; continue; }
       const available = new Set(source.models);
-      const fallback = source.id === pickerConnection() ? modelNow() : source.current;
-      if (!available.size && fallback) available.add(fallback);
+      if (source.id === pickerConnection()) {
+        // The applied and queued models stay listed (and marked) even unlisted by the service.
+        if (appliedModel()) available.add(appliedModel());
+        if (pendingModel()) available.add(pendingModel());
+      } else if (!available.size && source.current) available.add(source.current);
       const stars = new Set(modelFavorites(source.id).filter((name) => available.has(name)));
       const rest = [...available].filter((name) => !stars.has(name));
       for (const [heading, names] of [["Favorites", [...stars]], ["All models", rest]]) {
@@ -5189,7 +5274,7 @@ function pickModelAndEffort() {
     const row = el("div", "seg");
     row.setAttribute("role", "group");
     row.setAttribute("aria-label", "Reasoning effort");
-    const offered = effortsFor(modelNow());
+    const offered = effortsFor(targetModel());   // the target model's efforts, queued or applied
     if (!offered.length) row.append(el("span", "sub", "Set by the model"));
     for (const effort of offered) {
       const button = el("button", effort === effortNow() ? "on" : "", effortName(effort, offered));
@@ -5209,7 +5294,7 @@ function pickModelAndEffort() {
   };
   list.addEventListener("pointerleave", () => { if (deferred) render(); });
   const updateActive = (source) => {
-    Object.assign(source, { models: view.models, current: modelNow(), error: view.modelsError,
+    Object.assign(source, { models: view.models, current: appliedModel(), error: view.modelsError,
                             efforts: view.modelEfforts });
     onDiscovery();
   };
@@ -5327,8 +5412,8 @@ function pickModelAndEffort() {
 }
 
 function pickEffort(anchor) {
-  const offered = effortsFor(modelNow());
-  if (!offered.length) { toast(`The reasoning effort of ${modelNow()} is set by the model`); return; }
+  const offered = effortsFor(targetModel());
+  if (!offered.length) { toast(`The reasoning effort of ${targetModel()} is set by the model`); return; }
   popMenu(anchor, ["reasoning effort", ...offered.map((effort) => [
     effortName(effort, offered).toLowerCase() + (effort === effortNow() ? "  ✓" : ""),
     guard(async () => { await setEffort(effort); input.focus(); })])]);

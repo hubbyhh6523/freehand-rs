@@ -1268,6 +1268,88 @@ pub fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Va
     changed
 }
 
+/// Shared Web/TUI model switch (P2): resolve the target route and
+/// per-model changes exactly like a new session would (gateway route,
+/// then model_changes, then effort fit), run the agent's lossless
+/// plan/commit, and only after a committed switch best-effort record
+/// the new-session default preference. A refusal writes no default.
+/// `effort`, when given, is the explicitly chosen target effort; it is
+/// fitted to the target model and never applied to the old model on
+/// failure. Same-provider gateway routes resolve fully here, so they
+/// get the same budget/route checks as cross-provider switches.
+pub fn switch_session_model(
+    agent: &mut crate::agent::Agent,
+    model: &str,
+    effort: Option<Value>,
+) -> Result<crate::agent::SwitchOutcome, String> {
+    let mut merged = agent.cfg.clone();
+    let mut changes = Map::new();
+    if let Some(gw) = merged.get("gateway").and_then(Value::as_object).cloned() {
+        for (key, value) in gateway_route(model, &gw) {
+            merged.insert(key.clone(), value.clone());
+            changes.insert(key, value);
+        }
+    }
+    merged.insert("model".into(), json!(model));
+    // Capability provenance: explicit per-model/default config beats the
+    // shared catalog, whose same-name window is never a guarantee for
+    // this route (recorded, not claimed as verified).
+    let per_model = merged
+        .get("model_options")
+        .and_then(Value::as_object)
+        .and_then(|options| options.get(model))
+        .and_then(Value::as_object)
+        .cloned();
+    let defaults = merged
+        .get("model_defaults")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let explicit_window = per_model
+        .as_ref()
+        .and_then(|o| o.get("context_window"))
+        .filter(|v| truthy(Some(v)))
+        .or_else(|| defaults.get("context_window").filter(|v| truthy(Some(v))));
+    let window_source = if explicit_window.is_some() {
+        "configured"
+    } else if context_window(model, None).is_some() {
+        "catalog-unverified"
+    } else {
+        "unknown"
+    };
+    let vision = per_model
+        .as_ref()
+        .and_then(|o| o.get("vision").or_else(|| o.get("supports_images")))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            defaults
+                .get("vision")
+                .or_else(|| defaults.get("supports_images"))
+                .and_then(Value::as_bool)
+        });
+    for (key, value) in model_changes(&merged, model) {
+        merged.insert(key.clone(), value.clone());
+        changes.insert(key, value);
+    }
+    if let Some(effort) = &effort {
+        let fitted = fit_effort(effort, &model_efforts(&merged, Some(model)));
+        merged.insert("reasoning_effort".into(), fitted.clone());
+        changes.insert("reasoning_effort".into(), fitted);
+    }
+    changes.insert("model".into(), json!(model));
+    changes.insert("_window_source".into(), json!(window_source));
+    if let Some(vision) = vision {
+        changes.insert("_vision".into(), json!(vision));
+    }
+    let outcome = agent.switch_model(model, changes)?;
+    // Committed (or no-op): best-effort new-session default preference.
+    let _ = save_session_setting(&agent.cfg, "model", json!(model));
+    if let Some(effort) = agent.cfg.get("reasoning_effort").cloned() {
+        let _ = save_session_setting(&agent.cfg, "reasoning_effort", effort);
+    }
+    Ok(outcome)
+}
+
 /// Set one key. Raises SettingsError rather than replace a file it could not read.
 pub fn save_setting(key: &str, value: Value) -> Result<(), String> {
     let _lock = settings_lock().map_err(|e| e.to_string())?;

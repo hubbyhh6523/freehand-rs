@@ -5946,10 +5946,14 @@ impl TurnApp {
 
     /// Run one turn (in the working thread). False when interrupted or failed.
     fn send(&self, text: &str, images: &[(String, Vec<u8>)]) -> bool {
-        let (asked, at) = {
+        let (asked, at, anchor) = {
             let mut agent = self.agent.lock().unwrap();
             agent.sync();
-            (text.to_string(), agent.items.len())
+            let at = agent.items.len();
+            // Stable handoff anchor for rewind, when the session is
+            // migrated; legacy sessions keep the items index only.
+            let anchor = agent.turn_anchor(at);
+            (text.to_string(), at, anchor)
         };
         self.sync_snap();
         let sent = tui::now_secs();
@@ -5961,12 +5965,16 @@ impl TurnApp {
                 .and_then(|text| serde_json::from_str::<Value>(&text).ok())
                 .and_then(|v| v.as_array().cloned())
                 .unwrap_or_default();
-            records.push(json!({
+            let mut entry = json!({
                 "items": at,
                 "commit": commit,
                 "text": asked.chars().take(4000).collect::<String>(),
                 "time": sent,
-            }));
+            });
+            if let (Some(anchor), Some(entry)) = (&anchor, entry.as_object_mut()) {
+                entry.insert("anchor".to_string(), anchor.clone());
+            }
+            records.push(entry);
             let _ = std::fs::write(
                 dir.join("messages.json"),
                 serde_json::to_string_pretty(&Value::Array(records)).unwrap_or_default(),
@@ -6253,6 +6261,9 @@ pub fn shell_quote(path: &str) -> String {
 
 impl Interactive {
     fn set_session_config(&mut self, key: &str, value: Value) {
+        // Model switches go through session::switch_session_model (the
+        // lossless handoff); this stays for single keys like effort.
+        debug_assert!(key != "model", "model switches use switch_session_model");
         {
             let mut agent = self.agent.lock().unwrap();
             agent.cfg.insert(key.to_string(), value.clone());
@@ -6839,6 +6850,16 @@ impl Interactive {
     }
 
     fn command_model(&mut self, arg: &str) {
+        // Defensive re-check: the command dispatch and Alt-P already
+        // hold this back while a turn runs, but a switch must never
+        // start mid-turn (the handoff is a between-turns checkpoint).
+        if self.busy() {
+            self.say(
+                "The model switches once it is done (esc stops it); nothing was switched.",
+                "dim",
+            );
+            return;
+        }
         let mut arg = arg.to_string();
         if arg.is_empty() {
             let models = self.models();
@@ -6920,76 +6941,82 @@ impl Interactive {
                 };
             }
         }
-        let gw = self
-            .cfg()
-            .get("gateway")
-            .and_then(Value::as_object)
-            .cloned();
         if !arg.is_empty() {
-            if let Some(gw) = gw {
-                let route = session::gateway_route(&arg, &gw);
-                let provider = py_str(route.get("provider"));
-                let current_provider = self.agent.lock().unwrap().provider.name();
-                if !provider.is_empty() && provider != current_provider {
-                    let had_items = self.ui_shared.snap.lock().unwrap().2 > 0;
-                    let result = {
-                        let mut agent = self.agent.lock().unwrap();
-                        agent.switch_api(&arg, &provider, route.clone())
-                    };
-                    match result {
-                        Ok(()) => {
-                            for (k, v) in &route {
-                                self.set_session_config(k, v.clone());
+            // One shared lossless switch for every route: gateway or
+            // not, same provider or not. It resolves the route and
+            // per-model changes, preflights, commits, and only then
+            // records the new-session default; a refusal changes
+            // nothing, so nothing here writes config on failure.
+            let effort = py_str(self.cfg().get("reasoning_effort"));
+            let result = {
+                let mut agent = self.agent.lock().unwrap();
+                session::switch_session_model(&mut agent, &arg, None)
+            };
+            match result {
+                Ok(outcome) => {
+                    self.sync_snap();
+                    let cfg = self.cfg();
+                    self.renderer.lock().unwrap().server =
+                        urlparse_host(&py_str(cfg.get("api_base")));
+                    // Keep this run's overrides (what /new inherits) on
+                    // the switched route, for the keys it already pins.
+                    for key in [
+                        "model",
+                        "provider",
+                        "api_base",
+                        "reasoning_effort",
+                        "context_window",
+                    ] {
+                        if self.overrides.contains_key(key) {
+                            if let Some(value) = cfg.get(key) {
+                                self.overrides.insert(key.to_string(), value.clone());
                             }
-                            if had_items {
-                                let format_name = crate::providers::FORMAT_NAMES
-                                    .iter()
-                                    .find(|(name, _)| *name == provider)
-                                    .map(|(_, label)| *label)
-                                    .unwrap_or(&provider);
-                                self.say(
-                                    &format!(
-                                        "Switched to the {format_name} API; the transcript was converted and earlier reasoning left out."
-                                    ),
-                                    "dim",
-                                );
-                            }
-                        }
-                        Err(exc) => {
-                            self.say(&exc, "err");
-                            arg = String::new();
                         }
                     }
+                    if outcome.protocol_only > 0 {
+                        self.say(
+                            &format!(
+                                "{} provider-private protocol field(s) not sent to the new route (kept locally).",
+                                outcome.protocol_only
+                            ),
+                            "dim",
+                        );
+                    }
+                    let offered = session::model_efforts(&cfg, None);
+                    let now_effort = py_str(cfg.get("reasoning_effort"));
+                    if now_effort != effort && !offered.is_empty() {
+                        self.say(
+                            &format!(
+                                "Reasoning effort: {} → {} ({arg} takes {})",
+                                effort_label(&effort, &offered),
+                                effort_label(&now_effort, &offered),
+                                efforts_text(&offered)
+                            ),
+                            "dim",
+                        );
+                    }
                 }
-            }
-        }
-        if !arg.is_empty() {
-            let effort = py_str(self.cfg().get("reasoning_effort"));
-            self.set_config("model", json!(arg));
-            let cfg = self.cfg();
-            for (key, value) in session::model_changes(&cfg, &arg) {
-                self.set_session_config(&key, value);
-            }
-            self.renderer.lock().unwrap().server =
-                urlparse_host(&py_str(self.cfg().get("api_base")));
-            let window = self
-                .cfg()
-                .get("context_window")
-                .cloned()
-                .unwrap_or(Value::Null);
-            self.set_session_config("context_window", window);
-            let offered = session::model_efforts(&self.cfg(), None);
-            let now_effort = py_str(self.cfg().get("reasoning_effort"));
-            if now_effort != effort && !offered.is_empty() {
-                self.say(
-                    &format!(
-                        "Reasoning effort: {} → {} ({arg} takes {})",
-                        effort_label(&effort, &offered),
-                        effort_label(&now_effort, &offered),
-                        efforts_text(&offered)
-                    ),
-                    "dim",
-                );
+                Err(problem) if problem.starts_with("recovery-required:") => {
+                    // Committed but not yet recovered: neither "switched"
+                    // nor "switched back" is true. Reflect the committed
+                    // config in the snapshot, write nothing else, and
+                    // hold the next message until recovery.
+                    self.sync_snap();
+                    let detail = problem.trim_start_matches("recovery-required:").trim();
+                    self.say(
+                        &format!(
+                            "The model switch is committed but needs recovery before your next message; recover it first, then send. ({detail})"
+                        ),
+                        "warn",
+                    );
+                    self.status_cmd.trigger();
+                    return;
+                }
+                Err(problem) => {
+                    self.say(&problem, "err");
+                    self.status_cmd.trigger();
+                    return;
+                }
             }
         }
         self.say(&format!("Model: {}", py_str(self.cfg().get("model"))), "");
@@ -8279,12 +8306,31 @@ impl Interactive {
     }
 
     // ---- rewind and undo ----------------------------------------------------------------------------------------- //
+    /// Where the conversation is cut to rewind to before a message.
+    /// A migrated record's anchor is authoritative: if it no longer
+    /// resolves, that is an error to show, never a snippet guess.
+    /// Records without an anchor (legacy) keep snippet location.
     fn cut_point(
         &self,
         record: Option<&Map<String, Value>>,
         text: &str,
         nth: usize,
-    ) -> Option<usize> {
+    ) -> Result<Option<usize>, String> {
+        if let Some(anchor) = record.and_then(|record| record.get("anchor")) {
+            if !anchor.is_null() {
+                return self
+                    .agent
+                    .lock()
+                    .unwrap()
+                    .anchor_cut(anchor)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        "This message's place in the migrated history cannot be located, \
+                         so the conversation will not be rewound by guessing."
+                            .to_string()
+                    });
+            }
+        }
         let items = self.agent.lock().unwrap().items.clone();
         let snippet: String = text.trim().chars().take(200).collect();
         let found: Vec<usize> = items
@@ -8296,13 +8342,13 @@ impl Interactive {
         if let Some(record) = record {
             let at = py_float(record.get("items")) as usize;
             if found.iter().any(|i| at <= *i && *i <= at + 2) {
-                return Some(at);
+                return Ok(Some(at));
             }
         }
         if found.is_empty() {
-            None
+            Ok(None)
         } else {
-            Some(found[nth.min(found.len() - 1)])
+            Ok(Some(found[nth.min(found.len() - 1)]))
         }
     }
 
@@ -8366,7 +8412,17 @@ impl Interactive {
             .iter()
             .filter(|f| *f == &firsts[pick])
             .count();
-        let cut = self.cut_point(record.as_ref(), &text, nth);
+        // Validate the conversation cut before anything is restored:
+        // an unresolvable anchor refuses the conversation half up
+        // front, so files are never put back for a rewind that then
+        // cannot cut. Code-only stays available as its own choice.
+        let (cut, cut_refused) = match self.cut_point(record.as_ref(), &text, nth) {
+            Ok(cut) => (cut, false),
+            Err(problem) => {
+                self.say(&problem, "err");
+                (None, true)
+            }
+        };
         let mut changes: Vec<(String, String)> = Vec::new();
         if let Some(record) = &record {
             if truthy(record.get("commit"))
@@ -8404,10 +8460,12 @@ impl Interactive {
             ));
         }
         if options.is_empty() {
-            self.say(
-                "Nothing to restore: the files have not changed since, and a context edit took this message out of the transcript.",
-                "dim",
-            );
+            if !cut_refused {
+                self.say(
+                    "Nothing to restore: the files have not changed since, and a context edit took this message out of the transcript.",
+                    "dim",
+                );
+            }
             return;
         }
         options.push(("Never mind".to_string(), String::new()));
@@ -8439,6 +8497,15 @@ impl Interactive {
             } else {
                 String::new()
             };
+        // Re-check before touching files: a combined restore needs a
+        // validated cut, or the files would move without the session.
+        if what.contains("conversation") && cut.is_none() {
+            self.say(
+                "The conversation cannot be rewound to this message, so nothing was restored.",
+                "err",
+            );
+            return;
+        }
         if what.contains("code") {
             if let Some(record) = &record {
                 let commit = py_str(record.get("commit"));

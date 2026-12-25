@@ -790,8 +790,59 @@ type Listener = Box<dyn Fn(&Map<String, Value>) + Send + Sync>;
 /// Images as (name, bytes), as control.py passes them around.
 pub type Images = Vec<(String, Vec<u8>)>;
 
+/// The Web lifecycle fence around a turn and a model handoff (P2):
+/// `Running` while a turn runs, `ApplyingPending` while the finisher
+/// applies queued configuration at the boundary (still busy, so a send
+/// queues and a configure lands in the next boundary's pending), and
+/// `RecoveryRequired` after a switch whose HEAD committed but whose
+/// mirrors did not refresh (sends refuse until a recovery switch).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Lifecycle {
+    Idle,
+    Running,
+    ApplyingPending,
+    RecoveryRequired,
+}
+
+impl Lifecycle {
+    fn as_str(self) -> &'static str {
+        match self {
+            Lifecycle::Idle => "idle",
+            Lifecycle::Running => "running",
+            Lifecycle::ApplyingPending => "applying-pending",
+            Lifecycle::RecoveryRequired => "recovery-required",
+        }
+    }
+
+    fn busy(self) -> bool {
+        matches!(self, Lifecycle::Running | Lifecycle::ApplyingPending)
+    }
+}
+
+/// What a configure call did to the model handoff, for the interface:
+/// `handoff` is `{status: "applied"|"pending"|"recovery-required"|
+/// "refused", applied_model, pending_model, problem: null|{message},
+/// protocol_only?, omissions?, ...}` — the same shape `state_map`
+/// carries under `"handoff"` (with `"lifecycle"` beside it).
+#[derive(Debug, Clone)]
+pub struct ConfigureOutcome {
+    pub handoff: Value,
+}
+
+/// One boundary apply's outcome: the problem to report (if any) and
+/// whether a committed switch now needs recovery.
+#[derive(Default)]
+struct ApplyResult {
+    problem: Option<String>,
+    recovery: bool,
+}
+
 struct State {
     busy: bool,
+    lifecycle: Lifecycle,
+    /// The last handoff outcome shape (see ConfigureOutcome); Null until
+    /// the first configure/apply, when state_map synthesizes one.
+    handoff: Value,
     stopping: bool,
     closed: bool,
     fresh: bool,
@@ -823,6 +874,22 @@ struct State {
     shell_cancel: Option<Arc<AtomicBool>>,
 }
 
+impl State {
+    /// The one place lifecycle and its derived `busy` move together, so
+    /// existing busy readers keep their meaning (Running/ApplyingPending).
+    fn set_lifecycle(&mut self, lifecycle: Lifecycle) {
+        self.lifecycle = lifecycle;
+        self.busy = lifecycle.busy();
+    }
+
+    fn pending_model(&self) -> Option<String> {
+        self.pending
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }
+}
+
 struct Inner {
     dir: PathBuf,
     cwd: PathBuf,
@@ -836,11 +903,13 @@ struct Inner {
     suggestions: Suggestions,
     runtime: tokio::runtime::Runtime,
     history_index: HistoryIndex,
+    /// The turn/finisher thread, whoever spawned it (a send, or an idle
+    /// configure whose reservation collected queued work to drain).
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 pub struct Controller {
     inner: Arc<Inner>,
-    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Inner {
@@ -986,7 +1055,13 @@ impl Inner {
     /// is reason to (see watch), since the other process could not take the lock in the
     /// moment this one holds it.
     fn locked_elsewhere(&self) -> bool {
-        if self.state().busy || !crate::osutil::can_lock() {
+        self.locked_elsewhere_inner(false)
+    }
+
+    /// `own_reservation`: the caller just reserved Running from Idle, so
+    /// busy is its own fence, not a turn holding the session lock yet.
+    fn locked_elsewhere_inner(&self, own_reservation: bool) -> bool {
+        if (!own_reservation && self.state().busy) || !crate::osutil::can_lock() {
             return false;
         }
         let Ok(file) = std::fs::File::open(session::session_lock_path(&self.dir)) else {
@@ -1459,6 +1534,13 @@ impl Controller {
                 Some(crate::suggestions::agent_runner()),
             )
         };
+        // A switch that committed HEAD but not its mirrors, found on
+        // open: sends refuse until a recovery switch completes.
+        let recovery = agent
+            .handoff_error
+            .as_deref()
+            .filter(|error| error.contains("committed:"))
+            .map(str::to_string);
         let inner = Arc::new(Inner {
             dir: session_dir.to_path_buf(),
             cwd: cwd.to_path_buf(),
@@ -1470,6 +1552,22 @@ impl Controller {
             self_weak: Mutex::new(None),
             state: Mutex::new(State {
                 busy: false,
+                lifecycle: if recovery.is_some() {
+                    Lifecycle::RecoveryRequired
+                } else {
+                    Lifecycle::Idle
+                },
+                handoff: match &recovery {
+                    Some(error) => json!({
+                        "status": "recovery-required",
+                        "applied_model": Value::Null,
+                        "pending_model": Value::Null,
+                        "problem": {"message": format!(
+                            "recovery-required: {error}; recover the committed switch before the next turn"
+                        )},
+                    }),
+                    None => Value::Null,
+                },
                 stopping: false,
                 closed: false,
                 fresh,
@@ -1500,6 +1598,7 @@ impl Controller {
                 shell_cancel: None,
             }),
             suggestions,
+            worker: Mutex::new(None),
             history_index: HistoryIndex::new(),
             runtime: tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -1536,10 +1635,7 @@ impl Controller {
                 .spawn(move || watch(weak))
                 .ok();
         }
-        Ok(Controller {
-            inner,
-            worker: Mutex::new(None),
-        })
+        Ok(Controller { inner })
     }
 
     pub fn dir(&self) -> &Path {
@@ -1616,6 +1712,7 @@ impl Controller {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             let done = match self
+                .inner
                 .worker
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1626,8 +1723,12 @@ impl Controller {
             };
             if done || std::time::Instant::now() >= deadline {
                 if done {
-                    if let Some(worker) =
-                        self.worker.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    if let Some(worker) = self
+                        .inner
+                        .worker
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
                     {
                         let _ = worker.join();
                     }
@@ -1663,44 +1764,86 @@ impl Controller {
         } else {
             text
         };
+        // One critical section decides queue-vs-start and, when starting,
+        // reserves Running: a concurrent send queues, a concurrent
+        // configure goes to pending, and no second worker can start.
+        // RecoveryRequired refuses outright — the committed switch must
+        // be recovered (a model configure attempts it) before any turn.
         {
             let mut state = self.inner.state();
-            if state.busy {
-                let parts: Vec<Value> = images
-                    .iter()
-                    .filter_map(|(_, data)| agent::image_part(data))
-                    .collect();
-                let attachments: Vec<Value> = images
-                    .iter()
-                    .map(|(name, data)| {
-                        let picture =
-                            export::store_image(&self.inner.dir.join(".state").join("queue"), data)
-                                .ok()
-                                .and_then(|p| {
-                                    p.file_name().map(|n| n.to_string_lossy().into_owned())
-                                })
-                                .unwrap_or_default();
-                        json!({"name": name, "picture": picture})
-                    })
-                    .collect();
-                state.queued.push(text.clone());
-                state.waiting.push(obj(json!({
-                    "id": uuid_hex(), "text": text, "mode": mode,
-                    "images": attachments,
-                })));
-                if mode == "queue" {
-                    state.deferred.push((text, images));
-                } else {
-                    self.inner.shared.queue_message(&text, parts);
+            match state.lifecycle {
+                Lifecycle::RecoveryRequired => {
+                    let problem = state
+                        .handoff
+                        .get("problem")
+                        .and_then(|p| p.get("message"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            "recovery-required: recover the committed model switch                              before the next turn"
+                                .to_string()
+                        });
+                    return Err(ControlError::new(problem));
                 }
-                drop(state);
-                let mut event = obj(json!({"type": "queue_changed"}));
-                event.insert("state".into(), Value::Object(self.inner.state_map()));
-                self.inner.emit(event);
-                return Ok("queued".into());
+                Lifecycle::Running | Lifecycle::ApplyingPending => {
+                    // Busy (a turn, or the finisher applying pending): queue
+                    // through the steer/deferred mechanisms; the worker's
+                    // boundary loop runs it after the current work and the
+                    // pending apply, so it is never orphaned by busy=false.
+                    let parts: Vec<Value> = images
+                        .iter()
+                        .filter_map(|(_, data)| agent::image_part(data))
+                        .collect();
+                    let attachments: Vec<Value> = images
+                        .iter()
+                        .map(|(name, data)| {
+                            let picture = export::store_image(
+                                &self.inner.dir.join(".state").join("queue"),
+                                data,
+                            )
+                            .ok()
+                            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                            .unwrap_or_default();
+                            json!({"name": name, "picture": picture})
+                        })
+                        .collect();
+                    state.queued.push(text.clone());
+                    state.waiting.push(obj(json!({
+                        "id": uuid_hex(), "text": text, "mode": mode,
+                        "images": attachments,
+                    })));
+                    if mode == "queue" {
+                        state.deferred.push((text, images));
+                    } else {
+                        self.inner.shared.queue_message(&text, parts);
+                    }
+                    drop(state);
+                    let mut event = obj(json!({"type": "queue_changed"}));
+                    event.insert("state".into(), Value::Object(self.inner.state_map()));
+                    self.inner.emit(event);
+                    return Ok("queued".into());
+                }
+                Lifecycle::Idle => {
+                    state.stopping = false;
+                    state.asked_at = now_s();
+                    state.set_lifecycle(Lifecycle::Running);
+                    // Inside the reservation, so a stop pressed from here
+                    // on cancels this turn instead of being reset away.
+                    self.inner.shared.reset_cancel();
+                }
             }
         }
-        if self.inner.locked_elsewhere() {
+        // Reserved. The checks that can still refuse roll the reservation
+        // back to Idle; anything queued meanwhile stays queued (visible
+        // in waiting/pending) for the next started turn's boundary loop.
+        let rollback = |inner: &Inner| {
+            let mut state = inner.state();
+            if state.lifecycle == Lifecycle::Running {
+                state.set_lifecycle(Lifecycle::Idle);
+            }
+        };
+        if self.inner.locked_elsewhere_inner(true) {
+            rollback(&self.inner);
             self.inner.state().elsewhere = true;
             return Err(ControlError::new(
                 "The model is working on this session in another Freehand window or \
@@ -1711,27 +1854,27 @@ impl Controller {
             .ok()
             .flatten();
         if let Some(problem) = problem {
+            rollback(&self.inner);
             return Err(ControlError::new(problem));
         }
         self.inner.invalidate_suggestion(true);
-        self.inner.shared.reset_cancel();
-        {
-            let mut state = self.inner.state();
-            state.stopping = false;
-            state.busy = true;
-            state.asked_at = now_s();
-        }
         let images_len = images.len();
         self.inner.emit(obj(json!({
             "type": "user", "text": text, "images": images_len,
             "n": self.inner.asked_count(),
         })));
         let inner = Arc::clone(&self.inner);
-        let worker = std::thread::Builder::new()
+        let worker = match std::thread::Builder::new()
             .name("freehand-turn".into())
-            .spawn(move || work(&inner, text, images))
-            .map_err(|e| ControlError::new(e.to_string()))?;
-        *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker);
+            .spawn(move || work(&inner, Some((text, images))))
+        {
+            Ok(worker) => worker,
+            Err(e) => {
+                rollback(&self.inner);
+                return Err(ControlError::new(e.to_string()));
+            }
+        };
+        *self.inner.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker);
         Ok("started".into())
     }
 
@@ -1975,6 +2118,44 @@ impl Inner {
         }
     }
 
+    /// The handoff shape interfaces read: the last recorded outcome,
+    /// with pending_model always reflecting the live pending map (a
+    /// next-boundary choice made during an apply) and a synthesized
+    /// applied/pending status before the first configure.
+    fn handoff_view(&self, cfg: &Map<String, Value>) -> Value {
+        let (stored, pending_model) = {
+            let state = self.state();
+            (state.handoff.clone(), state.pending_model())
+        };
+        let mut handoff = match stored {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        };
+        let problem = handoff.get("problem").cloned().unwrap_or(Value::Null);
+        let status = handoff
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let status = match (status.as_str(), pending_model.is_some()) {
+            ("recovery-required" | "refused", _) => status,
+            (_, true) => "pending".to_string(),
+            ("pending", false) if problem.is_null() => "applied".to_string(),
+            ("", false) => "applied".to_string(),
+            _ => status,
+        };
+        handoff.insert("status".into(), json!(status));
+        if handoff.get("applied_model").is_none_or(|v| v.is_null()) {
+            handoff.insert(
+                "applied_model".into(),
+                cfg.get("model").cloned().unwrap_or(Value::Null),
+            );
+        }
+        handoff.insert("pending_model".into(), json!(pending_model));
+        handoff.entry("problem".to_string()).or_insert(Value::Null);
+        Value::Object(handoff)
+    }
+
     /// What an interface shows around the conversation: the model, the context, the cost.
     fn state_map(&self) -> Map<String, Value> {
         let cfg = self.agent_cfg();
@@ -1992,6 +2173,7 @@ impl Inner {
             elsewhere_since,
             suggestion_turn,
             pending,
+            lifecycle,
         ) = {
             let state = self.state();
             (
@@ -2006,6 +2188,7 @@ impl Inner {
                 state.elsewhere_since,
                 state.suggestion_turn.clone(),
                 state.pending.clone(),
+                state.lifecycle,
             )
         };
         let provider = {
@@ -2016,15 +2199,14 @@ impl Inner {
                 name
             }
         };
-        let pending_model = pending
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let handoff = self.handoff_view(&cfg);
         obj(json!({
             "id": self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             "title": info.get("title").cloned().filter(|v| truthy(Some(v))).unwrap_or(json!("")),
             "cwd": self.cwd.to_string_lossy(),
             "busy": busy,
+            "lifecycle": lifecycle.as_str(),
+            "handoff": handoff,
             "project": session::project_path(&info).unwrap_or(Value::Null),
             "stopping": stopping,
             "retry": retry.map(Value::Object).unwrap_or(Value::Null),
@@ -2035,8 +2217,9 @@ impl Inner {
             "image_max_bytes": attachments::budget(&cfg),
             "model": cfg.get("model").cloned().unwrap_or(Value::Null),
             "reasoning_effort": cfg.get("reasoning_effort").cloned().unwrap_or(Value::Null),
-            "efforts": session::model_efforts(&cfg, pending_model.as_deref()
-                .or_else(|| cfg.get("model").and_then(Value::as_str))),
+            // Efforts of the model in effect, not the pending one: the
+            // pending choice is not applied until the boundary.
+            "efforts": session::model_efforts(&cfg, cfg.get("model").and_then(Value::as_str)),
             "compaction": cfg.get("compaction").cloned().unwrap_or(Value::Null),
             "judge": cfg.get("judge").cloned().unwrap_or(Value::Null),
             "memory": cfg.get("memory").cloned().unwrap_or(Value::Null),
@@ -2125,8 +2308,14 @@ impl Inner {
     }
 
     fn idle(&self) -> Result<(), ControlError> {
-        if self.state().busy {
+        let state = self.state();
+        if state.busy {
             return Err(ControlError::new("This waits until the model is done."));
+        }
+        if state.lifecycle == Lifecycle::RecoveryRequired {
+            return Err(ControlError::new(
+                "A committed model switch needs recovery first; switch the model to recover.",
+            ));
         }
         Ok(())
     }
@@ -2150,29 +2339,189 @@ impl Inner {
         }
     }
 
-    /// The model or effort chosen while the turn ran, set now that it is over (what could
-    /// not be, said).
-    fn apply_pending(&self) -> Option<String> {
-        let pending = std::mem::take(&mut self.state().pending);
-        let mut entries: Vec<(String, Value)> = pending.into_iter().collect();
-        entries.sort_by_key(|(key, _)| key != "model"); // the effort is the model's
-        for (key, mut value) in entries {
-            if key == "reasoning_effort" {
-                value =
-                    session::fit_effort(&value, &session::model_efforts(&self.agent_cfg(), None));
-            }
-            if let Err(exc) = self.configure(&key, value) {
-                return Some(exc.message);
-            }
+    fn outcome(&self) -> ConfigureOutcome {
+        ConfigureOutcome {
+            handoff: self.handoff_view(&self.agent_cfg()),
         }
-        None
     }
 
-    /// The model or the reasoning effort of this session (and, like /model, of new ones).
-    /// Chosen while the model works, it is set when the turn is over: a turn does not
-    /// change model halfway.
-    fn configure(&self, key: &str, value: Value) -> Result<(), ControlError> {
+    /// Record a refused model/effort configure in state, so the refusal
+    /// is readable from state/SSE as well as from the Err text. A
+    /// recovery-required state keeps its own problem: a refused effort
+    /// must not mask the committed switch that needs recovery.
+    fn record_refused(&self, message: &str) {
+        let mut state = self.state();
+        if state.lifecycle == Lifecycle::RecoveryRequired {
+            return;
+        }
+        // applied_model stays null in storage; handoff_view fills the
+        // model in effect at read time (no stale snapshot race).
+        state.handoff = json!({
+            "status": "refused",
+            "applied_model": Value::Null,
+            "pending_model": state.pending_model(),
+            "problem": {"message": message},
+        });
+    }
+
+    /// One non-model config key, applied now: config.json, the agent's
+    /// cfg, and the saved preference, as configure always did.
+    fn apply_config_key(&self, key: &str, value: Value) -> Result<(), String> {
+        let mut changes = Map::new();
+        changes.insert(key.to_string(), value.clone());
+        let mut cfg: Map<String, Value> = crate::osutil::read_text(&self.dir.join("config.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        cfg.extend(changes.clone());
+        let _ = session::_atomic_write_json(&self.dir.join("config.json"), &Value::Object(cfg));
+        {
+            let mut agent = self.agent.lock().unwrap_or_else(|e| e.into_inner());
+            agent.cfg.extend(changes);
+            if key == "progress_updates" {
+                agent.load_prompt();
+            }
+        }
+        self.mine();
+        if matches!(key, "model" | "reasoning_effort") {
+            let _ = session::save_session_setting(&self.agent_cfg(), key, value);
+        } else {
+            let _ = session::save_setting(key, value);
+        }
+        Ok(())
+    }
+
+    /// Apply one batch of configuration at a boundary. Model and effort
+    /// merge into a single lossless switch, model first: on refusal the
+    /// target effort is dropped with the problem, never applied to the
+    /// old model. Other keys apply independently — one failure is
+    /// collected as a problem and the rest still apply (failed keys are
+    /// not re-pended, so the finisher cannot loop on them).
+    fn apply_entries(&self, mut entries: Map<String, Value>) -> ApplyResult {
+        let mut problems: Vec<String> = Vec::new();
+        let mut recovery = false;
+        let model = entries.shift_remove("model");
+        let effort = entries.shift_remove("reasoning_effort");
+        if let Some(model) = model {
+            let model = model.as_str().unwrap_or_default().to_string();
+            let outcome = {
+                let mut agent = self.agent.lock().unwrap_or_else(|e| e.into_inner());
+                session::switch_session_model(&mut agent, &model, effort)
+            };
+            match outcome {
+                Ok(outcome) => {
+                    self.mine(); // a switch is journaled
+                    self.state().handoff = outcome.to_json();
+                }
+                Err(message) => {
+                    recovery = message.starts_with("recovery-required:");
+                    let applied = self
+                        .agent_cfg()
+                        .get("model")
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let mut state = self.state();
+                    state.handoff = json!({
+                        "status": if recovery { "recovery-required" } else { "refused" },
+                        "applied_model": applied,
+                        "pending_model": state.pending_model(),
+                        "problem": {"message": message.clone()},
+                    });
+                    problems.push(message);
+                }
+            }
+        } else if let Some(effort) = effort {
+            // Effort alone lands on the model in effect, fitted to it.
+            let fitted =
+                session::fit_effort(&effort, &session::model_efforts(&self.agent_cfg(), None));
+            match self.apply_config_key("reasoning_effort", fitted) {
+                Ok(()) => {
+                    let applied = self
+                        .agent_cfg()
+                        .get("model")
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let mut state = self.state();
+                    if state.lifecycle != Lifecycle::RecoveryRequired {
+                        state.handoff = json!({
+                            "status": "applied",
+                            "applied_model": applied,
+                            "pending_model": state.pending_model(),
+                            "problem": Value::Null,
+                        });
+                    }
+                }
+                Err(message) => problems.push(message),
+            }
+        }
+        for (key, value) in entries {
+            if let Err(message) = self.apply_config_key(&key, value) {
+                problems.push(message);
+            }
+        }
+        ApplyResult {
+            problem: if problems.is_empty() {
+                None
+            } else {
+                Some(problems.join("; "))
+            },
+            recovery,
+        }
+    }
+
+    /// The configuration chosen while the turn ran, applied at the
+    /// boundary the finisher holds (ApplyingPending, still busy).
+    fn apply_pending(&self) -> ApplyResult {
+        let pending = std::mem::take(&mut self.state().pending);
+        if pending.is_empty() {
+            return ApplyResult::default();
+        }
+        self.apply_entries(pending)
+    }
+
+    /// After an idle configure's reservation applied its entries: hand
+    /// whatever queued meanwhile (sends, next-boundary pending) to a
+    /// finisher worker, or publish Idle/RecoveryRequired. The boundary
+    /// check and the publish are one critical section, so nothing that
+    /// queued during the apply is orphaned.
+    fn drain_after_reservation(&self, recovery: bool) {
+        let Some(inner) = self.weak().upgrade() else {
+            let mut state = self.state();
+            state.set_lifecycle(if recovery {
+                Lifecycle::RecoveryRequired
+            } else {
+                Lifecycle::Idle
+            });
+            return;
+        };
+        match boundary(&inner, recovery, false) {
+            Boundary::Finish(finish) => emit_returned(&inner, &finish),
+            Boundary::Run(text, images, mode) => {
+                emit_queued_user(&inner, &text, &images, mode);
+                spawn_work(&inner, Some((text, images)), recovery);
+            }
+            Boundary::ApplyAgain => spawn_work(&inner, None, recovery),
+        }
+    }
+
+    /// The model or the reasoning effort of this session (and, like /model, of new ones),
+    /// or another setting. Chosen while the model works (Running) or the
+    /// finisher applies (ApplyingPending), it lands in pending — same
+    /// key overwriting, so choosing B then C applies only C — and is set
+    /// at the next boundary: a turn does not change model halfway.
+    /// Idle, it reserves ApplyingPending and applies now, merging a
+    /// pending effort into a model switch (or a pending model into an
+    /// effort choice) as one switch. In RecoveryRequired a model choice
+    /// attempts the recovery switch; an effort alone refuses.
+    fn configure(&self, key: &str, value: Value) -> Result<ConfigureOutcome, String> {
         let mut value = value;
+        let refuse = |inner: &Inner, message: String| -> String {
+            if matches!(key, "model" | "reasoning_effort") {
+                inner.record_refused(&message);
+            }
+            message
+        };
         if key == "reasoning_effort" {
             let model = self
                 .state()
@@ -2188,90 +2537,103 @@ impl Inner {
                 });
             let offered = session::model_efforts(&self.agent_cfg(), model.as_str());
             if !offered.iter().any(|effort| json!(effort) == value) {
-                return Err(ControlError::new(if offered.is_empty() {
-                    format!(
-                        "The reasoning effort of {} cannot be set.",
-                        py_str(Some(&model))
-                    )
-                } else {
-                    format!(
-                        "{} takes the effort {}.",
-                        py_str(Some(&model)),
-                        ui::efforts_text(&offered)
-                    )
-                }));
+                return Err(refuse(
+                    self,
+                    if offered.is_empty() {
+                        format!(
+                            "The reasoning effort of {} cannot be set.",
+                            py_str(Some(&model))
+                        )
+                    } else {
+                        format!(
+                            "{} takes the effort {}.",
+                            py_str(Some(&model)),
+                            ui::efforts_text(&offered)
+                        )
+                    },
+                ));
             }
         }
         if matches!(key, "progress_updates" | "next_question") {
             if !value.is_boolean() {
-                return Err(ControlError::new(format!("{key} must be true or false.")));
+                return Err(refuse(self, format!("{key} must be true or false.")));
             }
         } else if key == "compaction" {
-            value = Value::Object(compaction::validate(Some(&value)).map_err(ControlError::new)?);
+            value = Value::Object(compaction::validate(Some(&value)).map_err(|e| refuse(self, e))?);
         } else if key == "judge" {
-            value = Value::Object(judge::validate(Some(&value)).map_err(ControlError::new)?);
+            value = Value::Object(judge::validate(Some(&value)).map_err(|e| refuse(self, e))?);
         } else if key == "memory" {
-            value = Value::Object(memory::validate(Some(&value)).map_err(ControlError::new)?);
+            value = Value::Object(memory::validate(Some(&value)).map_err(|e| refuse(self, e))?);
         } else if !matches!(key, "model" | "reasoning_effort")
             || !value.as_str().is_some_and(|s| !s.is_empty())
         {
-            return Err(ControlError::new(format!("{key} cannot be set here.")));
+            return Err(refuse(self, format!("{key} cannot be set here.")));
         }
-        {
+        enum Act {
+            Pending,
+            Apply(Map<String, Value>, bool),
+        }
+        let act = {
             let mut state = self.state();
-            if state.busy {
-                state.pending.insert(key.to_string(), value);
-                return Ok(());
-            }
-        }
-        self.suggestions.cancel(None);
-        let mut changes = Map::new();
-        changes.insert(key.to_string(), value.clone());
-        if key == "model" {
-            let model = value.as_str().unwrap_or_default().to_string();
-            let cfg = self.agent_cfg();
-            if let Some(gw) = cfg.get("gateway").and_then(Value::as_object) {
-                let route = session::gateway_route(&model, gw);
-                let route_provider = py_str(route.get("provider"));
-                let current = self
-                    .agent
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .provider
-                    .name()
-                    .to_string();
-                if route_provider != current {
-                    // E.g. GPT -> Claude through one gateway: another transcript format.
-                    let mut agent = self.agent.lock().unwrap_or_else(|e| e.into_inner());
-                    agent
-                        .switch_api(&model, &route_provider, route.clone())
-                        .map_err(ControlError::new)?;
+            match state.lifecycle {
+                Lifecycle::Running | Lifecycle::ApplyingPending => {
+                    state.pending.insert(key.to_string(), value);
+                    state.handoff = json!({
+                        "status": "pending",
+                        "applied_model": Value::Null,
+                        "pending_model": state.pending_model(),
+                        "problem": Value::Null,
+                    });
+                    Act::Pending
                 }
-                changes.extend(route);
+                Lifecycle::RecoveryRequired if key == "reasoning_effort" => {
+                    return Err(state
+                        .handoff
+                        .get("problem")
+                        .and_then(|p| p.get("message"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            "recovery-required: recover the committed model switch \
+                             before setting the effort"
+                                .to_string()
+                        }));
+                }
+                Lifecycle::Idle | Lifecycle::RecoveryRequired => {
+                    let was_recovery = state.lifecycle == Lifecycle::RecoveryRequired;
+                    state.set_lifecycle(Lifecycle::ApplyingPending);
+                    let mut entries = Map::new();
+                    if key == "model" {
+                        if let Some(effort) = state.pending.shift_remove("reasoning_effort") {
+                            entries.insert("reasoning_effort".into(), effort);
+                        }
+                    }
+                    if key == "reasoning_effort" {
+                        if let Some(model) = state.pending.shift_remove("model") {
+                            entries.insert("model".into(), model);
+                        }
+                    }
+                    entries.insert(key.to_string(), value);
+                    Act::Apply(entries, was_recovery)
+                }
             }
-            changes.extend(session::model_changes(&cfg, &model));
-        }
-        let mut cfg: Map<String, Value> = crate::osutil::read_text(&self.dir.join("config.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-        cfg.extend(changes.clone());
-        let _ = session::_atomic_write_json(&self.dir.join("config.json"), &Value::Object(cfg));
-        {
-            let mut agent = self.agent.lock().unwrap_or_else(|e| e.into_inner());
-            agent.cfg.extend(changes);
-            if key == "progress_updates" {
-                agent.load_prompt();
+        };
+        match act {
+            Act::Pending => Ok(self.outcome()),
+            Act::Apply(entries, was_recovery) => {
+                self.suggestions.cancel(None);
+                let result = self.apply_entries(entries);
+                // Only a successful model switch clears recovery; any
+                // other outcome leaves the committed switch unrecovered.
+                let recovery = result.recovery
+                    || (was_recovery && !(key == "model" && result.problem.is_none()));
+                self.drain_after_reservation(recovery);
+                match result.problem {
+                    Some(problem) => Err(problem),
+                    None => Ok(self.outcome()),
+                }
             }
         }
-        self.mine(); // a switch of API is journaled
-        if matches!(key, "model" | "reasoning_effort") {
-            let _ = session::save_session_setting(&self.agent_cfg(), key, value);
-        } else {
-            let _ = session::save_setting(key, value);
-        }
-        Ok(())
     }
 }
 
@@ -2792,9 +3154,30 @@ impl Controller {
         record: Option<&Map<String, Value>>,
         text: &str,
         nth: usize,
-    ) -> Option<usize> {
+    ) -> Result<Option<usize>, ControlError> {
         // Where the transcript goes back to: before the message's item. None when a
-        // context edit took it out.
+        // context edit took it out. A record carrying a handoff anchor
+        // resolves through the authoritative history only: if the anchor
+        // no longer resolves, refuse rather than guess by snippet (the
+        // projection may have been re-rendered by a model switch).
+        // Anchorless records keep the snippet/items location.
+        if let Some(anchor) = record
+            .and_then(|r| r.get("anchor"))
+            .filter(|a| !a.is_null())
+        {
+            let cut = {
+                let mut agent = self.inner.agent.lock().unwrap_or_else(|e| e.into_inner());
+                agent.ensure_items();
+                agent.anchor_cut(anchor)
+            };
+            return match cut {
+                Some(cut) => Ok(Some(cut)),
+                None => Err(ControlError::new(
+                    "This message's place in the migrated history cannot be resolved, \
+                     so the conversation cannot be cut there.",
+                )),
+            };
+        }
         let items = {
             let mut agent = self.inner.agent.lock().unwrap_or_else(|e| e.into_inner());
             agent.ensure_items();
@@ -2810,13 +3193,13 @@ impl Controller {
         if let Some(record) = record {
             let at = py_int(record.get("items")).max(0) as usize;
             if found.iter().any(|i| at <= *i && *i <= at + 2) {
-                return Some(at);
+                return Ok(Some(at));
             }
         }
         if found.is_empty() {
-            None
+            Ok(None)
         } else {
-            Some(found[nth.min(found.len() - 1)])
+            Ok(Some(found[nth.min(found.len() - 1)]))
         }
     }
 
@@ -2902,7 +3285,7 @@ impl Controller {
             .collect();
         let text = py_str(shown[n].get("text"));
         let nth = firsts[..n].iter().filter(|f| *f == &firsts[n]).count();
-        let cut = self.cut_point(record.as_ref(), &text, nth);
+        let cut = self.cut_point(record.as_ref(), &text, nth)?;
         let mut changes: Vec<(String, String)> = Vec::new();
         if let Some(commit) = record
             .as_ref()
@@ -3019,9 +3402,7 @@ impl Controller {
     /// folder: both sessions work on them.
     pub fn branch(&self, n: i64) -> Result<PathBuf, ControlError> {
         let inner = &self.inner;
-        if inner.state().busy {
-            return Err(ControlError::new("This waits until the model is done."));
-        }
+        inner.idle()?;
         inner.wait_snapshot();
         let shown = inner.asked();
         if n < 0 || n as usize >= shown.len() {
@@ -3061,7 +3442,7 @@ impl Controller {
                 .collect();
             let nth = firsts[..nxt].iter().filter(|f| *f == &firsts[nxt]).count();
             let cut = self
-                .cut_point(record.as_ref(), &py_str(shown[nxt].get("text")), nth)
+                .cut_point(record.as_ref(), &py_str(shown[nxt].get("text")), nth)?
                 .ok_or_else(|| {
                     ControlError::new(
                         "A context edit took the next message out of the transcript, so the \
@@ -3176,7 +3557,7 @@ impl Controller {
         }))
     }
 
-    pub fn configure(&self, key: &str, value: Value) -> Result<(), ControlError> {
+    pub fn configure(&self, key: &str, value: Value) -> Result<ConfigureOutcome, String> {
         self.inner.configure(key, value)
     }
 }
@@ -3295,107 +3676,264 @@ fn watch(weak: Weak<Inner>) {
     }
 }
 
-fn work(inner: &Arc<Inner>, text: String, images: Images) {
-    let mut message = Some(text);
-    let mut images = images;
-    while let Some(current) = message.take() {
-        if !turn(inner, &current, &images) {
-            break;
+fn images_from_parts(parts: &[Value]) -> Images {
+    parts
+        .iter()
+        .filter_map(|p| {
+            use base64::Engine;
+            let url = p.get("image_url")?.as_str()?;
+            let encoded = url.split_once(',')?.1;
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .ok()
+                .map(|data| ("image".to_string(), data))
+        })
+        .collect()
+}
+
+fn emit_queued_user(inner: &Arc<Inner>, text: &str, images: &Images, mode: &str) {
+    let entry = inner.forget_waiting(text, mode, false);
+    let pics: Vec<Value> = images
+        .iter()
+        .filter_map(|(_, data)| agent::image_part(data))
+        .filter_map(|p| p.get("image_url").cloned())
+        .collect();
+    inner.emit(obj(json!({
+        "type": "user", "text": text, "images": images.len(),
+        "queue_id": entry.as_ref()
+            .and_then(|e| e.get("id").cloned()).unwrap_or(Value::Null),
+        "pics": pics, "n": inner.asked_count(),
+    })));
+}
+
+/// The next queued message: a steer leftover the turn never consumed,
+/// else the oldest deferred turn.
+fn next_queued(inner: &Arc<Inner>) -> Option<(String, Images, &'static str)> {
+    if let Some((text, parts)) = inner.shared.take_pending(Some(1)).into_iter().next() {
+        return Some((text, images_from_parts(&parts), "steer"));
+    }
+    let mut state = inner.state();
+    if state.deferred.is_empty() {
+        None
+    } else {
+        let (text, images) = state.deferred.remove(0);
+        Some((text, images, "queue"))
+    }
+}
+
+/// What a finisher publishes when it stops: follow-ups it never started
+/// (returned to the input, never silently discarded) and the stopped
+/// receipt, if any.
+struct Finish {
+    deferred: Vec<(String, Images)>,
+    steer: Vec<(String, Vec<Value>)>,
+    interrupted: Option<Map<String, Value>>,
+}
+
+enum Boundary {
+    Run(String, Images, &'static str),
+    ApplyAgain,
+    Finish(Finish),
+}
+
+/// The finisher's boundary decision, atomic with the publish: under the
+/// state lock (the same lock send/configure queue under), either take
+/// the next queued message / next pending batch and stay busy, or
+/// publish Idle/RecoveryRequired with busy=false. Nothing queued
+/// during ApplyingPending can slip between the check and the publish.
+/// `return_deferred` (a failed turn) and a stop/recovery finish return
+/// queued follow-ups instead of running them.
+fn boundary(inner: &Arc<Inner>, recovery: bool, return_deferred: bool) -> Boundary {
+    let mut state = inner.state();
+    let stopping = state.stopping;
+    if !recovery && !return_deferred && !stopping {
+        if let Some((text, parts)) = inner.shared.take_pending(Some(1)).into_iter().next() {
+            state.set_lifecycle(Lifecycle::Running);
+            return Boundary::Run(text, images_from_parts(&parts), "steer");
         }
-        let leftovers = inner.shared.take_pending(Some(1));
-        let (next, parts) = match leftovers.into_iter().next() {
-            Some((text, parts)) => (Some(text), parts),
-            None => (None, Vec::new()),
-        };
-        let mut mode = "steer";
-        images = parts
-            .iter()
-            .filter_map(|p| {
-                use base64::Engine;
-                let url = p.get("image_url")?.as_str()?;
-                let encoded = url.split_once(',')?.1;
-                base64::engine::general_purpose::STANDARD
-                    .decode(encoded)
-                    .ok()
-                    .map(|data| ("image".to_string(), data))
-            })
-            .collect();
-        message = next;
-        if message.is_none() {
-            let deferred = {
-                let mut state = inner.state();
-                if state.deferred.is_empty() {
-                    None
-                } else {
-                    Some(state.deferred.remove(0))
-                }
-            };
-            if let Some((text, deferred_images)) = deferred {
-                message = Some(text);
-                images = deferred_images;
-                mode = "queue";
-            }
+        if !state.deferred.is_empty() {
+            let (text, images) = state.deferred.remove(0);
+            state.set_lifecycle(Lifecycle::Running);
+            return Boundary::Run(text, images, "queue");
         }
-        if let Some(text) = &message {
-            let entry = inner.forget_waiting(text, mode, false);
-            let pics: Vec<Value> = images
-                .iter()
-                .filter_map(|(_, data)| agent::image_part(data))
-                .filter_map(|p| p.get("image_url").cloned())
-                .collect();
-            inner.emit(obj(json!({
-                "type": "user", "text": text, "images": images.len(),
-                "queue_id": entry.as_ref()
-                    .and_then(|e| e.get("id").cloned()).unwrap_or(Value::Null),
-                "pics": pics, "n": inner.asked_count(),
-            })));
+        if !state.pending.is_empty() {
+            state.set_lifecycle(Lifecycle::ApplyingPending);
+            return Boundary::ApplyAgain;
         }
     }
-    if let Some(tail) = inner.state().tail.clone() {
-        tail.store(true, Ordering::SeqCst);
-    }
-    let (deferred, interrupted) = {
-        let mut state = inner.state();
-        state.journal_size = inner.journal_size();
-        state.busy = false;
-        state.stopping = false;
-        let deferred = std::mem::take(&mut state.deferred);
-        state.queued.clear();
-        state.waiting.clear();
-        (deferred, state.interrupted_event.take())
+    state.journal_size = inner.journal_size();
+    state.stopping = false;
+    state.set_lifecycle(if recovery {
+        Lifecycle::RecoveryRequired
+    } else {
+        Lifecycle::Idle
+    });
+    let deferred = if return_deferred || recovery || stopping {
+        std::mem::take(&mut state.deferred)
+    } else {
+        Vec::new()
     };
-    if !deferred.is_empty() {
-        // A failed turn must not silently discard the follow-ups it never started.
-        inner.emit(obj(json!({
-            "type": "returned",
-            "texts": deferred.iter().map(|(text, _)| text.clone()).collect::<Vec<_>>(),
-            "images": deferred.iter()
-                .flat_map(|(_, images)| images.iter())
-                .map(|(name, data)| {
-                    use base64::Engine;
+    let steer = if recovery || stopping {
+        inner.shared.take_pending(None)
+    } else {
+        Vec::new()
+    };
+    state.queued.clear();
+    state.waiting.clear();
+    Boundary::Finish(Finish {
+        deferred,
+        steer,
+        interrupted: state.interrupted_event.take(),
+    })
+}
+
+fn emit_returned(inner: &Arc<Inner>, finish: &Finish) {
+    let texts: Vec<String> = finish
+        .deferred
+        .iter()
+        .map(|(text, _)| text.clone())
+        .chain(finish.steer.iter().map(|(text, _)| text.clone()))
+        .collect();
+    if texts.is_empty() {
+        return;
+    }
+    // A failed/stopped/recovery finish must not silently discard the
+    // follow-ups it never started.
+    let mut images: Vec<Value> = finish
+        .deferred
+        .iter()
+        .flat_map(|(_, images)| images.iter())
+        .map(|(name, data)| {
+            use base64::Engine;
+            json!({
+                "name": name,
+                "data": base64::engine::general_purpose::STANDARD.encode(data),
+                "url": agent::image_part(data)
+                    .and_then(|p| p.get("image_url").cloned())
+                    .unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    images.extend(
+        finish
+            .steer
+            .iter()
+            .flat_map(|(_, parts)| parts.iter())
+            .filter_map(|p| {
+                let url = p
+                    .get("image_url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                (!url.is_empty()).then(|| {
                     json!({
-                        "name": name,
-                        "data": base64::engine::general_purpose::STANDARD.encode(data),
-                        "url": agent::image_part(data)
-                            .and_then(|p| p.get("image_url").cloned())
-                            .unwrap_or(Value::Null),
+                        "name": "image",
+                        "data": url.split_once(',').map(|(_, d)| d).unwrap_or_default(),
+                        "url": url,
                     })
                 })
-                .collect::<Vec<_>>(),
-        })));
+            }),
+    );
+    inner.emit(obj(json!({
+        "type": "returned",
+        "texts": texts,
+        "images": images,
+    })));
+}
+
+/// Spawn the finisher for work an idle configure's reservation
+/// collected. On spawn failure the message goes back to deferred and
+/// the fence publishes, so nothing is lost.
+fn spawn_work(inner: &Arc<Inner>, first: Option<(String, Images)>, recovery: bool) {
+    // The slot lets a failed spawn hand the message back for requeueing
+    // instead of dropping it with the closure.
+    let slot = Arc::new(Mutex::new(first));
+    let spawned = {
+        let inner = Arc::clone(inner);
+        let slot = Arc::clone(&slot);
+        std::thread::Builder::new()
+            .name("freehand-turn".into())
+            .spawn(move || {
+                let first = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                work(&inner, first)
+            })
+    };
+    match spawned {
+        Ok(worker) => {
+            *inner.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker);
+        }
+        Err(e) => {
+            let first = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let mut state = inner.state();
+            if let Some(message) = first {
+                state.deferred.insert(0, message);
+            }
+            state.set_lifecycle(if recovery {
+                Lifecycle::RecoveryRequired
+            } else {
+                Lifecycle::Idle
+            });
+            drop(state);
+            let mut idle = obj(json!({"type": "idle", "state": inner.state_map()}));
+            idle.insert("problem".into(), json!(e.to_string()));
+            inner.emit(idle);
+        }
     }
-    let problem = inner.apply_pending();
-    let state = inner.state_map();
-    // A visible "Stopped" receipt must mean rewind is safe, not that cleanup is still busy.
-    if let Some(mut stopped) = interrupted {
-        stopped.insert("state".into(), Value::Object(state.clone()));
-        inner.emit(stopped);
+}
+
+/// The worker: run queued turns to completion, then apply pending at
+/// the ApplyingPending boundary (busy throughout — no busy=false window
+/// before the apply), then re-check: messages or pending that arrived
+/// during the apply run/apply in the next round before Idle publishes.
+fn work(inner: &Arc<Inner>, first: Option<(String, Images)>) {
+    let mut next = first;
+    let mut problem: Option<String> = None;
+    loop {
+        let mut failed = false;
+        while let Some((text, images)) = next.take() {
+            if !turn(inner, &text, &images) {
+                failed = true;
+                break;
+            }
+            if let Some((text, images, mode)) = next_queued(inner) {
+                emit_queued_user(inner, &text, &images, mode);
+                next = Some((text, images));
+            }
+        }
+        if let Some(tail) = inner.state().tail.clone() {
+            tail.store(true, Ordering::SeqCst);
+        }
+        inner.state().set_lifecycle(Lifecycle::ApplyingPending);
+        let result = inner.apply_pending();
+        if let Some(found) = result.problem {
+            problem = Some(match problem {
+                Some(earlier) => format!("{earlier}; {found}"),
+                None => found,
+            });
+        }
+        match boundary(inner, result.recovery, failed) {
+            Boundary::Run(text, images, mode) => {
+                emit_queued_user(inner, &text, &images, mode);
+                next = Some((text, images));
+            }
+            Boundary::ApplyAgain => {}
+            Boundary::Finish(finish) => {
+                emit_returned(inner, &finish);
+                let state = inner.state_map();
+                // A visible "Stopped" receipt must mean rewind is safe,
+                // not that cleanup is still busy.
+                if let Some(mut stopped) = finish.interrupted {
+                    stopped.insert("state".into(), Value::Object(state.clone()));
+                    inner.emit(stopped);
+                }
+                let mut idle = obj(json!({"type": "idle", "state": state}));
+                if let Some(problem) = problem {
+                    idle.insert("problem".into(), json!(problem));
+                }
+                inner.emit(idle);
+                return;
+            }
+        }
     }
-    let mut idle = obj(json!({"type": "idle", "state": state}));
-    if let Some(problem) = problem {
-        idle.insert("problem".into(), json!(problem));
-    }
-    inner.emit(idle);
 }
 
 fn tools_used(inner: &Arc<Inner>, tools_before: i64) -> bool {
@@ -3405,22 +3943,31 @@ fn tools_used(inner: &Arc<Inner>, tools_before: i64) -> bool {
 
 fn turn(inner: &Arc<Inner>, text: &str, images: &[(String, Vec<u8>)]) -> bool {
     let asked = text.to_string();
-    let (at, tools_before, mut text) = {
+    let (at, tools_before, mut text, anchor) = {
         let mut agent = inner.agent.lock().unwrap_or_else(|e| e.into_inner());
         agent.ensure_items(); // first message: load and repair the transcript
         agent.sync(); // turns run meanwhile by another Freehand on this session come first
+        let at = agent.items.len();
+        // Migrated sessions anchor the record in the authoritative
+        // history, so a later rewind/branch cut survives re-projection
+        // by a model switch; unmigrated records stay anchorless.
+        let anchor = agent.turn_anchor(at);
         (
-            agent.items.len(),
+            at,
             py_int(agent.meta.get("tool_calls")),
             text.to_string(),
+            anchor,
         )
     };
     let sent = now_s();
-    let entry = json!({
+    let mut entry = json!({
         "items": at, "commit": Value::Null,
         "text": asked.chars().take(4000).collect::<String>(),
         "time": sent,
     });
+    if let Some(anchor) = anchor {
+        entry["anchor"] = anchor;
+    }
     // The checkpoint callback (record) and a text-only reply finishing first
     // (finish_text) race: whichever runs second fills in the placeholder the first
     // left, so message records stay in order without delaying the next model call.
@@ -4363,5 +4910,220 @@ mod tests {
         crate::osutil::unlock_file(&file);
         assert!(!ctl.locked_elsewhere());
         ctl.set_closed();
+    }
+
+    fn open_controller(root: &Path) -> Controller {
+        let directory = session::create(Some(root), true, None, true, None, false).unwrap();
+        Controller::new(&directory, root).unwrap()
+    }
+
+    #[test]
+    fn busy_pending_model_overwrite_applies_latest() {
+        // P2 fence: choosing B then C while busy applies only C, with
+        // the effort chosen for the pending model merged into the one
+        // switch; state shows pending (efforts still the applied
+        // model's) until the ApplyingPending boundary applies it.
+        let root = temp_root("pending-overwrite");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+        let applied = ctl.agent_cfg()["model"].clone();
+        ctl.inner.state().set_lifecycle(Lifecycle::Running);
+        let outcome = ctl.configure("model", json!("gpt-6-luna")).unwrap();
+        assert_eq!(outcome.handoff["status"], json!("pending"));
+        assert_eq!(outcome.handoff["pending_model"], json!("gpt-6-luna"));
+        let outcome = ctl.configure("model", json!("gpt-6-sol")).unwrap();
+        assert_eq!(outcome.handoff["pending_model"], json!("gpt-6-sol"));
+        let state = ctl.state();
+        assert_eq!(state["lifecycle"], json!("running"));
+        assert_eq!(state["busy"], json!(true));
+        assert_eq!(state["model"], applied);
+        assert_eq!(state["pending"]["model"], json!("gpt-6-sol"));
+        assert_eq!(state["handoff"]["status"], json!("pending"));
+        assert_eq!(
+            state["efforts"],
+            json!(session::model_efforts(&ctl.agent_cfg(), applied.as_str()))
+        );
+        let effort = session::model_efforts(&ctl.agent_cfg(), Some("gpt-6-sol"))[0].clone();
+        ctl.inner.state().set_lifecycle(Lifecycle::ApplyingPending);
+        // During ApplyingPending the choice lands in the next boundary's
+        // pending, merged with the pending model at apply.
+        let outcome = ctl.configure("reasoning_effort", json!(effort)).unwrap();
+        assert_eq!(outcome.handoff["status"], json!("pending"));
+        let result = ctl.inner.apply_pending();
+        assert!(result.problem.is_none(), "{:?}", result.problem);
+        assert!(!result.recovery);
+        assert_eq!(ctl.agent_cfg()["model"], json!("gpt-6-sol"));
+        assert_eq!(ctl.agent_cfg()["reasoning_effort"], json!(effort));
+        assert_eq!(ctl.state()["handoff"]["status"], json!("applied"));
+        assert_eq!(ctl.state()["handoff"]["applied_model"], json!("gpt-6-sol"));
+        assert!(matches!(
+            boundary(&ctl.inner, false, false),
+            Boundary::Finish(_)
+        ));
+        assert_eq!(ctl.inner.state().lifecycle, Lifecycle::Idle);
+        assert!(!ctl.busy());
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_failure_keeps_effort_off_old_model() {
+        // A refused switch drops the target effort with the problem:
+        // it is never applied to the old model, and the refusal is
+        // readable from state.
+        let root = temp_root("apply-failure");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+        let applied = ctl.agent_cfg()["model"].clone();
+        {
+            let mut agent = ctl.inner.agent.lock().unwrap();
+            agent.cfg.insert("reasoning_effort".into(), json!("high"));
+            agent.transcript_load_error = Some("transcript unreadable".into());
+        }
+        ctl.inner.state().set_lifecycle(Lifecycle::Running);
+        ctl.configure("model", json!("gpt-6-luna")).unwrap();
+        ctl.inner
+            .state()
+            .pending
+            .insert("reasoning_effort".into(), json!("low"));
+        ctl.inner.state().set_lifecycle(Lifecycle::ApplyingPending);
+        let result = ctl.inner.apply_pending();
+        let problem = result.problem.expect("refusal reported");
+        assert!(problem.contains("transcript unreadable"), "{problem}");
+        assert!(!result.recovery);
+        assert_eq!(ctl.agent_cfg()["model"], applied);
+        assert_eq!(ctl.agent_cfg()["reasoning_effort"], json!("high"));
+        let state = ctl.state();
+        assert_eq!(state["handoff"]["status"], json!("refused"));
+        assert!(
+            state["handoff"]["problem"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("transcript unreadable")),
+            "{state:?}"
+        );
+        assert!(matches!(
+            boundary(&ctl.inner, false, false),
+            Boundary::Finish(_)
+        ));
+        assert_eq!(ctl.inner.state().lifecycle, Lifecycle::Idle);
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lifecycle_transitions_and_recovery_fence() {
+        let root = temp_root("lifecycle");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+        // Idle configure reserves, applies, and publishes Idle.
+        let outcome = ctl.configure("model", json!("gpt-6-luna")).unwrap();
+        assert_eq!(outcome.handoff["status"], json!("applied"));
+        assert_eq!(outcome.handoff["applied_model"], json!("gpt-6-luna"));
+        assert_eq!(ctl.inner.state().lifecycle, Lifecycle::Idle);
+        assert!(!ctl.busy());
+        assert_eq!(ctl.state()["lifecycle"], json!("idle"));
+        // RecoveryRequired: send and effort refuse with the problem; a
+        // model configure attempts the recovery switch and clears it.
+        {
+            let mut state = ctl.inner.state();
+            state.set_lifecycle(Lifecycle::RecoveryRequired);
+            state.handoff = json!({
+                "status": "recovery-required",
+                "applied_model": "gpt-6-luna",
+                "pending_model": Value::Null,
+                "problem": {"message": "recovery-required: mirror refresh failed"},
+            });
+        }
+        let err = ctl.send("hello", Vec::new()).unwrap_err();
+        assert!(err.message.contains("recovery-required"), "{err}");
+        let effort = session::model_efforts(&ctl.agent_cfg(), Some("gpt-6-luna"))[0].clone();
+        let err = ctl
+            .configure("reasoning_effort", json!(effort))
+            .unwrap_err();
+        assert!(err.contains("recovery-required"), "{err}");
+        let outcome = ctl.configure("model", json!("gpt-6-sol")).unwrap();
+        assert_eq!(outcome.handoff["status"], json!("applied"));
+        assert_eq!(ctl.inner.state().lifecycle, Lifecycle::Idle);
+        // Idle effort with a pending model merges into one switch.
+        ctl.inner
+            .state()
+            .pending
+            .insert("model".into(), json!("gpt-6-luna"));
+        let effort = session::model_efforts(&ctl.agent_cfg(), Some("gpt-6-luna"))[0].clone();
+        let outcome = ctl.configure("reasoning_effort", json!(effort)).unwrap();
+        assert_eq!(outcome.handoff["status"], json!("applied"));
+        assert_eq!(ctl.agent_cfg()["model"], json!("gpt-6-luna"));
+        assert_eq!(ctl.agent_cfg()["reasoning_effort"], json!(effort));
+        // ApplyingPending: sends queue and configure pends; the
+        // boundary runs the queued message before applying pending,
+        // and only then publishes Idle.
+        ctl.inner.state().set_lifecycle(Lifecycle::ApplyingPending);
+        assert!(ctl.busy());
+        assert_eq!(
+            ctl.send_mode("later", Vec::new(), "queue").unwrap(),
+            "queued"
+        );
+        ctl.configure("model", json!("gpt-6-sol")).unwrap();
+        match boundary(&ctl.inner, false, false) {
+            Boundary::Run(text, _, mode) => {
+                assert_eq!(text, "later");
+                assert_eq!(mode, "queue");
+            }
+            _ => panic!("queued message must run at the boundary"),
+        }
+        assert_eq!(ctl.inner.state().lifecycle, Lifecycle::Running);
+        assert_eq!(
+            ctl.inner.state().pending_model().as_deref(),
+            Some("gpt-6-sol")
+        );
+        ctl.inner.state().set_lifecycle(Lifecycle::ApplyingPending);
+        let result = ctl.inner.apply_pending();
+        assert!(result.problem.is_none(), "{:?}", result.problem);
+        assert_eq!(ctl.agent_cfg()["model"], json!("gpt-6-sol"));
+        assert!(matches!(
+            boundary(&ctl.inner, false, false),
+            Boundary::Finish(_)
+        ));
+        assert_eq!(ctl.inner.state().lifecycle, Lifecycle::Idle);
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn anchor_cut_refuses_unresolvable_and_legacy_snippet_still_works() {
+        let root = temp_root("anchor-cut");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+        {
+            let mut agent = ctl.inner.agent.lock().unwrap();
+            agent.items = vec![
+                json!({"role": "user", "content": "hello anchor"}),
+                json!({"role": "assistant", "content": "hi"}),
+            ];
+        }
+        // An anchor that cannot resolve (no migrated binding here)
+        // refuses instead of guessing by snippet, even though the
+        // snippet is present in the items.
+        let record = obj(json!({
+            "items": 0,
+            "anchor": {"kind": "handoff", "revision": 1, "items": 0,
+                       "next_source": {"span_id": 99, "item_index": 0}},
+        }));
+        assert!(ctl.cut_point(Some(&record), "hello anchor", 0).is_err());
+        // Anchorless (and null-anchor) legacy records keep the
+        // snippet/items location.
+        let legacy = obj(json!({"items": 0}));
+        assert_eq!(
+            ctl.cut_point(Some(&legacy), "hello anchor", 0).unwrap(),
+            Some(0)
+        );
+        let null_anchor = obj(json!({"items": 0, "anchor": Value::Null}));
+        assert_eq!(
+            ctl.cut_point(Some(&null_anchor), "hello anchor", 0)
+                .unwrap(),
+            Some(0)
+        );
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -813,11 +813,16 @@ fn secret_key_in(value: &Value) -> Option<String> {
         Value::Object(map) => {
             for (key, child) in map {
                 let lower = key.to_ascii_lowercase();
-                if matches!(
+                // A secret-looking key only matters when it carries a
+                // string value; pricing_per_token-style numbers/objects
+                // are configuration, not credentials.
+                if (matches!(
                     lower.as_str(),
                     "api_key" | "apikey" | "token" | "authorization" | "password" | "secret"
                 ) || lower.ends_with("_api_key")
-                    || lower.ends_with("_token")
+                    || lower.ends_with("_token"))
+                    && lower != "pricing_per_token"
+                    && child.as_str().is_some_and(|v| !v.is_empty())
                 {
                     return Some(key.clone());
                 }
@@ -3381,7 +3386,10 @@ impl Renderer {
                 NativeFormat::OpenaiChat | NativeFormat::Copilot | NativeFormat::OpenaiResponses
             )
         {
-            blocking(
+            // The image itself is preserved; only the resolution hint
+            // cannot be expressed, so this is a protocol limitation
+            // with a notice, not a refusal (capture defaults detail).
+            protocol(
                 &mut self.omissions,
                 source,
                 None,

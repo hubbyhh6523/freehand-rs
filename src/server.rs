@@ -3529,11 +3529,22 @@ impl Hub {
                     )));
                 }
                 "config" => {
-                    controller.configure(
+                    // The handoff outcome rides along either way: old
+                    // clients read only state/error and ignore it.
+                    match controller.configure(
                         &py_str(data.get("key")),
                         data.get("value").cloned().unwrap_or(Value::Null),
-                    )?;
-                    return Ok(json_reply(obj(json!({"state": controller.state()}))));
+                    ) {
+                        Ok(outcome) => {
+                            return Ok(json_reply(config_reply(
+                                controller.state(),
+                                outcome.handoff,
+                            )));
+                        }
+                        Err(problem) => {
+                            return Err(config_refused(controller.state(), problem).into());
+                        }
+                    }
                 }
                 "title" => {
                     let title: String = py_str(data.get("title"))
@@ -3559,6 +3570,41 @@ impl Hub {
         }
         Err(ApiError::new(404, "Not found.").into())
     }
+}
+
+/// A config change that landed (or queued): the fresh state plus the
+/// handoff outcome, whose status says applied / pending /
+/// recovery-required. Non-model keys carry the same shape.
+fn config_reply(state: Map<String, Value>, handoff: Value) -> Map<String, Value> {
+    obj(json!({"state": state, "handoff": handoff}))
+}
+
+/// A refused config change: 409 in the old refused shape (error /
+/// code / detail, so old clients keep working), with the unchanged
+/// state and a refused handoff attached for clients that read them.
+/// Applied/pending models come from the state's own handoff when it
+/// has one, else from its model/pending fields.
+fn config_refused(state: Map<String, Value>, problem: String) -> ApiError {
+    let mut handoff = state
+        .get("handoff")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| {
+            obj(json!({
+                "applied_model": state.get("model").cloned().unwrap_or(Value::Null),
+                "pending_model": state
+                    .get("pending")
+                    .and_then(Value::as_object)
+                    .and_then(|pending| pending.get("model").cloned())
+                    .unwrap_or(Value::Null),
+            }))
+        });
+    handoff.insert("status".into(), json!("refused"));
+    handoff.insert("problem".into(), json!({"message": problem.clone()}));
+    ApiError::code(409, problem, "refused")
+        .extra("detail", json!(""))
+        .extra("state", Value::Object(state))
+        .extra("handoff", Value::Object(handoff))
 }
 
 fn models_reply(cfg: &Map<String, Value>) -> RouteResult<Map<String, Value>> {
@@ -4352,6 +4398,52 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn config_reply_carries_state_and_handoff() {
+        let reply = config_reply(
+            obj(json!({"model": "new"})),
+            json!({"status": "pending", "applied_model": "old", "pending_model": "new",
+                   "problem": null}),
+        );
+        assert_eq!(reply["state"]["model"], json!("new"));
+        assert_eq!(reply["handoff"]["status"], json!("pending"));
+        assert_eq!(reply["handoff"]["pending_model"], json!("new"));
+    }
+
+    #[test]
+    fn config_refused_is_409_with_state_and_refused_handoff() {
+        // No handoff in state: applied/pending come from model/pending.
+        let refused = config_refused(
+            obj(json!({"model": "old", "pending": {"model": "queued"}})),
+            "too big for the window".to_string(),
+        );
+        assert_eq!(refused.status, 409);
+        assert_eq!(refused.payload["error"], json!("too big for the window"));
+        assert_eq!(refused.payload["code"], json!("refused"));
+        assert_eq!(refused.payload["state"]["model"], json!("old"));
+        assert_eq!(refused.payload["handoff"]["status"], json!("refused"));
+        assert_eq!(refused.payload["handoff"]["applied_model"], json!("old"));
+        assert_eq!(refused.payload["handoff"]["pending_model"], json!("queued"));
+        assert_eq!(
+            refused.payload["handoff"]["problem"]["message"],
+            json!("too big for the window")
+        );
+        // A state handoff keeps its diagnostics; only status/problem change.
+        let refused = config_refused(
+            obj(json!({"model": "old", "pending": {},
+                       "handoff": {"status": "applied", "applied_model": "old",
+                                   "pending_model": null, "protocol_only": 2,
+                                   "problem": null}})),
+            "nope".to_string(),
+        );
+        assert_eq!(refused.payload["handoff"]["status"], json!("refused"));
+        assert_eq!(refused.payload["handoff"]["protocol_only"], json!(2));
+        assert_eq!(
+            refused.payload["handoff"]["problem"]["message"],
+            json!("nope")
+        );
+    }
 
     #[test]
     fn contains_ci_matches_lowercase_contains() {
