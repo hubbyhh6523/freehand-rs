@@ -1996,7 +1996,7 @@ impl Controller {
         ];
         if !path.is_file()
             || (!roots.iter().any(|root| path.starts_with(root))
-                && !crate::workbench::in_related_worktree(&roots[0], &path))
+                && !crate::repo_ops::in_related_worktree(&roots[0], &path))
         {
             return Err(ApiError::new(404, "No such image here."));
         }

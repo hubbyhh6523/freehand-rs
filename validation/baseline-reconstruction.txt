@@ -1,0 +1,16 @@
+Pre-round (before) source reconstruction for A/B measurement
+- Base: git HEAD 45e41e5 archive (exact for workbench.rs, control.rs, gitflow.rs, agent.rs, session.rs; not touched by the previous model_catalog/draft round).
+- Overlay: src/model_catalog.rs and src/ui.rs from the current tree (semantic equivalent to pre-round; only rustfmt formatting differs).
+- Reconstructed src/main.rs by removing this round's repo_ops/workbench_host additions and repo_ops:: references.
+- Reconstructed src/server.rs by removing this round's repo_ops/workbench_host additions, impl WorkbenchHost for Hub, and restoring the workbench:: references / attach call.
+- Verified against /tmp/freehand-task-spec-before.json (snapshot at the start of this round):
+  src/main.rs   sha256 == 8c53f976d9a3a0889d5749462dc4c8f22320ad23cc0a2389374db2e02448154b  (MATCH)
+  src/server.rs sha256 == 21f7658b58d88336d71ec408389da24e9bee89be81ece4869bd0407828497395  (MATCH)
+- Built: CARGO_TARGET_DIR=/freehand-rs/target cargo build --release (profile release, rustc 1.100.1)
+- Binaries:
+  /tmp/freehand-before sha256 350a3ce4202ac307bbfe470c968a4b36a8d1bafcee8e65adbfe1d7255bd1676c
+  /tmp/freehand-after  sha256 484bc0344b0c3b7336b3ff25cd001169c01212698b697edf3c3a03fd60f4ba06
+- Note: the /tmp/freehand-after benchmark binary was built before the later `cargo fmt`
+  (formatting-only change; rebuilt workspace binary sha256
+  16679da2dd2f7172f8bf3ec09efb600129fe4f2d492bb1271a1bb60dc7e3df17).
+  Golden outputs and A/B comparison therefore compare semantically identical code.

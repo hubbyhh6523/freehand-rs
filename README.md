@@ -10,6 +10,11 @@ same CLI, TUI, web UI, MCP/ACP, session/auth/snapshot file formats
 - 454 tests; see [REWRITE.md](REWRITE.md) for the subsystem mapping,
   phase log, and known deviations.
 
+## Architecture
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for responsibilities, dependency directions,
+stable contracts, and the checks that protect the extracted boundaries.
+
 ## Build
 
 ```bash

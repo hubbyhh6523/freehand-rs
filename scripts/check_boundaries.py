@@ -1103,9 +1103,43 @@ def _counter(items):
     return counts
 
 
+def compare_layers(rust):
+    """Hard boundaries for extracted services; baselines cannot waive these rules."""
+    fails = []
+    catalog_dependencies = {"connections", "present", "session"}
+    forbidden = {
+        ("control", "workbench"),
+        ("gitflow", "workbench"),
+        ("workbench", "server"),
+    }
+    repo_ops_forbidden = {"server", "workbench", "control", "gitflow"}
+    host_forbidden = {"server", "workbench"}
+    for source, target in rust["edges"]:
+        if source == "server" and target == "ui":
+            fails.append("FAIL layers: server must use model_catalog, not terminal ui")
+        if source == "model_catalog" and target not in catalog_dependencies:
+            fails.append(
+                f"FAIL layers: model_catalog -> {target} crosses its service boundary; "
+                "only connections, present and session are allowed"
+            )
+        if (source, target) in forbidden:
+            fails.append(f"FAIL layers: {source} -> {target} reverses the extracted boundary")
+        if source == "repo_ops" and target in repo_ops_forbidden:
+            fails.append(
+                f"FAIL layers: repo_ops -> {target} crosses its service boundary; "
+                "repo_ops must stay independent of server/workbench/control/gitflow"
+            )
+        if source == "workbench_host" and target in host_forbidden:
+            fails.append(
+                f"FAIL layers: workbench_host -> {target} crosses its service boundary; "
+                "the host port must not depend on server or workbench"
+            )
+    return fails
+
+
 def compare(rust, routes, js, baseline, snapshot):
     """Return list of failure lines; empty means green."""
-    fails = []
+    fails = compare_layers(rust)
     if rust["statics"]["static_mut_count"]:
         fails.append(
             f"FAIL static mut: {rust['statics']['static_mut_count']} occurrence(s); "

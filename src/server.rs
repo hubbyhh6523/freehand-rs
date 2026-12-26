@@ -37,10 +37,12 @@ use crate::auth;
 pub use crate::control::ApiError;
 use crate::control::{history, history_each, ControlError, Controller, IMAGES_MAX};
 use crate::html_preview::{HtmlPreviews, HTML_FILES};
+use crate::repo_ops;
 use crate::workbench::{self, Failure as WorkbenchFailure, Workbench, WorkbenchError};
+use crate::workbench_host::WorkbenchHost;
 use crate::{
-    attachments, connections, copilot, export, gitflow, mcp, modelicons, present, providers,
-    session, ui, usercommands, workbench_state,
+    attachments, connections, copilot, export, gitflow, mcp, model_catalog, modelicons, present,
+    providers, session, usercommands, workbench_state,
 };
 
 const PING_S: f64 = 15.0; // a comment line this often keeps an idle event stream open
@@ -475,7 +477,7 @@ fn workdir_of(c: &Controller) -> PathBuf {
     } else {
         PathBuf::from(workdir)
     };
-    workbench::resolve(&expand_user(&base))
+    repo_ops::resolve(&expand_user(&base))
 }
 
 /// Use the session's actual cwd (also for No project), never the server's launch
@@ -527,12 +529,12 @@ fn linked_file(c: &Controller, raw: Option<&Value>) -> Result<PathBuf, ApiError>
     let workdir = workdir_of(c);
     let roots = [
         workdir.clone(),
-        workbench::resolve(c.dir()),
-        workbench::resolve(&std::env::temp_dir()),
-        workbench::resolve(Path::new("/tmp")),
+        repo_ops::resolve(c.dir()),
+        repo_ops::resolve(&std::env::temp_dir()),
+        repo_ops::resolve(Path::new("/tmp")),
     ];
     let given = expand_user(Path::new(&raw));
-    let path = workbench::resolve(&if given.is_absolute() {
+    let path = repo_ops::resolve(&if given.is_absolute() {
         given
     } else {
         workdir.join(given)
@@ -540,7 +542,7 @@ fn linked_file(c: &Controller, raw: Option<&Value>) -> Result<PathBuf, ApiError>
     if !roots
         .iter()
         .any(|root| &path == root || path.starts_with(root))
-        && !workbench::in_related_worktree(&workdir, &path)
+        && !repo_ops::in_related_worktree(&workdir, &path)
     {
         return Err(ApiError::new(
             404,
@@ -783,7 +785,7 @@ fn linked_file_action(
             // The editor is a .cmd file on Windows; see workbench::windows_editor_command.
             match workbench::windows_editor_command(editor, path, None) {
                 Ok(command) => {
-                    let mut cmd = workbench::editor_command_process(&command);
+                    let mut cmd = repo_ops::editor_command_process(&command);
                     return run_linked_file_command(&mut cmd, action);
                 }
                 Err(exc) => return Err(ApiError::new(exc.status as u16, exc.message)),
@@ -963,10 +965,56 @@ fn contains_ci(haystack: &str, needle: &str) -> bool {
     h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
+impl WorkbenchHost for Hub {
+    fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    fn busy(&self) -> bool {
+        Hub::busy(self)
+    }
+
+    fn build(&self) -> String {
+        Hub::build(self)
+    }
+
+    fn controller(&self, sid: &str) -> Result<Arc<Controller>, ApiError> {
+        Hub::controller(self, sid)
+    }
+
+    fn controller_opt(&self, sid: &str) -> Option<Arc<Controller>> {
+        Hub::controller_opt(self, sid)
+    }
+
+    fn controllers(&self) -> Vec<Arc<Controller>> {
+        Hub::controllers(self)
+    }
+
+    fn sidebar_projects(&self) -> Vec<Map<String, Value>> {
+        Hub::projects(self, Some(&self.cwd), 1_000_000, &[], None)
+    }
+
+    fn listed_sessions(&self) -> Vec<Map<String, Value>> {
+        Hub::listed_sessions(self)
+    }
+
+    fn row(&self, info: &Map<String, Value>) -> Map<String, Value> {
+        Hub::row(self, info)
+    }
+
+    fn credentials(&self) -> Vec<Map<String, Value>> {
+        Hub::credentials(self)
+    }
+
+    fn list_project(&self, raw: &Value, listed: bool) -> Result<String, ApiError> {
+        Hub::list_project(self, raw, listed)
+    }
+}
+
 impl Hub {
     pub fn new(cwd: &Path) -> Arc<Hub> {
         let hub = Arc::new(Hub {
-            cwd: workbench::resolve(cwd),
+            cwd: repo_ops::resolve(cwd),
             token: hub_token(),
             tickets: Mutex::new(HashMap::new()),
             controllers: Mutex::new(HashMap::new()),
@@ -978,7 +1026,8 @@ impl Hub {
             html_previews: HtmlPreviews::new(),
             on_shutdown: Mutex::new(None),
         });
-        hub.workbench.attach(Arc::downgrade(&hub));
+        let host: Arc<dyn WorkbenchHost> = hub.clone();
+        hub.workbench.attach(Arc::downgrade(&host));
         hub
     }
 
@@ -1079,7 +1128,7 @@ impl Hub {
                 format!("{} is not a folder.", path.display()),
             ));
         }
-        Ok(workbench::resolve(&path))
+        Ok(repo_ops::resolve(&path))
     }
 
     /// An explicit No project selection is different from omitting cwd (the server's
@@ -3516,7 +3565,7 @@ fn config_refused(state: Map<String, Value>, problem: String) -> ApiError {
 }
 
 fn models_reply(cfg: &Map<String, Value>) -> RouteResult<Map<String, Value>> {
-    ui::models_reply(cfg).map_err(|exc| {
+    model_catalog::models_reply(cfg).map_err(|exc| {
         // No key, no network, a service without a model list.
         let (code, message) = connections::discovery_error(&exc);
         Failure::Api(ApiError::code(502, message, &format!("discovery_{code}")))
@@ -4306,6 +4355,27 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn model_catalog_guidance_keeps_discovery_error_response() {
+        // auth=none guarantees this failure needs neither credentials nor network.
+        let cfg = obj(json!({
+            "provider": "anthropic", "auth": "none",
+            "api_base": "http://127.0.0.1:1/catalog-error-test",
+            "api_key_env": "MODEL_CATALOG_TEST_KEY",
+        }));
+        let Err(Failure::Api(error)) = models_reply(&cfg) else {
+            panic!("expected a discovery API error");
+        };
+        assert_eq!(error.status, 502);
+        assert_eq!(
+            error.payload,
+            obj(json!({
+                "code": "discovery_credentials",
+                "error": "No Anthropic API key: `freehand login anthropic` saves one (or set $MODEL_CATALOG_TEST_KEY).",
+            }))
+        );
+    }
 
     #[test]
     fn config_reply_carries_state_and_handoff() {

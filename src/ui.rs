@@ -7,7 +7,7 @@
 //! diffs, and the model's context edits. Interactively the input area at the bottom
 //! (tui.InputState, drawn with ratatui) shows what the model is doing right now; Esc or
 //! Ctrl-C stops the turn and Ctrl-D quits. The web interface (server/control/workbench)
-//! also speaks the service/plan/cost wording and the model-list cache in this module.
+//! also speaks the service/plan/cost wording; model lists are shared via model_catalog.
 //!
 //! Where rich/prompt_toolkit did the drawing, this port keeps every print as a deferred
 //! block (`LogConsole`): a closure that renders its lines at the width and palette asked
@@ -15,7 +15,7 @@
 //! redraws its Deferred renderables. Headless runs print each block once, to stderr, with
 //! the spinner on a terminal.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,17 +26,21 @@ use serde_json::{json, Map, Value};
 
 use crate::agent::{Agent, AgentError};
 use crate::brand::{self, Style as BStyle, Text as BText};
-use crate::connections::{self, DiscoveryError};
+use crate::connections;
 use crate::mcp::truthy;
 use crate::meter::Palette;
-#[cfg(test)]
-use crate::present::service_text;
+#[allow(unused_imports)]
+pub use crate::model_catalog::{
+    list_models, models_now, models_reply, models_seen, offered_models, warm_models,
+    MODELS_FRESH_S, WARM,
+};
 pub use crate::present::urlparse_host;
 use crate::present::{
     bash_parts, compaction_note, context_share, cost_text_meta, edit_note, effort_label,
-    efforts_text, kfmt, models_key, models_scope, plan_text, py_float, said_item, user_item_text,
-    viewed_note, ModelsKey,
+    efforts_text, kfmt, plan_text, py_float, said_item, user_item_text, viewed_note,
 };
+#[cfg(test)]
+use crate::present::{models_scope, service_text};
 use crate::snapshots::{SnapshotError, Snapshots};
 use crate::tui::Fragments;
 use crate::{
@@ -58,134 +62,6 @@ use crate::{auth, session};
 
 pub fn cost_text(agent: &Agent, long: bool) -> String {
     cost_text_meta(&agent.meta, long)
-}
-
-// ---- the model list behind the picker ---------------------------------------------------- //
-// A gateway's model list takes seconds to fetch, and a picker that waits for it feels
-// broken: what was fetched is kept for the process (per service, not per key value) and
-// shown at once, and fetched again behind it when old.
-
-pub const MODELS_FRESH_S: f64 = 600.0;
-/// Off in tests: a fetch nobody asked for would reach fake servers.
-pub static WARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-type ModelsSeen = HashMap<ModelsKey, (f64, Vec<String>)>;
-static MODELS_SEEN: Mutex<Option<ModelsSeen>> = Mutex::new(None);
-static MODELS_WARMING: Mutex<Option<HashSet<ModelsKey>>> = Mutex::new(None);
-
-fn now_s() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
-
-fn fetch_models(cfg: &Map<String, Value>) -> Result<Vec<String>, DiscoveryError> {
-    // connections::list_models is ui._fetch_models (see its module docs).
-    let cfg = cfg.clone();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| DiscoveryError::Unknown)?;
-    runtime.block_on(connections::list_models(&cfg))
-}
-
-/// The models a session with this config can switch to, fetched now (and kept for
-/// models_now).
-pub fn list_models(cfg: &Map<String, Value>) -> Result<Vec<String>, DiscoveryError> {
-    let got = fetch_models(cfg)?;
-    MODELS_SEEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(models_key(cfg), (now_s(), got.clone()));
-    Ok(got)
-}
-
-/// The list at once when it was fetched before (fetched again in the background when old),
-/// else fetched now.
-pub fn models_seen(cfg: &Map<String, Value>) -> bool {
-    MODELS_SEEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|seen| seen.contains_key(&models_key(cfg)))
-}
-
-pub fn models_now(cfg: &Map<String, Value>) -> Result<Vec<String>, DiscoveryError> {
-    let hit = MODELS_SEEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|seen| seen.get(&models_key(cfg)).cloned());
-    match hit {
-        None => list_models(cfg),
-        Some((_, models)) => {
-            warm_models(cfg);
-            Ok(models)
-        }
-    }
-}
-
-/// The models a picker offers: the connection's saved list when it has one, else discovery
-/// now.
-pub fn offered_models(cfg: &Map<String, Value>) -> Result<Vec<String>, DiscoveryError> {
-    match connections::saved_models(cfg) {
-        Some(saved) => Ok(saved),
-        None => models_now(cfg),
-    }
-}
-
-/// Fetch the list in the background unless it is fresh or on its way, so a picker opens
-/// without waiting.
-pub fn warm_models(cfg: &Map<String, Value>) {
-    let key = models_key(cfg);
-    {
-        let seen = MODELS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        let fresh = seen
-            .as_ref()
-            .and_then(|seen| seen.get(&key))
-            .is_some_and(|(at, _)| now_s() - at < MODELS_FRESH_S);
-        let mut warming = MODELS_WARMING.lock().unwrap_or_else(|e| e.into_inner());
-        let warming = warming.get_or_insert_with(HashSet::new);
-        if !WARM.load(std::sync::atomic::Ordering::SeqCst) || warming.contains(&key) || fresh {
-            return;
-        }
-        warming.insert(key.clone());
-    }
-    let cfg = cfg.clone();
-    std::thread::Builder::new()
-        .name("freehand-models".into())
-        .spawn(move || {
-            let _ = list_models(&cfg);
-            if let Some(warming) = MODELS_WARMING
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_mut()
-            {
-                warming.remove(&key);
-            }
-        })
-        .ok();
-}
-
-/// A model list for the browser (the connection's saved list when it has one), with the
-/// reasoning efforts each listed model takes at this service.
-pub fn models_reply(cfg: &Map<String, Value>) -> Result<Map<String, Value>, DiscoveryError> {
-    let models = offered_models(cfg)?;
-    let mut efforts = Map::new();
-    for name in &models {
-        efforts.insert(name.clone(), json!(session::model_efforts(cfg, Some(name))));
-    }
-    let mut out = Map::new();
-    out.insert("models".into(), json!(models));
-    out.insert(
-        "current".into(),
-        cfg.get("model").cloned().unwrap_or(Value::Null),
-    );
-    out.insert("models_scope".into(), json!(models_scope(cfg)));
-    out.insert("efforts".into(), Value::Object(efforts));
-    Ok(out)
 }
 
 #[cfg(test)]

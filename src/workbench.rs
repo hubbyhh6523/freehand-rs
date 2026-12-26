@@ -2,15 +2,14 @@
 //! context changes. Parity port of `workbench.py`.
 
 use std::collections::HashMap;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
-use crate::control::{ControlError, Controller};
+use crate::control::{ApiError, ControlError, Controller};
 use crate::mcp::truthy;
 
 /// Python `str(value or "")`: a missing or null value is empty, as the original's
@@ -24,8 +23,8 @@ fn py_str(v: Option<&Value>) -> String {
         Some(other) => other.to_string(),
     }
 }
-use crate::server::{ApiError, Hub};
 use crate::terminals::Terminal;
+use crate::workbench_host::WorkbenchHost;
 use crate::workbench_state;
 use crate::{
     auth, compaction, connections, gitflow, judge, limits, memory, present, providers, safepath,
@@ -90,57 +89,14 @@ fn expand_user(path: &Path) -> PathBuf {
 
 // ---- workbench.py pieces (to be extracted when workbench is ported) ------------------------------ //
 
-/// workbench.WorkbenchError: a ValueError carrying an HTTP status and a code.
-#[derive(Debug, Clone)]
-pub struct WorkbenchError {
-    pub message: String,
-    pub status: i64,
-    pub code: String,
-}
-
-impl WorkbenchError {
-    pub fn new(message: impl Into<String>) -> Self {
-        Self::with_status(message, 400)
-    }
-
-    pub fn with_status(message: impl Into<String>, status: i64) -> Self {
-        WorkbenchError {
-            message: message.into(),
-            status,
-            code: "workbench".to_string(),
-        }
-    }
-}
-
-impl std::fmt::Display for WorkbenchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for WorkbenchError {}
-
-pub type Result<T> = std::result::Result<T, WorkbenchError>;
-
-/// workbench.require(condition, message, status=400).
-pub fn require(condition: bool, message: &str) -> Result<()> {
-    require_status(condition, message, 400)
-}
-
-pub fn require_status(condition: bool, message: &str, status: i64) -> Result<()> {
-    if condition {
-        Ok(())
-    } else {
-        Err(WorkbenchError::with_status(message, status))
-    }
-}
-
-/// How an editor is started: an argv, or on Windows a command line for cmd.exe.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EditorCommand {
-    Argv(Vec<String>),
-    Line(String),
-}
+// Shared repository/command/path primitives now live in `repo_ops`.
+#[allow(unused_imports)]
+pub use crate::repo_ops::{
+    editor_command_process, filters, git, git_entry, git_root, git_status, git_timeout,
+    in_related_worktree, no_filters, push_target, read_git, read_only_args, require,
+    require_status, resolve, run, run_editor, status_rows, EditorCommand, Result, WorkbenchError,
+    GIT,
+};
 
 /// How to start an editor's command on Windows, where it is a .cmd file (code.cmd)
 /// that cmd.exe runs. cmd.exe reads & | < > ^ in an unquoted argument as its own
@@ -191,281 +147,6 @@ fn windows_editor_command_with(
     Ok(EditorCommand::Line(format!(
         "\"{program}\"{flag} \"{target}\""
     )))
-}
-
-/// The process for an [`EditorCommand`]: a command line runs through cmd.exe, whose
-/// /S strips the outer quotes we add around the whole line.
-pub fn editor_command_process(command: &EditorCommand) -> Command {
-    match command {
-        EditorCommand::Argv(args) => {
-            let mut cmd = Command::new(&args[0]);
-            cmd.args(&args[1..]);
-            cmd
-        }
-        EditorCommand::Line(line) => {
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt as _;
-                let shell = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
-                let mut cmd = Command::new(shell);
-                cmd.arg("/S").arg("/C").raw_arg(format!("\"{line}\""));
-                cmd
-            }
-            #[cfg(not(windows))]
-            {
-                let mut cmd = Command::new("cmd.exe");
-                cmd.arg("/S").arg("/C").arg(line);
-                cmd
-            }
-        }
-    }
-}
-
-/// workbench.run(cwd, args, timeout=20): captured output, GIT_* scrubbed from the environment,
-/// literal pathspecs, no terminal prompts. A non-zero exit raises with the last 4000 characters
-/// of stderr (or stdout); stdout is capped at 1,000,000 characters.
-pub fn run(cwd: &Path, args: &[String], timeout_s: u64) -> Result<String> {
-    run_editor(cwd, &EditorCommand::Argv(args.to_vec()), timeout_s)
-}
-
-pub fn run_editor(cwd: &Path, command: &EditorCommand, timeout_s: u64) -> Result<String> {
-    let name = match command {
-        EditorCommand::Argv(args) => args.first().cloned().unwrap_or_default(),
-        EditorCommand::Line(_) => "the editor".to_string(),
-    };
-    let mut cmd = editor_command_process(command);
-    crate::osutil::no_window(&mut cmd);
-    cmd.current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env_clear()
-        .envs(std::env::vars_os().filter(|(k, _)| !k.to_string_lossy().starts_with("GIT_")))
-        .env("GIT_LITERAL_PATHSPECS", "1")
-        .env("GIT_TERMINAL_PROMPT", "0");
-    let mut child = cmd.spawn().map_err(|_| {
-        WorkbenchError::with_status(format!("Could not start {name}. Is it installed?"), 409)
-    })?;
-    // Drain both pipes while waiting, as capture_output does; a full pipe must not stall git.
-    let mut out_pipe = child.stdout.take().expect("piped stdout");
-    let mut err_pipe = child.stderr.take().expect("piped stderr");
-    let out_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = out_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let err_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = err_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let deadline = Instant::now() + Duration::from_secs(timeout_s);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_thread.join();
-                    let _ = err_thread.join();
-                    return Err(WorkbenchError::with_status(
-                        "The operation timed out. Check the terminal before trying it again.",
-                        409,
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => {
-                return Err(WorkbenchError::with_status(
-                    format!("Could not start {name}. Is it installed?"),
-                    409,
-                ))
-            }
-        }
-    };
-    let stdout = String::from_utf8_lossy(&out_thread.join().unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&err_thread.join().unwrap_or_default()).into_owned();
-    if !status.success() {
-        let text = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            "The operation failed.".to_string()
-        };
-        let tail: String = {
-            let chars: Vec<char> = text.chars().collect();
-            chars[chars.len().saturating_sub(4000)..].iter().collect()
-        };
-        return Err(WorkbenchError::with_status(tail, 409));
-    }
-    Ok(stdout.chars().take(1_000_000).collect())
-}
-
-/// session.GIT + workbench's credential guard: a repository's own config must not name a command
-/// (core.fsmonitor) or a credential helper prompt that opening the folder would run.
-pub const GIT: [&str; 5] = [
-    "git",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "credential.interactive=false",
-];
-
-/// workbench.git(cwd, *args, timeout=20).
-pub fn git(cwd: &Path, args: &[&str]) -> Result<String> {
-    git_timeout(cwd, args, 20)
-}
-
-pub fn git_timeout(cwd: &Path, args: &[&str], timeout_s: u64) -> Result<String> {
-    let argv: Vec<String> = GIT
-        .iter()
-        .chain(args.iter())
-        .map(|s| s.to_string())
-        .collect();
-    run(cwd, &argv, timeout_s)
-}
-
-// What reading a repository never needs, and what its own config could otherwise make a
-// read start: hooks (a status that refreshes the index runs post-index-change), a
-// signature check (log.showSignature runs gpg.program), an external diff. A refresh only
-// reads, so it takes no optional lock and writes no index either.
-#[cfg(windows)]
-const DEVNULL: &str = "NUL";
-#[cfg(not(windows))]
-const DEVNULL: &str = "/dev/null";
-
-pub fn read_only_args() -> Vec<String> {
-    vec![
-        "--no-optional-locks".to_string(),
-        "-c".to_string(),
-        format!("core.hooksPath={DEVNULL}"),
-        "-c".to_string(),
-        "log.showSignature=false".to_string(),
-    ]
-}
-
-/// The content filters Git is configured with here (`filter.<name>.clean/smudge/process`),
-/// from any config file.
-pub fn filters(cwd: &Path) -> Vec<String> {
-    let mut argv: Vec<String> = GIT.iter().map(|s| s.to_string()).collect();
-    argv.extend(
-        ["config", "-z", "--includes", "--get-regexp", r"^filter\."]
-            .iter()
-            .map(|s| s.to_string()),
-    );
-    let out = run(cwd, &argv, 5).unwrap_or_default();
-    let mut names: Vec<String> = Vec::new();
-    for entry in out.split('\0') {
-        let key = entry.split('\n').next().unwrap_or_default();
-        if key.starts_with("filter.") && key.matches('.').count() >= 2 {
-            let name = &key["filter.".len()..key.rfind('.').unwrap()];
-            if !names.iter().any(|n| n == name) {
-                names.push(name.to_string());
-            }
-        }
-    }
-    names.sort();
-    names
-}
-
-pub fn no_filters(names: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for name in names {
-        for (var, value) in [
-            ("clean", ""),
-            ("smudge", ""),
-            ("process", ""),
-            ("required", "false"),
-        ] {
-            out.push("-c".to_string());
-            out.push(format!("filter.{name}.{var}={value}"));
-        }
-    }
-    out
-}
-
-/// Git that only reads, for what the panels show by themselves (opening, switching,
-/// refreshing): no command the repository's config names is run. Content filters are
-/// turned off, so a file one of them would have to convert may look changed;
-/// git_status() marks such files as not checked rather than guess. *names* None reads
-/// the configured filters here; Some(&[]) says none of these commands converts contents.
-pub fn read_git(cwd: &Path, args: &[&str], names: Option<&[String]>) -> Result<String> {
-    let owned;
-    let names = match names {
-        Some(names) => names,
-        None => {
-            owned = filters(cwd);
-            &owned
-        }
-    };
-    let mut argv: Vec<String> = GIT.iter().map(|s| s.to_string()).collect();
-    argv.extend(read_only_args());
-    argv.extend(no_filters(names));
-    argv.extend(args.iter().map(|s| s.to_string()));
-    run(cwd, &argv, 20)
-}
-
-/// workbench.git_root(cwd): the resolved top level, or the git error.
-pub fn git_root(cwd: &Path) -> Result<PathBuf> {
-    let top = read_git(cwd, &["rev-parse", "--show-toplevel"], Some(&[]))?;
-    Ok(resolve(Path::new(top.trim())))
-}
-
-/// Python `Path.resolve()` (strict=False) for a path git just reported (it exists).
-pub fn resolve(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// Python `Path.resolve()` (strict=False): the existing prefix resolved, the rest
-/// appended as written.
-fn resolve_partial(path: &Path) -> PathBuf {
-    let mut existing = path.to_path_buf();
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        if let Ok(real) = std::fs::canonicalize(&existing) {
-            let mut out = real;
-            for part in rest.iter().rev() {
-                out.push(part);
-            }
-            return out;
-        }
-        match (
-            existing.parent().map(|p| p.to_path_buf()),
-            existing.file_name(),
-        ) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_os_string());
-                existing = parent;
-            }
-            _ => return path.to_path_buf(),
-        }
-    }
-}
-
-/// Git tracks the link at the selected path. Its target may be missing or outside the
-/// repository; only a link among the folders above it is refused.
-pub fn git_entry(root: &Path, raw: &str) -> Result<PathBuf> {
-    require(!raw.chars().any(|c| (c as u32) < 32), "Invalid path.")?;
-    let path = root.join(raw);
-    require_status(
-        path.starts_with(root)
-            && !path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir)),
-        "That path is outside this working folder.",
-        403,
-    )?;
-    require_status(
-        path == root
-            || path
-                .parent()
-                .is_some_and(|parent| resolve_partial(parent) == parent),
-        "Git does not traverse symbolic links.",
-        403,
-    )?;
-    Ok(path)
 }
 
 /// workbench.endpoint: an http(s) URL without credentials, query or fragment; plain HTTP only on
@@ -828,289 +509,6 @@ pub fn all_records(trash: bool) -> Vec<Map<String, Value>> {
     out
 }
 
-/// Allow a resolved reply file only in another live, registered worktree of cwd's
-/// repository.
-pub fn in_related_worktree(cwd: &Path, path: &Path) -> bool {
-    fn identity(folder: &Path) -> Option<(PathBuf, PathBuf)> {
-        let out = git_timeout(
-            folder,
-            &["rev-parse", "--show-toplevel", "--git-common-dir"],
-            2,
-        )
-        .ok()?;
-        let lines: Vec<&str> = out.split('\n').collect();
-        // splitlines(): a trailing newline makes no extra line.
-        let lines: Vec<&str> = lines
-            .into_iter()
-            .take_while(|line| !line.is_empty() || false)
-            .collect();
-        if lines.len() != 2 || lines.iter().any(|l| l.is_empty()) {
-            return None;
-        }
-        Some((
-            resolve(&folder.join(lines[0])),
-            resolve(&folder.join(lines[1])),
-        ))
-    }
-    let listing = match git_timeout(cwd, &["worktree", "list", "--porcelain", "-z"], 2) {
-        Ok(listing) => listing,
-        Err(_) => return false,
-    };
-    // NUL framing preserves spaces, quotes and Unicode; truncated output must not grant
-    // access.
-    if !listing.ends_with("\0\0") {
-        return false;
-    }
-    for block in listing.split("\0\0") {
-        let mut fields: HashMap<String, String> = HashMap::new();
-        for field in block.split('\0') {
-            if field.is_empty() {
-                continue;
-            }
-            match field.split_once(' ') {
-                Some((k, v)) => fields.insert(k.to_string(), v.to_string()),
-                None => fields.insert(field.to_string(), String::new()),
-            };
-        }
-        let Some(raw) = fields.get("worktree") else {
-            continue;
-        };
-        if raw.is_empty() || fields.contains_key("bare") || fields.contains_key("prunable") {
-            continue;
-        }
-        let root = resolve(Path::new(raw));
-        if !path.starts_with(&root) || path == root {
-            continue;
-        }
-        let Some(source) = identity(cwd) else {
-            continue;
-        };
-        if root == source.0 {
-            continue;
-        }
-        // A stale registration or a replaced/symlinked directory is not an authorization.
-        return identity(&root) == Some((root, source.1));
-    }
-    false
-}
-
-/// `git status`, read only. Submodules are compared by the commit they are at, not by
-/// running a status in each (their own config is not read). A changed file whose
-/// attributes name a filter that was turned off is marked `unchecked`: it may not really
-/// have changed.
-pub fn status_rows(root: &Path, names: &[String]) -> Result<Vec<Map<String, Value>>> {
-    let fields = read_git(
-        root,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=normal",
-            "--ignore-submodules=dirty",
-        ],
-        Some(names),
-    )?;
-    let mut fields: Vec<String> = fields.split('\0').map(str::to_string).collect();
-    let mut rows: Vec<Map<String, Value>> = Vec::new();
-    while !fields.is_empty() {
-        let row = fields.remove(0);
-        if row.is_empty() {
-            continue;
-        }
-        let chars: Vec<char> = row.chars().collect();
-        let old = if chars.first().is_some_and(|c| *c == 'R' || *c == 'C')
-            || chars.get(1).is_some_and(|c| *c == 'R' || *c == 'C')
-        {
-            if fields.is_empty() {
-                None
-            } else {
-                Some(fields.remove(0))
-            }
-        } else {
-            None
-        };
-        let mut entry = Map::new();
-        entry.insert(
-            "index".into(),
-            json!(chars.first().map(|c| c.to_string()).unwrap_or_default()),
-        );
-        entry.insert(
-            "worktree".into(),
-            json!(chars.get(1).map(|c| c.to_string()).unwrap_or_default()),
-        );
-        entry.insert(
-            "path".into(),
-            json!(row.chars().skip(3).collect::<String>()),
-        );
-        entry.insert("from".into(), json!(old));
-        rows.push(entry);
-    }
-    if !names.is_empty() && !rows.is_empty() {
-        let paths: Vec<String> = rows
-            .iter()
-            .map(|r| r["path"].as_str().unwrap_or_default().to_string())
-            .collect();
-        let mut filtered: Vec<String> = Vec::new();
-        let command: Vec<String> = ["check-attr", "-z", "filter", "--"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let mut prefix: Vec<String> = GIT.iter().map(|s| s.to_string()).collect();
-        prefix.extend(read_only_args());
-        prefix.extend(no_filters(names));
-        prefix.extend(command.iter().cloned());
-        let groups = crate::osutil::git_batches(&prefix, &paths)
-            .map_err(|exc| WorkbenchError::with_status(exc, 409))?;
-        for group in &groups {
-            let mut args: Vec<&str> = command.iter().map(String::as_str).collect();
-            args.extend(group.iter().map(String::as_str));
-            let out = read_git(root, &args, Some(names))?;
-            let parts: Vec<&str> = out.split('\0').collect();
-            let mut k = 0;
-            while k + 2 < parts.len() {
-                if names.iter().any(|n| n == parts[k + 2]) {
-                    filtered.push(parts[k].to_string());
-                }
-                k += 3;
-            }
-        }
-        for row in rows.iter_mut() {
-            let path = row["path"].as_str().unwrap_or_default().to_string();
-            let worktree = row["worktree"].as_str().unwrap_or_default().to_string();
-            row.insert(
-                "unchecked".into(),
-                json!(filtered.contains(&path) && worktree != "?" && worktree != "D"),
-            );
-        }
-    }
-    Ok(rows)
-}
-
-/// (remote, remote ref) a push of *branch* that has an upstream goes to: the remote Git
-/// pushes to (branch.<name>.pushRemote, remote.pushDefault, else its upstream's remote),
-/// and there the branch it tracks when that is the upstream's remote, else the same name.
-/// Freehand pushes exactly this one refspec, so it is also what the person is shown
-/// before confirming. None without an upstream.
-pub fn push_target(root: &Path, branch: &str) -> Option<(String, String)> {
-    if branch.is_empty() || branch.starts_with('-') {
-        return None;
-    }
-    let config = |key: &str| -> String {
-        read_git(root, &["config", "--get", key], Some(&[]))
-            .map(|out| out.trim().to_string())
-            .unwrap_or_default()
-    };
-    let upstream_remote = config(&format!("branch.{branch}.remote"));
-    if upstream_remote.is_empty() || upstream_remote == "." {
-        return None;
-    }
-    let remote = {
-        let push_remote = config(&format!("branch.{branch}.pushRemote"));
-        if !push_remote.is_empty() {
-            push_remote
-        } else {
-            let default = config("remote.pushDefault");
-            if !default.is_empty() {
-                default
-            } else {
-                upstream_remote.clone()
-            }
-        }
-    };
-    let merge = config(&format!("branch.{branch}.merge"));
-    let reference = if remote == upstream_remote && merge.starts_with("refs/heads/") {
-        merge
-    } else {
-        format!("refs/heads/{branch}")
-    };
-    Some((remote, reference))
-}
-
-pub fn git_status(cwd: &Path) -> Result<Map<String, Value>> {
-    let root = git_root(cwd)?;
-    let names = filters(&root);
-    let rows = status_rows(&root, &names)?;
-    // refs and history only: no file contents are converted
-    let read = |args: &[&str]| read_git(&root, args, Some(&[]));
-    let branch = read(&["branch", "--show-current"])?.trim().to_string();
-    let branches: Vec<String> = read(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])?
-        .lines()
-        .map(str::to_string)
-        .collect();
-    let mut worktrees: Vec<Value> = Vec::new();
-    for block in read(&["worktree", "list", "--porcelain"])?
-        .trim()
-        .split("\n\n")
-    {
-        let mut entry = Map::new();
-        for line in block.lines() {
-            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
-            entry.insert(key.to_string(), json!(value));
-        }
-        if entry.contains_key("worktree") {
-            worktrees.push(Value::Object(entry));
-        }
-    }
-    let log = if branches.is_empty() {
-        String::new()
-    } else {
-        read(&["log", "-30", "--format=%h%x09%an%x09%ar%x09%s"])?
-    };
-    let (mut upstream, mut ahead, mut behind) = (String::new(), 0i64, 0i64);
-    if let Ok(found) = read(&["rev-parse", "--abbrev-ref", "@{upstream}"]) {
-        upstream = found.trim().to_string();
-        if let Ok(counts) = read(&["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]) {
-            let parts: Vec<i64> = counts
-                .split_whitespace()
-                .filter_map(|p| p.parse().ok())
-                .collect();
-            if parts.len() == 2 {
-                ahead = parts[0];
-                behind = parts[1];
-            }
-        }
-    }
-    let target = if upstream.is_empty() {
-        None
-    } else {
-        push_target(&root, &branch)
-    };
-    let mut out = Map::new();
-    out.insert("root".into(), json!(root.to_string_lossy()));
-    out.insert("branch".into(), json!(branch));
-    out.insert("branches".into(), json!(branches));
-    out.insert(
-        "files".into(),
-        Value::Array(rows.into_iter().map(Value::Object).collect()),
-    );
-    out.insert("log".into(), json!(log));
-    out.insert("upstream".into(), json!(upstream));
-    out.insert("ahead".into(), json!(ahead));
-    out.insert("behind".into(), json!(behind));
-    out.insert("worktrees".into(), Value::Array(worktrees));
-    out.insert(
-        "push_to".into(),
-        json!(match &target {
-            Some((remote, reference)) => {
-                format!(
-                    "{remote}/{}",
-                    reference.strip_prefix("refs/heads/").unwrap_or(reference)
-                )
-            }
-            None => String::new(),
-        }),
-    );
-    out.insert(
-        "remotes".into(),
-        json!(read(&["remote"])?.lines().collect::<Vec<_>>()),
-    );
-    out.insert(
-        "stashes".into(),
-        json!(read(&["stash", "list"])?.lines().collect::<Vec<_>>()),
-    );
-    Ok(out)
-}
-
 /// `shlex.split`: POSIX rules, except on Windows where a backslash is literal (a
 /// Windows path in an MCP command keeps its separators); an unterminated quote is the
 /// ValueError the original reports.
@@ -1281,7 +679,7 @@ pub fn csv_rows(text: &str, delimiter: char) -> Vec<Vec<String>> {
 }
 
 pub struct Workbench {
-    hub: Mutex<Option<Weak<Hub>>>,
+    host: Mutex<Option<Weak<dyn WorkbenchHost>>>,
     started: f64,
     pub terminals: Mutex<HashMap<String, Arc<Terminal>>>,
     lock: Mutex<()>,
@@ -1291,19 +689,19 @@ impl Workbench {
     pub fn new() -> Self {
         let _ = std::fs::create_dir_all(auth::home());
         Workbench {
-            hub: Mutex::new(None),
+            host: Mutex::new(None),
             started: now_s(),
             terminals: Mutex::new(HashMap::new()),
             lock: Mutex::new(()),
         }
     }
 
-    pub fn attach(&self, hub: Weak<Hub>) {
-        *self.hub.lock().unwrap_or_else(|e| e.into_inner()) = Some(hub);
+    pub(crate) fn attach(&self, host: Weak<dyn WorkbenchHost>) {
+        *self.host.lock().unwrap_or_else(|e| e.into_inner()) = Some(host);
     }
 
-    fn hub(&self) -> Arc<Hub> {
-        self.hub
+    fn host(&self) -> Arc<dyn WorkbenchHost> {
+        self.host
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
@@ -1317,7 +715,7 @@ impl Workbench {
             .and_then(Value::as_str)
             .unwrap_or_default();
         require_status(!sid.is_empty(), "Open or create a conversation first.", 409)?;
-        let c = self.hub().controller(sid)?;
+        let c = self.host().controller(sid)?;
         let cwd = resolve(Path::new(
             &py_str(c.agent_cfg().get("workdir")).if_empty_path(c.cwd()),
         ));
@@ -1347,9 +745,9 @@ impl Workbench {
             .unwrap_or_default();
         require_status(!raw.is_empty(), "Choose a project first.", 409)?;
         let folder = resolve(&expand_user(Path::new(raw)));
-        let hub = self.hub();
-        let listed: Vec<String> = hub
-            .projects(Some(&hub.cwd), 1_000_000, &[], None)
+        let host = self.host();
+        let listed: Vec<String> = host
+            .sidebar_projects()
             .iter()
             .filter_map(|p| p.get("path").and_then(Value::as_str))
             .map(|p| resolve(Path::new(p)).to_string_lossy().into_owned())
@@ -1378,7 +776,7 @@ impl Workbench {
                 409,
             )?;
         }
-        for c in self.hub().controllers() {
+        for c in self.host().controllers() {
             let workdir = py_str(c.agent_cfg().get("workdir"));
             let folder = if workdir.is_empty() {
                 c.cwd().to_path_buf()
@@ -1434,7 +832,7 @@ impl Workbench {
     }
 
     pub fn get(&self, action: &str, data: &Map<String, Value>) -> WResult<Map<String, Value>> {
-        let hub = self.hub();
+        let host = self.host();
         match action {
             "connections" => return Ok(connections::overview()?),
             "state" => {
@@ -1446,8 +844,8 @@ impl Workbench {
                 out.insert("version".into(), json!(crate::agent::VERSION));
                 out.insert("pid".into(), json!(std::process::id()));
                 out.insert("started".into(), json!(self.started));
-                out.insert("busy".into(), json!(hub.busy()));
-                out.insert("build".into(), json!(hub.build()));
+                out.insert("busy".into(), json!(host.busy()));
+                out.insert("build".into(), json!(host.build()));
                 out.insert("home".into(), json!(auth::home().to_string_lossy()));
                 out.insert("git".into(), json!(which_git()));
                 out.insert("disk_free".into(), json!(disk_free(&auth::home())));
@@ -1534,8 +932,8 @@ impl Workbench {
                     .and_then(|v| v.as_object().cloned())
                     .unwrap_or_default();
                 let mut rows: Vec<Value> = Vec::new();
-                for s in hub.listed_sessions() {
-                    let mut row = hub.row(&s);
+                for s in host.listed_sessions() {
+                    let mut row = host.row(&s);
                     let meta = s
                         .get("meta")
                         .and_then(Value::as_object)
@@ -1600,7 +998,7 @@ impl Workbench {
                             String::new()
                         }),
                     );
-                    let c = hub.controller_opt(&py_str(s.get("id")));
+                    let c = host.controller_opt(&py_str(s.get("id")));
                     if busy {
                         // For Activity: since when, and what it is at now.
                         let live = c
@@ -1653,7 +1051,7 @@ impl Workbench {
             }
             "limits" => {
                 let mut rows: Vec<Value> = Vec::new();
-                for cred in hub.credentials() {
+                for cred in host.credentials() {
                     // A service nothing can report on has no row: none is made up.
                     let found = if truthy(cred.get("present")) {
                         limits::read(
@@ -1982,13 +1380,13 @@ impl Workbench {
     }
 
     fn post_inner(&self, action: &str, data: &Map<String, Value>) -> WResult<Map<String, Value>> {
-        let hub = self.hub();
+        let host = self.host();
         match action {
             "connection" | "connection-models" => {
                 if action == "connection-models" {
                     // connections.models is async in the port; the handler thread blocks.
                     let data = data.clone();
-                    let cwd = hub.cwd.clone();
+                    let cwd = host.cwd().to_path_buf();
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -2422,7 +1820,7 @@ impl Workbench {
                     )?;
                     move_path(&cwd, &target)?;
                     let _ = std::fs::create_dir_all(&cwd);
-                    hub.list_project(&json!(target.to_string_lossy()), true)?;
+                    host.list_project(&json!(target.to_string_lossy()), true)?;
                     return Ok(obj(json!({
                         "path": target.to_string_lossy(),
                         "needs_trust": true, "original_kept": false,
@@ -2438,7 +1836,7 @@ impl Workbench {
                 if action == "promote" {
                     // Preserve the old working directory/context. The new project gets a
                     // fresh conversation.
-                    hub.list_project(&json!(target.to_string_lossy()), true)?;
+                    host.list_project(&json!(target.to_string_lossy()), true)?;
                     return Ok(obj(json!({
                         "path": target.to_string_lossy(),
                         "needs_trust": true, "original_kept": true,
@@ -2638,7 +2036,7 @@ impl Workbench {
                             &target.to_string_lossy(),
                         ],
                     )?;
-                    self.hub()
+                    self.host()
                         .list_project(&json!(target.to_string_lossy()), true)?;
                     return Ok(obj(json!({
                         "output": output, "path": target.to_string_lossy(),
@@ -2864,34 +2262,6 @@ fn copy_tree(source: &Path, target: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-mod git_entry_tests {
-    #[allow(unused_imports)]
-    use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn git_entry_keeps_the_link_itself_and_refuses_linked_ancestors() {
-        let base = std::env::temp_dir().join(format!("freehand-git-entry-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let root = base.join("repo");
-        std::fs::create_dir_all(&root).unwrap();
-        let root = resolve(&root);
-        std::fs::write(root.join("target.md"), "original\n").unwrap();
-        std::os::unix::fs::symlink("missing.md", root.join("link.md")).unwrap();
-        // The final name may be a link to a missing target.
-        assert_eq!(git_entry(&root, "link.md").unwrap(), root.join("link.md"));
-        std::os::unix::fs::symlink(&base, root.join("directory-link")).unwrap();
-        let err = git_entry(&root, "directory-link/file").unwrap_err();
-        assert_eq!(err.status, 403);
-        assert_eq!(err.message, "Git does not traverse symbolic links.");
-        assert_eq!(git_entry(&root, "../outside").unwrap_err().status, 403);
-        assert_eq!(git_entry(&root, "a/../../outside").unwrap_err().status, 403);
-        assert!(git_entry(&root, "bad\npath").is_err());
-        let _ = std::fs::remove_dir_all(&base);
-    }
-}
-
-#[cfg(test)]
 mod windows_editor_tests {
     use super::*;
 
@@ -2933,5 +2303,77 @@ mod windows_editor_tests {
         assert_eq!(err.status, 415);
         let err = windows_editor_command_with("code", None, path, None).unwrap_err();
         assert_eq!(err.status, 409);
+    }
+}
+
+#[cfg(test)]
+mod host_port_tests {
+    use super::*;
+    use std::panic::AssertUnwindSafe;
+
+    struct FakeHost {
+        cwd: PathBuf,
+    }
+
+    impl WorkbenchHost for FakeHost {
+        fn cwd(&self) -> &Path {
+            &self.cwd
+        }
+        fn busy(&self) -> bool {
+            false
+        }
+        fn build(&self) -> String {
+            String::new()
+        }
+        fn controller(&self, _sid: &str) -> std::result::Result<Arc<Controller>, ApiError> {
+            Err(ApiError::new(404, "No such conversation."))
+        }
+        fn controller_opt(&self, _sid: &str) -> Option<Arc<Controller>> {
+            None
+        }
+        fn controllers(&self) -> Vec<Arc<Controller>> {
+            Vec::new()
+        }
+        fn sidebar_projects(&self) -> Vec<Map<String, Value>> {
+            Vec::new()
+        }
+        fn listed_sessions(&self) -> Vec<Map<String, Value>> {
+            Vec::new()
+        }
+        fn row(&self, info: &Map<String, Value>) -> Map<String, Value> {
+            info.clone()
+        }
+        fn credentials(&self) -> Vec<Map<String, Value>> {
+            Vec::new()
+        }
+        fn list_project(
+            &self,
+            _raw: &Value,
+            _listed: bool,
+        ) -> std::result::Result<String, ApiError> {
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn host_slot_holds_only_a_weak_reference() {
+        let workbench = Workbench::new();
+        let host = Arc::new(FakeHost {
+            cwd: PathBuf::from("/tmp/fake"),
+        });
+        let dynamic: Arc<dyn WorkbenchHost> = host.clone();
+        workbench.attach(Arc::downgrade(&dynamic));
+        assert_eq!(workbench.host().cwd(), Path::new("/tmp/fake"));
+        drop(dynamic);
+        drop(host);
+        assert!(std::panic::catch_unwind(AssertUnwindSafe(|| workbench.host())).is_err());
+    }
+
+    #[test]
+    fn unattached_workbench_keeps_the_original_panic_contract() {
+        let workbench = Workbench::new();
+        let mut data = Map::new();
+        data.insert("session".to_string(), Value::String("sid".to_string()));
+        assert!(std::panic::catch_unwind(AssertUnwindSafe(|| workbench.context(&data))).is_err());
     }
 }

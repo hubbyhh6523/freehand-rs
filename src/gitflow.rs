@@ -3,7 +3,7 @@
 //! and a worktree of its own for a new conversation. Nothing here runs for the model.
 //!
 //! The pieces gitflow.py takes from workbench.py (WorkbenchError, require, run, git,
-//! git_root) live in the workbench module and are re-exported here.
+//! git_root) live in `repo_ops` and are re-exported here.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 
 use crate::auth;
 
-pub use crate::workbench::{
+pub use crate::repo_ops::{
     filters, git, git_root, git_timeout, push_target, read_git, require, require_status, resolve,
     run, status_rows, Result, WorkbenchError, GIT,
 };

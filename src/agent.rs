@@ -3358,7 +3358,7 @@ impl Agent {
             }
             self.clear_route_caches();
             if deferred {
-                crate::session::defer_transcript(self, Some(&record_transcript))
+                self.defer_transcript(Some(&record_transcript))
                     .map_err(|e| self.handoff_fail(e))?;
                 state.materialized = false;
             } else {
@@ -5298,7 +5298,7 @@ impl Agent {
             // Take up the other process's meta and count without parsing
             // its items; they load (and repair) at first real use. An
             // unloadable transcript is not taken up at all.
-            if crate::session::defer_transcript(self, Some(&raw)).is_err() {
+            if self.defer_transcript(Some(&raw)).is_err() {
                 return false;
             }
             self.load_meta();
@@ -5495,7 +5495,113 @@ impl Agent {
         }
     }
 
-    /// Load and repair a deferred transcript (see session::ensure_items).
+    /// Mark this agent's transcript deferred: count and hash it (from *raw*
+    /// when the caller already read it, else from disk), remember the count
+    /// as `saved_len`, and leave `items` empty. A corrupt transcript counts
+    /// its last_good copy and keeps an empty `transcript_sha`, as load_state
+    /// leaves it. When neither copy validates, nothing is deferred and the
+    /// error is returned: the history must not be treated as fresh.
+    fn defer_transcript(&mut self, raw: Option<&[u8]>) -> Result<(), String> {
+        let (count, sha) = match raw {
+            Some(raw) => crate::session::transcript_scan_bytes(raw),
+            None => crate::session::transcript_scan(&self.h.join("transcript.json")),
+        };
+        let (saved_len, transcript_sha) = match count {
+            Some(n) => (n, sha.clone()),
+            None => match crate::session::transcript_scan(
+                &self.state_dir.join("transcript.last_good.json"),
+            )
+            .0
+            {
+                Some(n) => (n, String::new()),
+                None => {
+                    return Err(
+                        "transcript.json could not be loaded and transcript.last_good.json \
+                         could not be loaded either; refusing to overwrite the existing history"
+                            .to_string(),
+                    )
+                }
+            },
+        };
+        self.deferred = true;
+        self.deferred_sha = sha;
+        self.transcript_sha = transcript_sha;
+        self.saved_len = saved_len;
+        self.transcript_load_error = None;
+        Ok(())
+    }
+
+    /// Materialize a web-opened agent's deferred transcript at first real
+    /// use. Unchanged since open: load and repair exactly as the eager open
+    /// did, only later. Changed by another Freehand process (its meta names
+    /// the new sha): take it up as sync() does. Edited by hand: load it as
+    /// load_transcript_if_edited would have, note and journal included —
+    /// except the token estimate, which needs the never-loaded old items,
+    /// and the open-time repair, whose items the edit replaced.
+    fn ensure_legacy_deferred_items(&mut self) {
+        if !self.deferred {
+            return;
+        }
+        self.deferred = false;
+        let raw = std::fs::read(self.h.join("transcript.json")).unwrap_or_default();
+        let sha = sha_hex(&raw);
+        if sha == self.deferred_sha {
+            if self.load_transcript_raw(&raw).is_ok() {
+                self.repair_tool_pairs();
+            }
+            return;
+        }
+        let theirs = read_json(&self.state_dir.join("meta.json"), Value::Null)
+            .get("transcript_sha")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if theirs.as_deref() == Some(sha.as_str()) {
+            let _ = self.load_state();
+            self.context_est = None;
+            return;
+        }
+        let before = self.saved_len;
+        let parsed = transcript_items(&raw);
+        match parsed {
+            Ok(items) => {
+                let new_len = items.len();
+                let (_, _, images_after) = estimate_tokens(0, &[], &items);
+                self.items = items;
+                self.transcript_sha = sha;
+                self.transcript_load_error = None;
+                self.edited_pending = true;
+                self.meta_inc("transcript_edits", 1);
+                self.notes.push(format!(
+                    "[harness] loaded your edited transcript.json ({before} -> {new_len} items)."
+                ));
+                self.context_est = None;
+                let t0 = self.meta.get("last_context_tokens").cloned();
+                let fields = json!({
+                    "when": "between turns", "items_before": before, "items_after": new_len,
+                    "tail": 0, "bytes_before": self.saved_bytes, "bytes_after": raw.len(),
+                    "tokens_before": t0.filter(|v| truthy(Some(v))).unwrap_or(Value::Null),
+                    "tokens_after_est": Value::Null, "images_before": 0,
+                    "images_after": images_after, "viewed": Value::Null
+                });
+                if let Value::Object(fields) = fields.clone() {
+                    self.journal("transcript_edit", fields);
+                }
+                self.observe("transcript_edit", fields);
+            }
+            Err(exc) => {
+                self.notes.push(format!(
+                    "[harness] transcript.json was edited but could not be loaded ({exc}); the previous transcript is used."
+                ));
+                // The previous items were never loaded; last_good is the kept
+                // copy. If it cannot load either, the error is recorded and
+                // saves refuse to overwrite the edited file.
+                let _ = self.load_transcript_raw(&raw);
+                self.transcript_sha = sha;
+            }
+        }
+    }
+
+    /// Load and repair a deferred transcript.
     /// A migrated session materializes against the committed record so
     /// deferred hand edits get the same classification as eager ones.
     pub fn ensure_items(&mut self) {
@@ -5530,7 +5636,7 @@ impl Agent {
             }
             return;
         }
-        crate::session::ensure_items(self);
+        self.ensure_legacy_deferred_items();
     }
 
     // ---- model --------------------------------------------------------------------------------------------------- //
@@ -9183,12 +9289,13 @@ impl Agent {
             // of being overwritten as fresh. A migrated session defers
             // from the committed projection when the mirror is missing
             // or unreadable; the edit is classified at materialization.
-            match crate::session::defer_transcript(self, None) {
+            match self.defer_transcript(None) {
                 Ok(()) => {}
                 Err(error) if self.handoff.is_some() => {
                     let projection =
                         transcript_json_bytes(&self.handoff.as_deref().unwrap().projection_items);
-                    crate::session::defer_transcript(self, Some(&projection)).map_err(|_| error)?;
+                    self.defer_transcript(Some(&projection))
+                        .map_err(|_| error)?;
                 }
                 Err(error) => return Err(error),
             }

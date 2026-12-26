@@ -62,6 +62,8 @@ mod memory;
 #[allow(dead_code)]
 mod meter;
 #[allow(dead_code)]
+mod model_catalog;
+#[allow(dead_code)]
 mod modelicons;
 #[allow(dead_code)]
 mod modelmetadata;
@@ -73,6 +75,8 @@ mod present;
 mod progress;
 #[allow(dead_code)]
 mod providers;
+#[allow(dead_code)]
+mod repo_ops;
 #[allow(dead_code)]
 mod safepath;
 #[allow(dead_code)]
@@ -109,6 +113,8 @@ mod ui;
 mod usercommands;
 #[allow(dead_code)]
 mod workbench;
+#[allow(dead_code)]
+mod workbench_host;
 #[allow(dead_code)]
 mod workbench_state;
 #[allow(dead_code)]

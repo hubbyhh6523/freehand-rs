@@ -85,7 +85,7 @@ const activityGlyph = () => {
 const desktop = window.freehandDesktop || null;
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";
 const view = {
-  cwd: undefined, overview: null, session: null, state: null, stream: null, text: null, tool: null,
+  cwd: undefined, overview: null, session: null, state: null, text: null, tool: null,
   group: null, working: null, pendingRender: false, paced: new Set(), waiting: [], images: [], turnStart: 0,
   label: "", workDescription: "", filter: "",
   editing: null, popupItems: [], popupAt: 0, popupPick: null, drawer: null,
@@ -93,6 +93,8 @@ const view = {
   busyIds: null, changes: null, retry: null, retryTimer: null, callNodes: new Set(), assetTicket: "",
   assetTimer: null, lastSeq: null, healAt: 0,
 };
+const lifecycle = FreehandSessionLifecycle.create();
+Object.defineProperty(view, "stream", { get: () => lifecycle.stream });
 // What only this browser needs to remember (which projects are folded): gone in a private window, and that is fine.
 const recall = (key, fallback) => {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
@@ -145,8 +147,8 @@ const scheduleAssetTicket = (id, expiresIn) => {
 // The ticket the page holds is given more time, not replaced: the URLs already built with it (an image not loaded
 // yet, the event stream when it reconnects) carry it, and a new one would leave them refused once the old ran out.
 const refreshAssetTicket = async (id) => {
-  const held = view.assetTicket, load = sessionLoad;
-  const current = () => view.session === id && load === sessionLoad;
+  const held = view.assetTicket, load = lifecycle.revision;
+  const current = () => view.session === id && load === lifecycle.revision;
   try {
     const scope = encodeURIComponent(`/api/sessions/${id}/`);
     const data = await api(`/api/ticket?scope=${scope}&held=${encodeURIComponent(held)}`);
@@ -317,12 +319,12 @@ function notice(text, { copyDiag = false } = {}) {
 }
 
 const guard = (fn, scoped = false) => async (...args) => {
-  const load = sessionLoad;
+  const load = lifecycle.revision;
   try {
     return await fn(...args);
   } catch (err) {
     recordDiag("ui", err?.stack || err?.message || err);
-    if (!scoped || load === sessionLoad) {
+    if (!scoped || load === lifecycle.revision) {
       notice(err?.message || "Something went wrong.", { copyDiag: !(err && err.code) });
     }
     return undefined;
@@ -2122,8 +2124,8 @@ function earlierButton(cursor, previews) {
   button.cursor = cursor;
   button.addEventListener("click", () => button.loadPage());
   let pending;
-  const load = sessionLoad;
-  const current = () => load === sessionLoad && button.isConnected;
+  const load = lifecycle.revision;
+  const current = () => load === lifecycle.revision && button.isConnected;
   button.loadPage = () => current() && (pending ||= fetchPage());
   async function fetchPage() {
     button.disabled = true;
@@ -2172,8 +2174,8 @@ function olderFragment(history) {
 
 // Search and rail jumps can need more than one page. Share an in-flight scroll request, even on repeated clicks.
 async function loadThrough(n, wanted = () => true) {
-  const load = sessionLoad;
-  while (load === sessionLoad && wanted()) {
+  const load = lifecycle.revision;
+  while (load === lifecycle.revision && wanted()) {
     const earlier = log.querySelector(".earlier");
     if (!earlier || earlier.previews.length <= n) return true;
     if (!await earlier.loadPage()) break;
@@ -3068,9 +3070,9 @@ function healStuckBusy(rows) {
   const now = Date.now();
   if (now - view.healAt < 10000) return;
   view.healAt = now;
-  const load = sessionLoad, lastSeq = view.lastSeq;
+  const load = lifecycle.revision, lastSeq = view.lastSeq;
   api(`/api/sessions/${id}/state`).then((data) => {
-    if (load !== sessionLoad || view.session !== id || !view.state?.busy) return;
+    if (load !== lifecycle.revision || view.session !== id || !view.state?.busy) return;
     if (atWork(data.state)) return;                  // a new turn meanwhile: it is really running
     if (Number.isSafeInteger(data.seq)
         && (data.seq > (lastSeq ?? -1) + 1 || (lastSeq !== null && data.seq < lastSeq))) {
@@ -3801,11 +3803,8 @@ function pickProject(anchor) {
 }
 
 // ---- sessions -----------------------------------------------------------------------------------------------------
-let sessionLoad = 0;
-let sessionReady = null;
-
 function stopListening() {
-  sessionLoad += 1;                                  // even two loads of the same session can finish out of order
+  lifecycle.invalidate();                            // even two loads of the same session can finish out of order
   view.lastSeq = null;                               // the next stream's hello says where it stands
   clearTimeout(view.assetTimer);
   clearTimeout(changedTimer);
@@ -3814,10 +3813,8 @@ function stopListening() {
   notice("");
   if (dialog.open && dialog.classList.contains("rewind-dialog")) dialogResolve?.(null);
   view.reconnecting = false;
-  if (view.stream) view.stream.close();
-  view.stream = null;
-  if (sessionReady) sessionReady();                   // close() does not settle a wait for the first event
-  return sessionLoad;
+  lifecycle.disconnect();                            // close() does not settle a wait for the first event
+  return lifecycle.revision;
 }
 
 // What is typed (and the images attached) belongs to the session it was typed in, a new session included: switching
@@ -3830,35 +3827,29 @@ for (const images of Object.values(draftImages)) {
     image.url = `data:${mime};base64,${image.data}`;
   }
 }
-const draftKey = () => view.session || `new:${view.cwd || ""}`;
+const draftKey = () => FreehandDraftRules.draftKey(view.session, view.cwd);
 let draftTimer = 0;
 const draftsTouched = new Set();                      // only these are this tab's to write: another tab has its own
 // The same for attachments. Their lists change in place, and a file's preview is added to it later, so what tells is a
 // copy of them as this tab last loaded or saved them.
-const copyAttachments = (all) => Object.fromEntries(
-  Object.entries(all).map(([key, list]) => [key, list.map((item) => ({ ...item }))]));
+const copyAttachments = FreehandDraftRules.copyAttachments;
 const attachmentsSaved = { "freehand.draftImages": copyAttachments(draftImages),
                            "freehand.draftFiles": copyAttachments(draftFiles) };
 function saveAttachments(name, all) {
   const before = attachmentsSaved[name], now = copyAttachments(all);
-  const same = (a = [], b = []) => a.length === b.length
-    && a.every((item, i) => Object.keys({ ...item, ...b[i] }).every((k) => item[k] === b[i][k]));
-  const changed = Object.keys({ ...before, ...now }).filter((key) => !same(before[key], now[key]));
+  const patch = FreehandDraftRules.attachmentPatch(before, now);
   attachmentsSaved[name] = now;
-  if (!changed.length) return;
-  const stored = recall(name, {});
-  for (const key of changed) { if (now[key]?.length) stored[key] = now[key]; else delete stored[key]; }
+  if (!Object.keys(patch).length) return;
+  const stored = FreehandDraftRules.applyAttachmentPatch(recall(name, {}), patch);
   keep(name, stored);
 }
 function saveDrafts() {
   clearTimeout(draftTimer);
   try {
-    const stored = JSON.parse(localStorage.getItem("freehand.drafts") || "{}");
-    for (const key of draftsTouched) { if (key in drafts) stored[key] = drafts[key]; else delete stored[key]; }
+    const stored = FreehandDraftRules.mergeTextDrafts(
+      JSON.parse(localStorage.getItem("freehand.drafts") || "{}"), drafts, draftsTouched);
     draftsTouched.clear();
-    const keys = Object.keys(stored);
-    for (const key of keys.slice(0, Math.max(0, keys.length - 40))) delete stored[key];   // bounded
-    localStorage.setItem("freehand.drafts", JSON.stringify(stored));
+    localStorage.setItem("freehand.drafts", JSON.stringify(FreehandDraftRules.trimTextDrafts(stored)));
     saveAttachments("freehand.draftImages", draftImages);
     saveAttachments("freehand.draftFiles", draftFiles);
   } catch { /* full or private */ }
@@ -3918,7 +3909,7 @@ function clearSession(loading = false) {
   keep("freehand.lastSession", "");
   stopListening();
   clearTimeout(view.retryTimer);
-  Object.assign(view, { retry: null, callNodes: new Set(), session: null, stream: null,
+  Object.assign(view, { retry: null, callNodes: new Set(), session: null,
     text: null, tool: null, group: null, waiting: [],
                        userMessages: new Set(), sent: [], workDescription: "" });
   bringDraft();
@@ -3951,7 +3942,7 @@ async function openSession(id, carry = false, onOpen) {
   window.freehandSuggestions?.leave();
   const focusStart = typeof document === "undefined" ? null : document.activeElement;
   const load = stopListening();
-  const current = () => load === sessionLoad;
+  const current = () => load === lifecycle.revision;
   let data;
   try {
     data = await api(`/api/sessions/${id}?history=recent`);
@@ -3998,60 +3989,55 @@ async function openSession(id, carry = false, onOpen) {
   else drawSessions();
   if (!current()) return false;
   refreshChanged();
-  await new Promise((resolve) => {                // the stream is listening before anything is sent to the session
-    const stream = new EventSource(authURL(`/api/sessions/${id}/events?after=${data.seq}`));
-    view.stream = stream;
-    const ready = () => {
-      if (sessionReady === ready) sessionReady = null;
-      resolve();
-    };
-    sessionReady = ready;
-    let greeted = false;
-    stream.onmessage = (message) => {
-      if (!current() || view.session !== id || view.stream !== stream) {
-        stream.close();
-        ready();
+  const stream = new EventSource(authURL(`/api/sessions/${id}/events?after=${data.seq}`));
+  const lease = lifecycle.attach(load, stream);
+  if (!lease) return false;
+  let greeted = false;
+  stream.onmessage = (message) => {
+    if (!current() || view.session !== id || !lifecycle.owns(load, stream)) {
+      stream.close();
+      lease.settle();
+      return;
+    }
+    const ev = JSON.parse(message.data);
+    if (typeof notice === "function" && view.reconnecting) { view.reconnecting = false; notice(""); }
+    if (ev.type === "hello") {
+      if (ev.snapshot) drawOpening({ ...ev.snapshot, state: ev.state });
+      else if (greeted && !ev.resumed) {             // older servers cannot replace an expired snapshot in place
+        guard(openSession)(id);
         return;
       }
-      const ev = JSON.parse(message.data);
-      if (typeof notice === "function" && view.reconnecting) { view.reconnecting = false; notice(""); }
-      if (ev.type === "hello") {
-        if (ev.snapshot) drawOpening({ ...ev.snapshot, state: ev.state });
-        else if (greeted && !ev.resumed) {             // older servers cannot replace an expired snapshot in place
-          guard(openSession)(id);
-          return;
-        }
-        greeted = true;
-      }
-      show(ev);
-      ready();
-    };
-    stream.onerror = () => {
-      if (greeted && current() && view.stream === stream && typeof notice === "function") {
-        view.reconnecting = true;
-        notice("Connection interrupted — reconnecting…");
-        // The browser gives up when the server refuses (it restarted with a new address) and keeps trying while it
-        // is gone: either way, ask the server, and say what the person can do, or pick up again once it is back.
-        if (stream.readyState === EventSource.CLOSED) watchServer(id, stream);
-      }
-      ready();
-    };
-  });
+      greeted = true;
+    }
+    show(ev);
+    lease.settle();
+  };
+  stream.onerror = () => {
+    if (greeted && current() && lifecycle.owns(load, stream) && typeof notice === "function") {
+      view.reconnecting = true;
+      notice("Connection interrupted — reconnecting…");
+      // The browser gives up when the server refuses (it restarted with a new address) and keeps trying while it
+      // is gone: either way, ask the server, and say what the person can do, or pick up again once it is back.
+      if (stream.readyState === EventSource.CLOSED) watchServer(id, stream);
+    }
+    lease.settle();
+  };
+  await lease.ready;
   if (!current()) return false;
   return true;
 }
 
 function watchServer(id, stream) {
   const check = async () => {
-    if (view.stream !== stream || view.session !== id) return;
+    if (!lifecycle.owns(lifecycle.revision, stream) || view.session !== id) return;
     try {
       await api("/api/ping");
-      if (view.stream !== stream || view.session !== id) return;
+      if (!lifecycle.owns(lifecycle.revision, stream) || view.session !== id) return;
       view.reconnecting = false;
       notice("");
       guard(openSession)(id);                         // back: the session again, as it now is
     } catch (err) {
-      if (view.stream !== stream || view.session !== id) return;
+      if (!lifecycle.owns(lifecycle.revision, stream) || view.session !== id) return;
       notice(err.message);
       if (err.code === "gone") setTimeout(check, 3000);
     }
@@ -4091,11 +4077,11 @@ async function ensureSession(onOpen) {
     if (recoveryRequired()) { recoveryToast(handoffOf()); return false; }
     return true;
   }
-  const load = sessionLoad;
+  const load = lifecycle.revision;
   if (view.opening) await view.opening.catch(() => {});   // the project just chosen, not the one before it
-  if (load !== sessionLoad) return false;                 // navigation while waiting must not redirect this send
+  if (load !== lifecycle.revision) return false;                 // navigation while waiting must not redirect this send
   const id = await createSession();
-  if (!id || load !== sessionLoad) return false;   // Navigation must not carry a different conversation's draft.
+  if (!id || load !== lifecycle.revision) return false;   // Navigation must not carry a different conversation's draft.
   if (!(await openSession(id, true, onOpen))) return false;
   const chosen = view.next || {};                     // picked on the new-session page: now the session's
   view.next = null;
@@ -4172,8 +4158,8 @@ function showBacklog() {
 }
 async function olderInputs(browse) {
   // Repeated arrows move the requested position while one fetch is pending. A new draft or session wins.
-  const load = sessionLoad;
-  const current = () => load === sessionLoad && backlog === browse && browse.at >= browse.list.length;
+  const load = lifecycle.revision;
+  const current = () => load === lifecycle.revision && backlog === browse && browse.at >= browse.list.length;
   browse.loading = true;
   try {
     while (browse.cursor && current()) {
@@ -5493,9 +5479,9 @@ function setChanges(data) {
 const refreshChanged = guard(async () => {
   clearTimeout(changedTimer);
   if (!view.session) { setChanges(null); return; }
-  const load = sessionLoad, request = ++changesRequest, drawer = drawerRequest;
+  const load = lifecycle.revision, request = ++changesRequest, drawer = drawerRequest;
   const data = await api(at("changes")).catch(() => null);
-  if (load !== sessionLoad || request !== changesRequest) return;
+  if (load !== lifecycle.revision || request !== changesRequest) return;
   setChanges({ files: data?.files || [], label: data?.label });
   if (data && drawer === drawerRequest && view.drawer === "changes" && !view.drawerCommit) {
     showChanges(null, null, true, data);
@@ -5508,7 +5494,7 @@ const diffPreferences = { split: recall("freehand.diffSplit", false), wrap: reca
 let diffKey = "", diffData = null;
 const showChanges = guard(async (commit, to, background = false, current = null) => {
   if (!view.session) { toast("no session yet"); return; }
-  const load = sessionLoad;
+  const load = lifecycle.revision;
   const query = commit ? `?commit=${encodeURIComponent(commit)}${to ? `&to=${encodeURIComponent(to)}` : ""}` : "";
   const key = `${view.session}:${commit || ""}:${to || ""}`;
   const same = view.drawer === "changes" && diffKey === key;
@@ -5520,7 +5506,7 @@ const showChanges = guard(async (commit, to, background = false, current = null)
   let data;
   try { data = current ?? await api(at("changes") + query); }
   catch (error) {
-    if (load !== sessionLoad || request !== drawerRequest || view.drawer !== "changes") return;
+    if (load !== lifecycle.revision || request !== drawerRequest || view.drawer !== "changes") return;
     if (!background) {
       const retry = el("button", "btn", "Try again");
       retry.addEventListener("click", () => showChanges(commit, to));
@@ -5528,7 +5514,7 @@ const showChanges = guard(async (commit, to, background = false, current = null)
     }
     return;
   }
-  if (load !== sessionLoad || request !== drawerRequest || view.drawer !== "changes") return;
+  if (load !== lifecycle.revision || request !== drawerRequest || view.drawer !== "changes") return;
   diffData = { data, commit, to, key };
   drawChanges(same);
 });
@@ -5843,8 +5829,8 @@ function restoreUserMessage(text) {
 
 const rewind = guard(async (n, text) => {
   if (!view.state) return;
-  const id = view.session, load = sessionLoad;
-  const current = () => load === sessionLoad && view.session === id;
+  const id = view.session, load = lifecycle.revision;
+  const current = () => load === lifecycle.revision && view.session === id;
   // The event stream can lag behind Stop (or a turn started in another window).
   const latest = await api(`/api/sessions/${id}`);
   if (!current()) return;
@@ -5888,8 +5874,8 @@ function putBack(id) {
 // message's images. Not sent, the words and images go to the input.
 const tryAgain = guard(async (n, text) => {
   if (view.state && atWork(view.state)) { toast("this waits until the model is done"); return; }
-  const id = view.session, load = sessionLoad;
-  const current = () => view.session === id && sessionLoad === load;
+  const id = view.session, load = lifecycle.revision;
+  const current = () => view.session === id && lifecycle.revision === load;
   const done = await api(at("rewind"), { n, what: "conversation" });
   if (!current()) return;
   drawHistory(done.history);
@@ -5931,10 +5917,10 @@ const KINDS = { user: ["You", "#3a78ff"], assistant: ["The model", "#7a4dff"], r
 
 const showContext = guard(async () => {
   if (!view.session) { toast("no session yet"); return; }
-  const load = sessionLoad;
+  const load = lifecycle.revision;
   const request = ++drawerRequest;
   const data = await api(at("context"));
-  if (load !== sessionLoad || request !== drawerRequest) return;
+  if (load !== lifecycle.revision || request !== drawerRequest) return;
   const used = data.tokens || data.items.reduce((n, i) => n + i.tokens, 0);
   const lede = el("p", "lede", `${plural(data.items.length, "item")}, about ${tokens(used)} tokens`
     + (data.window ? ` of ${tokens(data.window)}. ` : ". ")
@@ -6612,10 +6598,10 @@ document.addEventListener("drop", (event) => {
 });
 const stop = () => {
   if (!view.state || !view.state.busy || view.state.stopping) return;
-  const load = sessionLoad;
+  const load = lifecycle.revision;
   setStopping(true);
   api(at("interrupt"), {}).catch((err) => {
-    if (load !== sessionLoad) return;
+    if (load !== lifecycle.revision) return;
     setStopping(false);
     notice(err.message);
   });
@@ -7100,7 +7086,7 @@ window.addEventListener("hashchange", () => {
 });
 
 (async function start() {
-  const initialLoad = sessionLoad;
+  const initialLoad = lifecycle.revision;
   const wanted = location.hash.slice(1) || recall("freehand.lastSession", "");             // read now: a first message sent meanwhile sets the hash too
   try {
     // the folder last looked at (a server kept in the background was started in some other one)
@@ -7108,7 +7094,7 @@ window.addEventListener("hashchange", () => {
     const saved = desktop?.lastFolder ? await desktop.lastFolder() : desktop ? null : undefined;
     const folder = last === "null" ? null : last || saved;
     await loadOverview(folder).catch(() => loadOverview(desktop ? null : undefined));
-    if (sessionLoad !== initialLoad || view.session) {
+    if (lifecycle.revision !== initialLoad || view.session) {
       // Navigation may still be loading; startup must not cancel the person's selection.
     } else if (wanted) await openSession(wanted).catch(missing); else clearSession(true);
     // The overview makes the controls usable; a slow settings response must not reset them afterwards.

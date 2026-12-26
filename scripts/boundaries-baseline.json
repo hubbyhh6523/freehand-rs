@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/check_boundaries.py --update",
-  "head_at_generation": "1bfbea7",
+  "head_at_generation": "45e41e5",
   "modules": {
-    "count": 55,
+    "count": 58,
     "names": [
       "acp",
       "acp_mcp",
@@ -34,12 +34,14 @@
       "mcp",
       "memory",
       "meter",
+      "model_catalog",
       "modelicons",
       "modelmetadata",
       "osutil",
       "present",
       "progress",
       "providers",
+      "repo_ops",
       "safepath",
       "scan",
       "server",
@@ -58,12 +60,13 @@
       "ui",
       "usercommands",
       "workbench",
+      "workbench_host",
       "workbench_state",
       "wsclient"
     ]
   },
   "edges": {
-    "count": 231,
+    "count": 240,
     "pairs": [
       [
         "acp",
@@ -367,6 +370,10 @@
       ],
       [
         "control",
+        "repo_ops"
+      ],
+      [
+        "control",
         "session"
       ],
       [
@@ -376,10 +383,6 @@
       [
         "control",
         "suggestions"
-      ],
-      [
-        "control",
-        "workbench"
       ],
       [
         "copilot",
@@ -427,7 +430,7 @@
       ],
       [
         "gitflow",
-        "workbench"
+        "repo_ops"
       ],
       [
         "handoff",
@@ -554,6 +557,18 @@
         "osutil"
       ],
       [
+        "model_catalog",
+        "connections"
+      ],
+      [
+        "model_catalog",
+        "present"
+      ],
+      [
+        "model_catalog",
+        "session"
+      ],
+      [
         "present",
         "auth"
       ],
@@ -588,6 +603,10 @@
       [
         "providers",
         "wsclient"
+      ],
+      [
+        "repo_ops",
+        "osutil"
       ],
       [
         "server",
@@ -635,6 +654,10 @@
       ],
       [
         "server",
+        "model_catalog"
+      ],
+      [
+        "server",
         "modelicons"
       ],
       [
@@ -651,6 +674,10 @@
       ],
       [
         "server",
+        "repo_ops"
+      ],
+      [
+        "server",
         "session"
       ],
       [
@@ -659,15 +686,15 @@
       ],
       [
         "server",
-        "ui"
-      ],
-      [
-        "server",
         "usercommands"
       ],
       [
         "server",
         "workbench"
+      ],
+      [
+        "server",
+        "workbench_host"
       ],
       [
         "server",
@@ -871,6 +898,10 @@
       ],
       [
         "ui",
+        "model_catalog"
+      ],
+      [
+        "ui",
         "present"
       ],
       [
@@ -967,11 +998,11 @@
       ],
       [
         "workbench",
-        "safepath"
+        "repo_ops"
       ],
       [
         "workbench",
-        "server"
+        "safepath"
       ],
       [
         "workbench",
@@ -983,7 +1014,15 @@
       ],
       [
         "workbench",
+        "workbench_host"
+      ],
+      [
+        "workbench",
         "workbench_state"
+      ],
+      [
+        "workbench_host",
+        "control"
       ],
       [
         "workbench_state",
@@ -1016,10 +1055,6 @@
         "workbench"
       ],
       [
-        "control",
-        "workbench"
-      ],
-      [
         "daemon",
         "server"
       ],
@@ -1028,16 +1063,8 @@
         "session"
       ],
       [
-        "gitflow",
-        "workbench"
-      ],
-      [
         "present",
         "session"
-      ],
-      [
-        "server",
-        "workbench"
       ],
       [
         "session",
@@ -1046,7 +1073,7 @@
     ]
   },
   "pub": {
-    "item_count": 1724,
+    "item_count": 1725,
     "field_count": 558,
     "crate_count": 76,
     "by_file": {
@@ -1170,6 +1197,10 @@
         "item": 42,
         "field": 12
       },
+      "model_catalog.rs": {
+        "item": 8,
+        "field": 0
+      },
       "modelicons.rs": {
         "item": 8,
         "field": 0
@@ -1193,6 +1224,10 @@
       "providers.rs": {
         "item": 162,
         "field": 17
+      },
+      "repo_ops.rs": {
+        "item": 24,
+        "field": 3
       },
       "safepath.rs": {
         "item": 8,
@@ -1255,7 +1290,7 @@
         "field": 16
       },
       "ui.rs": {
-        "item": 158,
+        "item": 151,
         "field": 63
       },
       "usercommands.rs": {
@@ -1263,8 +1298,12 @@
         "field": 0
       },
       "workbench.rs": {
-        "item": 46,
-        "field": 4
+        "item": 22,
+        "field": 1
+      },
+      "workbench_host.rs": {
+        "item": 0,
+        "field": 0
       },
       "workbench_state.rs": {
         "item": 6,
@@ -1381,6 +1420,21 @@
         "type": "OnceLock<Instant>"
       },
       {
+        "file": "model_catalog.rs",
+        "name": "MODELS_SEEN",
+        "type": "Mutex<Option<ModelsSeen>>"
+      },
+      {
+        "file": "model_catalog.rs",
+        "name": "MODELS_WARMING",
+        "type": "Mutex<Option<HashSet<ModelsKey>>>"
+      },
+      {
+        "file": "model_catalog.rs",
+        "name": "WARM",
+        "type": "std::sync::atomic::AtomicBool"
+      },
+      {
         "file": "modelicons.rs",
         "name": "INDEX",
         "type": "OnceLock<Map<String, Value>>"
@@ -1457,23 +1511,8 @@
       },
       {
         "file": "ui.rs",
-        "name": "MODELS_SEEN",
-        "type": "Mutex<Option<ModelsSeen>>"
-      },
-      {
-        "file": "ui.rs",
-        "name": "MODELS_WARMING",
-        "type": "Mutex<Option<HashSet<ModelsKey>>>"
-      },
-      {
-        "file": "ui.rs",
         "name": "RUNTIME",
         "type": "std::sync::OnceLock<Arc<tokio::runtime::Runtime>>"
-      },
-      {
-        "file": "ui.rs",
-        "name": "WARM",
-        "type": "std::sync::atomic::AtomicBool"
       }
     ]
   }
