@@ -320,9 +320,9 @@ fn acquire_ensure_lock(path: &Path) -> Result<EnsureLock, DaemonError> {
         .truncate(false)
         .open(path)?;
     // Blocking exclusive, as fcntl.flock(LOCK_EX) is; closing the file (dropping the
-    // guard) releases it. A failure leaves the start unserialized, as in
-    // auth.rs/connections.rs.
-    let _ = crate::osutil::lock_file(&file, true, true);
+    // guard) releases it. Never continue without the lock: doing so could start a second
+    // daemon if the platform lock API fails.
+    crate::osutil::lock_file(&file, true, true)?;
     Ok(EnsureLock { _file: file })
 }
 
@@ -959,6 +959,19 @@ mod tests {
             .to_string()
             .starts_with("the background server did not start; see "));
         assert!(err.to_string().contains("web.log"));
+    }
+
+    #[test]
+    fn ensure_lock_failure_is_not_ignored() {
+        let path = tempdir("ensure-lock-failure");
+        // A directory cannot be opened as the lock file on supported platforms.
+        std::fs::create_dir_all(&path).unwrap();
+        let result = acquire_ensure_lock(&path);
+        assert!(
+            result.is_err(),
+            "must not continue without the process lock"
+        );
+        let _ = std::fs::remove_dir_all(path);
     }
 
     // flock/LockFileEx is the mechanism (osutil::lock_file).
