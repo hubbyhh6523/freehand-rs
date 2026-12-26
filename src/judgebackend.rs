@@ -214,6 +214,16 @@ fn jev_auth_headers(cfg: &BackendConfig) -> Result<Vec<(&'static str, String)>, 
     Ok(headers)
 }
 
+/// The `answers` object of a System One response, unwrapping the Cloudflare
+/// Workers AI envelope (`{success, result: {answers, ...}}`) when present.
+fn jev_answers_object(parsed: &Value) -> Result<&serde_json::Map<String, Value>, BackendError> {
+    parsed
+        .get("answers")
+        .or_else(|| parsed.get("result").and_then(|r| r.get("answers")))
+        .and_then(Value::as_object)
+        .ok_or_else(|| BackendError::InvalidResponse("the judge response has no answers".into()))
+}
+
 /// Parse a System One `{answers: {id: {noul: probability}}}` response.
 pub fn parse_jev_answers(
     body: &str,
@@ -222,10 +232,7 @@ pub fn parse_jev_answers(
     let parsed: Value = serde_json::from_str(body).map_err(|e| {
         BackendError::InvalidResponse(format!("the judge response was not JSON: {e}"))
     })?;
-    let answers = parsed
-        .get("answers")
-        .and_then(Value::as_object)
-        .ok_or_else(|| BackendError::InvalidResponse("the judge response has no answers".into()))?;
+    let answers = jev_answers_object(&parsed)?;
     let mut out = HashMap::new();
     for q in questions {
         let Some(raw) = answers.get(q.id) else {
@@ -258,10 +265,7 @@ pub fn parse_jev_choices(
     let parsed: Value = serde_json::from_str(body).map_err(|e| {
         BackendError::InvalidResponse(format!("the judge response was not JSON: {e}"))
     })?;
-    let answers = parsed
-        .get("answers")
-        .and_then(Value::as_object)
-        .ok_or_else(|| BackendError::InvalidResponse("the judge response has no answers".into()))?;
+    let answers = jev_answers_object(&parsed)?;
     let mut out = HashMap::new();
     for q in questions {
         let Some(raw) = answers.get(q.id) else {
@@ -496,6 +500,15 @@ mod tests {
         assert_eq!(bad.kind(), "invalid_response");
         let no_answers = parse_jev_answers(r#"{"usage":{}}"#, &qs).unwrap_err();
         assert_eq!(no_answers.kind(), "invalid_response");
+
+        // Cloudflare Workers AI wraps the System One payload in a result envelope.
+        let envelope = parse_jev_answers(
+            r#"{"success":true,"errors":[],"messages":[],"result":{"model":"clef-flash","answers":{"claims_done":{"type":"noul","noul":0.9456},"needs_check":{"type":"noul","noul":0.0511}},"usage":{"input_tokens":336,"output_tokens":0}}}"#,
+            &qs,
+        )
+        .unwrap();
+        assert!((envelope["claims_done"] - 0.9456).abs() < 1e-9);
+        assert!((envelope["needs_check"] - 0.0511).abs() < 1e-9);
     }
 
     #[test]
@@ -582,6 +595,14 @@ mod tests {
                 .kind(),
             "invalid_response"
         );
+
+        let envelope = parse_jev_choices(
+            r#"{"success":true,"result":{"model":"clef-flash","answers":{"part_1":{"type":"choice","choice":"needed","probabilities":{"needed":0.9702,"not_needed":0.0142},"confidence":0.9127}},"usage":{"input_tokens":336,"output_tokens":0}}}"#,
+            &qs,
+        )
+        .unwrap();
+        assert_eq!(envelope["part_1"].choice, "needed");
+        assert!((envelope["part_1"].probability - 0.9702).abs() < 1e-9);
     }
 
     #[test]
