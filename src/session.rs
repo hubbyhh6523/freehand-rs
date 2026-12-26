@@ -1401,8 +1401,14 @@ pub fn fit_effort(effort: &Value, efforts: &[String]) -> Value {
 }
 
 /// Only explicitly configured per-model options override connection defaults. An effort the model
-/// does not take becomes the nearest one it does.
-pub fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Value> {
+/// does not take becomes the nearest one it does. With `preserve_current_effort` (a model switch,
+/// not a new session) the session's current effort beats the creation-time `model_defaults`
+/// snapshot; an explicit per-model effort still wins over both.
+pub fn model_changes(
+    config: &Map<String, Value>,
+    model: &str,
+    preserve_current_effort: bool,
+) -> Map<String, Value> {
     // Copilot auto is a router, not the unrelated model named "auto" in a
     // shared catalog (upstream 25f2c75): no catalog window without an
     // explicit configuration.
@@ -1441,9 +1447,12 @@ pub fn model_changes(config: &Map<String, Value>, model: &str) -> Map<String, Va
             }
             changed.insert(
                 "reasoning_effort".into(),
-                defaults
+                config
                     .get("reasoning_effort")
+                    .filter(|_| preserve_current_effort)
+                    .filter(|v| truthy(Some(v)))
                     .cloned()
+                    .or_else(|| defaults.get("reasoning_effort").cloned())
                     .unwrap_or_else(|| {
                         default_config()
                             .get("reasoning_effort")
@@ -1544,7 +1553,7 @@ pub fn switch_session_model(
                 .or_else(|| defaults.get("supports_images"))
                 .and_then(Value::as_bool)
         });
-    for (key, value) in model_changes(&merged, model) {
+    for (key, value) in model_changes(&merged, model, true) {
         merged.insert(key.clone(), value.clone());
         changes.insert(key, value);
     }
@@ -2446,7 +2455,7 @@ pub fn new_config(
                 .map(|v| py_str(Some(v)))
         })
         .unwrap_or_default();
-    for (k, v) in model_changes(&config, &model) {
+    for (k, v) in model_changes(&config, &model, false) {
         config.insert(k, v);
     }
     if let Some(overrides) = overrides {
@@ -4571,22 +4580,51 @@ mod tests {
         let explicit = cfg(json!({"provider": "copilot",
                                   "model_defaults": {"context_window": 4096}}));
         assert_eq!(
-            model_changes(&explicit, "auto")["context_window"],
+            model_changes(&explicit, "auto", false)["context_window"],
             json!(4096)
         );
         let bare = cfg(json!({"provider": "copilot"}));
-        assert_eq!(model_changes(&bare, "auto")["context_window"], Value::Null);
+        assert_eq!(
+            model_changes(&bare, "auto", false)["context_window"],
+            Value::Null
+        );
         let with_options = cfg(json!({"provider": "copilot",
                                       "model_options": {"other": {"context_window": 1}}}));
         assert_eq!(
-            model_changes(&with_options, "auto")["context_window"],
+            model_changes(&with_options, "auto", false)["context_window"],
             Value::Null
         );
         let explicit_opt = cfg(json!({"provider": "copilot",
                                       "model_options": {"auto": {"context_window": 8192}}}));
         assert_eq!(
-            model_changes(&explicit_opt, "auto")["context_window"],
+            model_changes(&explicit_opt, "auto", false)["context_window"],
             json!(8192)
+        );
+    }
+
+    #[test]
+    fn model_changes_effort_priority() {
+        // Switch (preserve): current effort beats the creation-time
+        // snapshot; new session: the snapshot (the chosen default)
+        // wins; an explicit per-model effort beats both.
+        let cfg = |v: Value| v.as_object().unwrap().clone();
+        let base = cfg(json!({"reasoning_effort": "low",
+                              "model_defaults": {"reasoning_effort": "high"},
+                              "model_options": {"other": {}}}));
+        assert_eq!(
+            model_changes(&base, "other", true)["reasoning_effort"],
+            json!("low")
+        );
+        assert_eq!(
+            model_changes(&base, "other", false)["reasoning_effort"],
+            json!("high")
+        );
+        let per_model = cfg(json!({"reasoning_effort": "low",
+                                   "model_defaults": {"reasoning_effort": "high"},
+                                   "model_options": {"other": {"reasoning_effort": "medium"}}}));
+        assert_eq!(
+            model_changes(&per_model, "other", true)["reasoning_effort"],
+            json!("medium")
         );
     }
 

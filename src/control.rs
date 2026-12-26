@@ -5098,6 +5098,36 @@ mod tests {
     }
 
     #[test]
+    fn switch_preserves_current_effort_over_defaults_snapshot() {
+        // Regression: on a connection with model_options, a switch used
+        // to reset reasoning_effort to the creation-time model_defaults
+        // snapshot (high), discarding the session's current effort.
+        let root = temp_root("switch-effort");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+        {
+            let mut agent = ctl.inner.agent.lock().unwrap();
+            agent.cfg.insert(
+                "model_options".into(),
+                json!({"gpt-6-luna": {}, "gpt-6-sol": {"reasoning_effort": "medium"}}),
+            );
+            agent
+                .cfg
+                .insert("model_defaults".into(), json!({"reasoning_effort": "high"}));
+            agent.cfg.insert("reasoning_effort".into(), json!("low"));
+        }
+        let outcome = ctl.configure("model", json!("gpt-6-luna")).unwrap();
+        assert_eq!(outcome.handoff["status"], json!("applied"));
+        assert_eq!(ctl.agent_cfg()["reasoning_effort"], json!("low"));
+        // An explicit per-model effort still wins over the current one.
+        let outcome = ctl.configure("model", json!("gpt-6-sol")).unwrap();
+        assert_eq!(outcome.handoff["status"], json!("applied"));
+        assert_eq!(ctl.agent_cfg()["reasoning_effort"], json!("medium"));
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn lifecycle_transitions_and_recovery_fence() {
         let root = temp_root("lifecycle");
         let _guard = crate::session::test_env_guard(&root.join("home"));
