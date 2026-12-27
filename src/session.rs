@@ -3383,29 +3383,24 @@ pub fn session_lock_path(d: &Path) -> PathBuf {
 fn file_lock(d: &Path, name: &str, shared: bool) -> Result<std::fs::File, String> {
     // Validate the session itself even when Windows keeps the locks outside the
     // directory being moved. A session that never ran has no locks yet.
-    let mut lock = safepath::check_within(&sessions_dir(), &d.join(".state").join(name))
-        .map_err(|e| e.to_string())?;
+    let mut lock = d.join(".state").join(name);
+    safepath::check_within(&sessions_dir(), &lock).map_err(|e| e.to_string())?;
     if osutil::WINDOWS {
         lock = session_lock_path(d);
         if name == "checkpoint.lock" {
             lock = lock.with_extension("checkpoint.lock");
         }
-        lock = safepath::check_within(&auth::home(), &lock).map_err(|e| e.to_string())?;
+        safepath::check_within(&auth::home(), &lock).map_err(|e| e.to_string())?;
         if osutil::is_link(&lock) {
             return Err(format!("{} is a link", lock.display()));
         }
     }
-    if let Some(parent) = lock.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options.open(&lock).map_err(|e| e.to_string())?;
+    let lock_root = if osutil::WINDOWS {
+        auth::home()
+    } else {
+        sessions_dir()
+    };
+    let file = safepath::open_lock(&lock_root, &lock).map_err(|e| e.to_string())?;
     if osutil::lock_file(&file, !shared, false).is_err() {
         return Err(if name == "checkpoint.lock" {
             "A file checkpoint or deletion is in progress. Try again shortly.".to_string()

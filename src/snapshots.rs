@@ -1738,16 +1738,16 @@ impl Snapshots {
             // restore_inner).
             self.check_restore(&[("M".to_string(), path.clone())])?;
             match result {
-                PlanResult::Absent => self.remove(path),
+                PlanResult::Absent => self.remove(path)?,
                 PlanResult::Bytes(bytes) => {
-                    self.clear_dir(path);
+                    self.clear_dir(path)?;
                     // A link in the file's place is replaced, never written through.
                     safepath::write_bytes(&self.workdir, &self.workdir.join(path), bytes)
                         .map_err(|e| SnapshotError::Error(e.to_string()))?;
                 }
                 PlanResult::Version(_, _) => {
                     let _ = source;
-                    self.clear_dir(path);
+                    self.clear_dir(path)?;
                 }
             }
         }
@@ -1789,42 +1789,83 @@ impl Snapshots {
 
     /// Gitlinks save commit IDs, not the repositories that a directory replacement would erase.
     fn check_restore(&self, changes: &[(String, String)]) -> Result<()> {
-        let check = |directory: &Path| -> Result<()> {
-            if std::fs::symlink_metadata(directory.join(".git")).is_err() {
-                return Ok(());
-            }
-            let path = directory
-                .strip_prefix(&self.workdir)
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|_| directory.display().to_string());
-            err(format!(
+        let check =
+            |directory: &Path| -> Result<()> {
+                match std::fs::symlink_metadata(directory.join(".git")) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => {
+                        return err(format!(
+                    "Cannot check restore paths: [Errno {}] {}: '{}'. No files were changed; \
+                     checkpoints were kept.",
+                    e.raw_os_error().unwrap_or(0), e, directory.display()
+                ))
+                    }
+                }
+                let path = directory
+                    .strip_prefix(&self.workdir)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| directory.display().to_string());
+                err(format!(
                 "Cannot restore files: nested Git repository at {path}. The checkpoint does not \
                  contain its files or history. No files were changed; checkpoints were kept. \
                  Restore other files individually or use Git for this repository."
             ))
-        };
+            };
         let mut checked: HashSet<PathBuf> = HashSet::new();
         for (_, path) in changes {
+            let relative = Path::new(path);
+            let mut components = relative.components().peekable();
+            let mut component_count: usize = 0;
+            while let Some(component) = components.next() {
+                component_count += 1;
+                if !matches!(component, std::path::Component::Normal(_)) {
+                    return err(format!(
+                        "Cannot restore files: invalid relative path '{path}'. No files were changed; checkpoints were kept."
+                    ));
+                }
+            }
+            if component_count == 0 {
+                return err(format!(
+                    "Cannot restore files: invalid relative path '{path}'. No files were changed; checkpoints were kept."
+                ));
+            }
             // A symlinked ancestor below the workdir would send the restore (write, checkout
             // or removal alike) outside it. The workdir itself may be a link; only the
             // components under it are checked.
             let mut ancestor = self.workdir.clone();
-            let mut components = Path::new(path).components().peekable();
-            while let Some(component) = components.next() {
-                if components.peek().is_none() {
-                    break; // the file itself, not an ancestor
-                }
+            let mut components = relative.components();
+            for _ in 0..component_count.saturating_sub(1) {
+                let component = components.next().expect("component count was checked");
                 ancestor.push(component.as_os_str());
-                if crate::osutil::is_link(&ancestor) {
-                    let shown = ancestor
-                        .strip_prefix(&self.workdir)
-                        .map(|p| p.to_string_lossy().replace('\\', "/"))
-                        .unwrap_or_else(|_| ancestor.display().to_string());
-                    return err(format!(
-                        "Cannot restore files: {shown} is a symbolic link, so restoring \
-                         {path} would write outside the working directory. No files were \
-                         changed; checkpoints were kept."
-                    ));
+                match std::fs::symlink_metadata(&ancestor) {
+                    Ok(_info) if crate::osutil::is_link(&ancestor) => {
+                        let shown = ancestor
+                            .strip_prefix(&self.workdir)
+                            .map(|p| p.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_else(|_| ancestor.display().to_string());
+                        return err(format!(
+                            "Cannot restore files: {shown} is a symbolic link, so restoring \
+                             {path} would write outside the working directory. No files were \
+                             changed; checkpoints were kept."
+                        ));
+                    }
+                    Ok(info) if !info.is_dir() => {
+                        return err(format!(
+                            "Cannot restore files: {} is not a directory, so restoring {path} is unsafe. \
+                             No files were changed; checkpoints were kept.",
+                            ancestor.display()
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return err(format!(
+                        "Cannot check restore paths: [Errno {}] {}: '{}'. No files were changed; \
+                         checkpoints were kept.",
+                        e.raw_os_error().unwrap_or(0), e, ancestor.display()
+                    ))
+                    }
                 }
             }
             let target = self.workdir.join(path);
@@ -1839,10 +1880,19 @@ impl Snapshots {
                 parent = dir.parent().map(|p| p.to_path_buf());
                 checked.insert(dir);
             }
-            let is_dir = std::fs::symlink_metadata(&target)
-                .map(|m| m.is_dir())
-                .unwrap_or(false);
-            if is_dir && !crate::osutil::is_link(&target) {
+            let is_dir =
+                match std::fs::symlink_metadata(&target) {
+                    Ok(info) => info.is_dir() && !crate::osutil::is_link(&target),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => {
+                        return err(format!(
+                    "Cannot check restore paths: [Errno {}] {}: '{}'. No files were changed; \
+                     checkpoints were kept.",
+                    e.raw_os_error().unwrap_or(0), e, target.display()
+                ))
+                    }
+                };
+            if is_dir {
                 // Do not follow links: removing a link does not remove the repository it
                 // points to.
                 walk_dirs(&target, &mut |directory| check(directory))?;
@@ -1851,38 +1901,46 @@ impl Snapshots {
         Ok(())
     }
 
-    fn remove(&self, path: &str) {
+    fn remove(&self, path: &str) -> Result<()> {
         let target = self.workdir.join(path);
-        let _ = safepath::remove(&self.workdir, &target);
+        safepath::remove(&self.workdir, &target)
+            .map_err(|e| SnapshotError::Error(e.to_string()))?;
         let mut parent = target.parent().map(|p| p.to_path_buf());
         while let Some(dir) = parent {
-            // Empty-parent cleanup never follows a link: neither the folder itself nor
-            // any folder between it and the workdir may be one.
-            if dir == self.workdir
-                || crate::osutil::is_link(&dir)
-                || !dir.is_dir()
-                || safepath::check_within(&self.workdir, &dir).is_err()
-            {
+            if dir == self.workdir {
                 break;
             }
-            let empty = std::fs::read_dir(&dir)
-                .map(|mut read| read.next().is_none())
-                .unwrap_or(false);
-            if !empty || std::fs::remove_dir(&dir).is_err() {
+            if safepath::remove_empty_dir(&self.workdir, &dir).is_err() {
                 break;
             }
             parent = dir.parent().map(|p| p.to_path_buf());
         }
+        Ok(())
     }
 
-    fn clear_dir(&self, path: &str) {
+    fn clear_dir(&self, path: &str) -> Result<()> {
         let target = self.workdir.join(path);
-        let is_dir = std::fs::symlink_metadata(&target)
-            .map(|m| m.is_dir())
-            .unwrap_or(false);
-        if is_dir {
-            let _ = safepath::remove(&self.workdir, &target);
+        let remove_target = match std::fs::symlink_metadata(&target) {
+            // A final link is removed itself, never followed. Ancestor links have already
+            // been rejected by check_restore.
+            Ok(info) => {
+                crate::osutil::is_link(&target)
+                    || (info.is_dir() && !crate::osutil::is_link(&target))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return err(format!(
+                    "Cannot clear restore path '{}': {}",
+                    target.display(),
+                    e
+                ))
+            }
+        };
+        if remove_target {
+            safepath::remove(&self.workdir, &target)
+                .map_err(|e| SnapshotError::Error(e.to_string()))?;
         }
+        Ok(())
     }
 
     fn restore_inner(
@@ -1910,9 +1968,9 @@ impl Snapshots {
             // send the removal/write outside the workdir (TOCTOU).
             self.check_restore(std::slice::from_ref(&(status.clone(), path.clone())))?;
             if status == "A" {
-                self.remove(path);
+                self.remove(path)?;
             } else {
-                self.clear_dir(path);
+                self.clear_dir(path)?;
                 to_checkout.push(path.clone());
             }
         }
@@ -1980,13 +2038,31 @@ fn walk_dirs<F: FnMut(&Path) -> Result<()>>(top: &Path, visit: &mut F) -> Result
                 dir.display()
             ))
         })?;
-        for item in read.flatten() {
+        for item in read {
+            let item = item.map_err(|e| {
+                SnapshotError::Error(format!(
+                    "Cannot check restore paths: [Errno {}] {}: '{}'. No files were changed; \
+                     checkpoints were kept.",
+                    e.raw_os_error().unwrap_or(0),
+                    e,
+                    dir.display()
+                ))
+            })?;
             let path = item.path();
-            let is_dir = std::fs::symlink_metadata(&path)
-                .map(|m| m.is_dir())
-                .unwrap_or(false);
+            let is_dir =
+                match std::fs::symlink_metadata(&path) {
+                    Ok(info) => info.is_dir() && !crate::osutil::is_link(&path),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => {
+                        return Err(SnapshotError::Error(format!(
+                    "Cannot check restore paths: [Errno {}] {}: '{}'. No files were changed; \
+                     checkpoints were kept.",
+                    e.raw_os_error().unwrap_or(0), e, path.display()
+                )))
+                    }
+                };
             // Junctions are not descended into, as os.walk does not follow them.
-            if is_dir && !crate::osutil::is_link(&path) {
+            if is_dir {
                 stack.push(path);
             }
         }
@@ -3068,6 +3144,20 @@ mod tests {
             "the file outside the workdir was not written"
         );
         assert_eq!(snaps.entries().len(), 1, "the checkpoint is kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_clears_a_final_symlink_without_touching_its_target() {
+        let (root, work, snaps, _env) = setup("final-symlink");
+        let outside = root.join("outside.txt");
+        std::fs::write(&outside, "outside\n").unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("file.txt")).unwrap();
+
+        snaps.clear_dir("file.txt").unwrap();
+
+        assert!(!work.join("file.txt").exists());
+        assert_eq!(std::fs::read_to_string(outside).unwrap(), "outside\n");
     }
 
     #[test]
