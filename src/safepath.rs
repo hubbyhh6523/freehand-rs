@@ -394,45 +394,6 @@ mod platform {
         }
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use crate::safepath::tests::temp_root;
-
-        #[test]
-        fn opened_parent_follows_move_outside_root() {
-            let base = temp_root("moved-parent");
-            let root = base.join("root");
-            let moved = base.join("moved");
-            std::fs::create_dir_all(root.join("parent")).unwrap();
-            let (parent_fd, name) = parent(&root, &root.join("parent/file"), false).unwrap();
-            std::fs::rename(root.join("parent"), &moved).unwrap();
-            std::fs::create_dir(root.join("parent")).unwrap();
-            let mut file =
-                open_file(&parent_fd, &name, libc::O_WRONLY | libc::O_CREAT, 0o600).unwrap();
-            file.write_all(b"through handle").unwrap();
-            assert_eq!(
-                std::fs::read(moved.join("file")).unwrap(),
-                b"through handle"
-            );
-            assert!(!root.join("parent/file").exists());
-            std::fs::remove_dir_all(base).unwrap();
-        }
-
-        #[test]
-        fn final_removal_rejects_already_replaced_directory() {
-            let base = temp_root("replaced-directory");
-            std::fs::create_dir(base.join("target")).unwrap();
-            let (parent_fd, name) = parent(&base, &base.join("target"), false).unwrap();
-            let child = open_dir(&parent_fd, &name).unwrap();
-            std::fs::rename(base.join("target"), base.join("original")).unwrap();
-            std::fs::create_dir(base.join("target")).unwrap();
-            assert!(remove_opened_dir(&parent_fd, &name, &child).is_err());
-            assert!(base.join("target").is_dir());
-            assert!(base.join("original").is_dir());
-            std::fs::remove_dir_all(base).unwrap();
-        }
-    }
     #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
     fn set_errno_zero() {
         unsafe {
@@ -508,6 +469,46 @@ mod platform {
         file.set_len(0)?;
         file.write_all(data)?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::safepath::tests::temp_root;
+
+        #[test]
+        fn opened_parent_follows_move_outside_root() {
+            let base = temp_root("moved-parent");
+            let root = base.join("root");
+            let moved = base.join("moved");
+            std::fs::create_dir_all(root.join("parent")).unwrap();
+            let (parent_fd, name) = parent(&root, &root.join("parent/file"), false).unwrap();
+            std::fs::rename(root.join("parent"), &moved).unwrap();
+            std::fs::create_dir(root.join("parent")).unwrap();
+            let mut file =
+                open_file(&parent_fd, &name, libc::O_WRONLY | libc::O_CREAT, 0o600).unwrap();
+            file.write_all(b"through handle").unwrap();
+            assert_eq!(
+                std::fs::read(moved.join("file")).unwrap(),
+                b"through handle"
+            );
+            assert!(!root.join("parent/file").exists());
+            std::fs::remove_dir_all(base).unwrap();
+        }
+
+        #[test]
+        fn final_removal_rejects_already_replaced_directory() {
+            let base = temp_root("replaced-directory");
+            std::fs::create_dir(base.join("target")).unwrap();
+            let (parent_fd, name) = parent(&base, &base.join("target"), false).unwrap();
+            let child = open_dir(&parent_fd, &name).unwrap();
+            std::fs::rename(base.join("target"), base.join("original")).unwrap();
+            std::fs::create_dir(base.join("target")).unwrap();
+            assert!(remove_opened_dir(&parent_fd, &name, &child).is_err());
+            assert!(base.join("target").is_dir());
+            assert!(base.join("original").is_dir());
+            std::fs::remove_dir_all(base).unwrap();
+        }
     }
 }
 

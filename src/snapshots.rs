@@ -1815,9 +1815,8 @@ impl Snapshots {
         let mut checked: HashSet<PathBuf> = HashSet::new();
         for (_, path) in changes {
             let relative = Path::new(path);
-            let mut components = relative.components().peekable();
             let mut component_count: usize = 0;
-            while let Some(component) = components.next() {
+            for component in relative.components() {
                 component_count += 1;
                 if !matches!(component, std::path::Component::Normal(_)) {
                     return err(format!(
