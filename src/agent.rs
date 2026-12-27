@@ -903,6 +903,32 @@ pub(crate) fn image_part(data: &[u8]) -> Option<Value> {
 
 // ---- transcript helpers ----------------------------------------------------------------------------------------- //
 
+/// Normalize only locally dispatched bash calls; provider schema validation is unchanged.
+fn normalize_tool_arguments(name: Option<&str>, args: &mut Value) {
+    if name != Some("bash") {
+        return;
+    }
+    let Some(args) = args.as_object_mut() else {
+        return;
+    };
+    for (canonical, aliases) in [
+        ("command", &["cmd", "script"][..]),
+        (
+            "timeout_s",
+            &["timeout", "timeoutSeconds", "timeout_seconds"][..],
+        ),
+    ] {
+        if !args.contains_key(canonical) {
+            if let Some(value) = aliases.iter().find_map(|key| args.get(*key)).cloned() {
+                args.insert(canonical.to_string(), value);
+            }
+        }
+        for key in aliases {
+            args.remove(*key);
+        }
+    }
+}
+
 pub fn invalid_arguments(name: Option<&str>, args: &Value) -> Option<String> {
     let name = name.unwrap_or("None");
     let Some(args) = args.as_object() else {
@@ -1214,33 +1240,81 @@ pub fn user_message(parts: Vec<Value>) -> Value {
     json!({"type": "message", "role": "user", "content": parts})
 }
 
+/// Collapse CR progress frames for display only. This is not terminal or ANSI emulation.
+fn collapse_cr_frames(text: &str) -> String {
+    if !text.contains('\r') {
+        return text.to_string();
+    }
+    let normalized = text.replace("\r\n", "\n");
+    normalized
+        .split('\n')
+        .map(|line| line.rsplit('\r').next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn truncate_middle(text: &str, limit: i64, full_path: Option<&str>) -> String {
-    // Count and cut by char_indices; no Vec<char> copy of a multi-MB result.
-    let count = text.bytes().filter(|b| b & 0xC0 != 0x80).count();
+    // Count Unicode scalar values without copying a potentially multi-megabyte text.
+    let count = text.chars().count();
     if limit <= 0 || count as i64 <= limit {
         return text.to_string();
     }
-    let limit = limit as usize;
-    let head = limit / 2;
-    let tail = limit - head;
-    let removed = count - head - tail;
-    let where_ = full_path
-        .map(|p| format!("; full output: {p}"))
-        .unwrap_or_default();
-    let head_end = text.char_indices().nth(head).map_or(text.len(), |(i, _)| i);
-    let tail_start = match tail {
-        0 => text.len(),
-        _ => text
-            .char_indices()
+    let budget = limit as usize;
+    let head_budget = budget / 3;
+    let tail_budget = budget - head_budget;
+    let mut head_end = text
+        .char_indices()
+        .nth(head_budget)
+        .map_or(text.len(), |(i, _)| i);
+    if head_end > 0 && !text[..head_end].ends_with('\n') {
+        if let Some(i) = text[..head_end].rfind('\n') {
+            head_end = i + 1;
+        }
+    }
+    let mut tail_start = if tail_budget == 0 {
+        text.len()
+    } else {
+        text.char_indices()
             .rev()
-            .nth(tail - 1)
-            .map_or(0, |(i, _)| i),
+            .nth(tail_budget - 1)
+            .map_or(0, |(i, _)| i)
     };
+    if tail_start > 0 && !text[..tail_start].ends_with('\n') {
+        if let Some(i) = text[tail_start..].find('\n') {
+            if tail_start + i + 1 < text.len() {
+                tail_start += i + 1;
+            }
+        }
+    }
+    let omitted = &text[head_end..tail_start];
+    let removed = omitted.chars().count();
+    // These are 1-based lines of the input being displayed, not archive lines.
+    // A removed newline belongs to the line it terminates, not the next line.
+    let first_line = text[..head_end].bytes().filter(|&b| b == b'\n').count() + 1;
+    let last_line = first_line
+        + omitted.strip_suffix('\n').unwrap_or(omitted).bytes().filter(|&b| b == b'\n').count();
+    let where_ = full_path
+        .map(|p| format!(
+            "; full output: {p}; file line numbers unavailable (display may differ). Search the full output: \
+             grep -n -- 'PATTERN' <OUTPUT_FILE> or sed -n 'START,ENDp' <OUTPUT_FILE> \
+             (POSIX examples; replace <OUTPUT_FILE> with a shell-quoted path)"
+        ))
+        .unwrap_or_default();
     format!(
-        "{}\n\u{2026}[{removed} chars truncated{where_}]\u{2026}\n{}",
+        "{}\n\u{2026}[{removed} chars truncated{where_}; omitted display lines {first_line}-{last_line} (may include partial lines)]\u{2026}\n{}",
         &text[..head_end],
         &text[tail_start..]
     )
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn bash_timeout_tail(timeout: i64, windows: bool) -> String {
+    let advice = if windows {
+        "After confirming it is safe to retry, increase timeout_s. For long tasks, start a separate job with redirected output and check its log."
+    } else {
+        "After confirming it is safe to retry, increase timeout_s. For long tasks, start a job with nohup ... > LOG 2>&1 & and check the log."
+    };
+    format!("[killed after {timeout}s timeout]\n{advice}")
 }
 
 /// Cap raw bash output at 4 MB (first + last 2 MB) for the model. Slices by
@@ -1732,8 +1806,11 @@ impl Shared {
     /// Stop the running turn from another thread (control.interrupt): cut the model
     /// response, kill the running command.
     pub fn cancel(&self) {
+        // Serialize cancellation with leader reaping and registration. If the
+        // group is still registered, signal it before its leader can be reaped.
+        let active = self.proc_pid.lock().unwrap();
         self.token().cancel();
-        if let Some(pid) = *self.proc_pid.lock().unwrap() {
+        if let Some(pid) = *active {
             kill_group(pid);
         }
     }
@@ -2168,10 +2245,7 @@ impl Agent {
 
     /// Stop the running turn: cut the model response, kill the running command.
     pub fn cancel(&self) {
-        self.shared.token().cancel();
-        if let Some(pid) = *self.shared.proc_pid.lock().unwrap() {
-            kill_group(pid);
-        }
+        self.shared.cancel();
     }
 
     pub fn check_cancel(&self) -> AgentResult<()> {
@@ -2310,6 +2384,241 @@ fn kill_group(pid: i32) {
     // `/T` on Windows kills the child and every process it spawned; killing only
     // cmd.exe can leave the actual command running with the output file held open.
     crate::osutil::kill_tree_pid(pid as u32, false);
+}
+
+// /proc is a moving snapshot, not a process-group membership lock. In particular,
+// SigIgn is only a heuristic and processes can exit, fork, or change groups.
+#[cfg(target_os = "linux")]
+#[derive(Default, Debug)]
+struct ProcIssues {
+    count: usize,
+    first: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl ProcIssues {
+    fn record(&mut self, issue: impl Into<String>) {
+        self.count += 1;
+        if self.first.is_none() {
+            self.first = Some(issue.into());
+        }
+    }
+
+    fn describe(&self) -> Option<String> {
+        self.first.as_ref().map(|first| {
+            if self.count == 1 {
+                first.clone()
+            } else {
+                format!("{first}; {} additional issue(s)", self.count - 1)
+            }
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+struct ProcIdentity {
+    state: char,
+    group: i32,
+    start: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_stat(stat: &str) -> Result<ProcIdentity, &'static str> {
+    // comm is parenthesized and may itself contain spaces and parentheses.
+    let (_, rest) = stat.rsplit_once(')').ok_or("missing stat comm")?;
+    let fields: Vec<_> = rest.split_whitespace().collect();
+    let state = fields.first().ok_or("missing stat state")?;
+    let mut chars = state.chars();
+    let state = chars.next().ok_or("missing stat state")?;
+    if chars.next().is_some() {
+        return Err("invalid stat state");
+    }
+    Ok(ProcIdentity {
+        state,
+        group: fields.get(2).ok_or("missing stat pgrp")?.parse().map_err(|_| "invalid stat pgrp")?,
+        start: fields.get(19).ok_or("missing stat starttime")?.parse().map_err(|_| "invalid stat starttime")?,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_sigint_ignored(status: &str) -> Result<bool, &'static str> {
+    let mask = status.lines().find_map(|line| line.strip_prefix("SigIgn:"))
+        .ok_or("missing SigIgn")?.trim();
+    if mask.is_empty() || !mask.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid SigIgn");
+    }
+    // SIGINT is in the least significant hex digit, even with a wider mask.
+    let low = u8::from_str_radix(&mask[mask.len() - 1..], 16).map_err(|_| "invalid SigIgn")?;
+    Ok(low & (1 << (libc::SIGINT - 1)) != 0)
+}
+
+#[cfg(target_os = "linux")]
+fn proc_identity(root: &Path, pid: i32) -> Result<ProcIdentity, String> {
+    let path = root.join(pid.to_string()).join("stat");
+    let stat = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_proc_stat(&stat).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(target_os = "linux")]
+fn proc_ignores_sigint(root: &Path, pid: i32) -> Result<bool, String> {
+    let path = root.join(pid.to_string()).join("status");
+    let status = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_proc_sigint_ignored(&status).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(target_os = "linux")]
+fn proc_pids(root: &Path, issues: &mut ProcIssues) -> Vec<i32> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) => {
+            issues.record(format!("cannot enumerate {}: {e}", root.display()));
+            return Vec::new();
+        }
+    };
+    let mut pids = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => {
+                if let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()).filter(|pid| *pid > 0) {
+                    pids.push(pid);
+                }
+            }
+            Err(e) => issues.record(format!("error enumerating {}: {e}", root.display())),
+        }
+    }
+    pids
+}
+
+#[cfg(target_os = "linux")]
+fn proc_visibility_issue(mountinfo: &str) -> Option<String> {
+    // hidepid can silently omit entries rather than return a permission error.
+    let proc_mount = mountinfo.lines().filter_map(|line| {
+        let (before, after) = line.split_once(" - ")?;
+        let fields: Vec<_> = before.split_whitespace().collect();
+        let after_fields: Vec<_> = after.split_whitespace().collect();
+        if fields.get(4) == Some(&"/proc") && after_fields.first() == Some(&"proc") {
+            Some((fields.get(5).copied().unwrap_or(""), after_fields.get(2).copied().unwrap_or("")))
+        } else {
+            None
+        }
+    }).last();
+    let Some((mount_options, super_options)) = proc_mount else {
+        return Some("cannot determine /proc mount visibility from mountinfo".into());
+    };
+    for option in mount_options.split(',').chain(super_options.split(',')) {
+        if let Some(value) = option.strip_prefix("hidepid=") {
+            if value != "0" && value != "off" {
+                return Some(format!("/proc uses {option}, which may hide processes"));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn check_proc_visibility(issues: &mut ProcIssues) {
+    match std::fs::read_to_string("/proc/self/mountinfo") {
+        Ok(info) => {
+            if let Some(issue) = proc_visibility_issue(&info) {
+                issues.record(issue);
+            }
+        }
+        Err(e) => issues.record(format!("cannot inspect /proc visibility: {e}")),
+    }
+}
+
+// Keep the unreaped leader to pin the group ID. Identity checks narrow, but do
+// not eliminate, the PID reuse race between the last check and kill(2).
+#[cfg(target_os = "linux")]
+fn kill_timeout_members(pgid: i32, issues: &mut ProcIssues) {
+    let root = Path::new("/proc");
+    for pid in proc_pids(root, issues) {
+        let identity = match proc_identity(root, pid) {
+            Ok(identity) => identity,
+            Err(e) => { issues.record(e); continue; }
+        };
+        if identity.group != pgid || matches!(identity.state, 'Z' | 'X' | 'x') { continue; }
+        match proc_ignores_sigint(root, pid) {
+            Ok(true) => continue,
+            Err(e) => { issues.record(e); continue; }
+            Ok(false) => {}
+        }
+        match (proc_identity(root, pid), proc_ignores_sigint(root, pid)) {
+            (Ok(now), Ok(false)) if now.group == identity.group && now.start == identity.start && !matches!(now.state, 'Z' | 'X' | 'x') => {
+                if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
+                    issues.record(format!("cannot kill process {pid}: {}", std::io::Error::last_os_error()));
+                }
+            }
+            (Ok(_), Ok(_)) => issues.record(format!("process {pid} changed during cleanup")),
+            (Err(e), _) | (_, Err(e)) => issues.record(e),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default, Debug)]
+struct ProcGroupSnapshot {
+    ignored_alive: usize,
+    other_alive: usize,
+    issues: ProcIssues,
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_proc_group(root: &Path, pgid: i32, leader: i32) -> ProcGroupSnapshot {
+    let mut snapshot = ProcGroupSnapshot::default();
+    for pid in proc_pids(root, &mut snapshot.issues) {
+        // The shell is being killed and kept unreaped to reserve the group ID;
+        // it is not a retained background candidate.
+        if pid == leader { continue; }
+        let before = match proc_identity(root, pid) {
+            Ok(identity) => identity,
+            Err(e) => { snapshot.issues.record(e); continue; }
+        };
+        if before.group != pgid || matches!(before.state, 'Z' | 'X' | 'x') { continue; }
+        let ignored = match proc_ignores_sigint(root, pid) {
+            Ok(ignored) => ignored,
+            Err(e) => { snapshot.issues.record(e); continue; }
+        };
+        match proc_identity(root, pid) {
+            Ok(after) if before.group == after.group && before.start == after.start => {
+                if !matches!(after.state, 'Z' | 'X' | 'x') {
+                    if ignored { snapshot.ignored_alive += 1; } else { snapshot.other_alive += 1; }
+                }
+            }
+            Ok(_) => snapshot.issues.record(format!("process {pid} changed during inspection")),
+            Err(e) => snapshot.issues.record(e),
+        }
+    }
+    snapshot
+}
+
+#[cfg(target_os = "linux")]
+fn bash_linux_timeout_tail(timeout: i64, snapshot: Option<&ProcGroupSnapshot>, cleanup: &ProcIssues) -> String {
+    let mut text = format!("[timed out after {timeout}s]\nSIGINT and subsequent cleanup were attempted for the process group. SIGINT-ignoring members may have been retained.");
+    match snapshot {
+        Some(snapshot) => {
+            if snapshot.ignored_alive > 0 {
+                text.push_str(" A live group member ignoring SIGINT was observed; this does not prove it is a background job. It may continue writing to the output file.");
+            } else if snapshot.issues.count == 0 && cleanup.count == 0 {
+                text.push_str(" No live SIGINT-ignoring group members were observed in the accessible /proc snapshot.");
+            } else {
+                text.push_str(" Whether SIGINT-ignoring group members remain alive is unknown.");
+            }
+            if snapshot.other_alive > 0 {
+                text.push_str(" Other live group members were observed after cleanup; their termination is unconfirmed and the output file may still change.");
+            }
+            if let Some(issue) = snapshot.issues.describe() {
+                text.push_str(&format!(" Group inspection was incomplete ({issue}); group status is unknown."));
+            }
+        }
+        None => text.push_str(" Group status is unknown because inspection was not completed."),
+    }
+    if let Some(issue) = cleanup.describe() {
+        text.push_str(&format!(" Cleanup was not fully confirmed ({issue}); group status is unknown, processes may remain and the output file may still change."));
+    }
+    text.push_str(" This is a momentary snapshot; processes may change or leave the group. After confirming it is safe to retry, increase timeout_s. For long tasks, start a job with nohup ... > LOG 2>&1 & and check the log.");
+    text
 }
 
 /// Choose the shell used by the bash tool. Unix keeps `bash -lc`; Windows defaults
@@ -8706,7 +9015,16 @@ impl Agent {
         Some((interval, read, stop_at, budget, cap))
     }
 
+    /// Direct callers receive the same normalization and validation as local dispatch.
     pub async fn tool_bash(&mut self, args: &Map<String, Value>, k: usize) -> AgentResult<String> {
+        let mut normalized = Value::Object(args.clone());
+        normalize_tool_arguments(Some("bash"), &mut normalized);
+        if let Some(error) = invalid_arguments(Some("bash"), &normalized) {
+            return Ok(error);
+        }
+        let args = normalized
+            .as_object()
+            .expect("normalizing an object preserves its type");
         if let Some(gate) = self.tools_gate.clone() {
             while !gate.load(Ordering::SeqCst) {
                 self.check_cancel()?;
@@ -8817,6 +9135,12 @@ impl Agent {
         }
         let deadline = Instant::now() + Duration::from_secs(timeout as u64);
         let mut killed = false;
+        #[cfg(target_os = "linux")]
+        let mut timeout_grace: Option<Instant> = None;
+        #[cfg(target_os = "linux")]
+        let mut timeout_cleanup_issues = ProcIssues::default();
+        #[cfg(target_os = "linux")]
+        let mut timeout_snapshot = None;
         // Anthropic prompt-cache keepalive while the command runs (upstream
         // 31462c9): refreshes run beside this wait loop, owned, so ending,
         // cancelling or timing out the command abandons one immediately
@@ -8827,7 +9151,41 @@ impl Agent {
             Pin<Box<dyn Future<Output = std::result::Result<Value, Option<u16>>> + Send>>;
         let mut refresh: Option<Refresh> = None;
         let rc = loop {
-            match child.try_wait()? {
+            #[cfg(target_os = "linux")]
+            if let Some(until) = timeout_grace {
+                if self.shared.is_cancelled() {
+                    kill_group(pid);
+                    cancel_killed = true;
+                    timeout_grace = None;
+                } else if Instant::now() >= until {
+                    kill_timeout_members(pid, &mut timeout_cleanup_issues);
+                    // The shell must finish even if it ignores SIGINT. Keep it
+                    // unreaped until after inspection to reserve the group ID.
+                    if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
+                        timeout_cleanup_issues.record(format!("cannot kill shell {pid}: {}", std::io::Error::last_os_error()));
+                    }
+                    check_proc_visibility(&mut timeout_cleanup_issues);
+                    timeout_snapshot = Some(inspect_proc_group(Path::new("/proc"), pid, pid));
+                    timeout_grace = None;
+                } else {
+                    // Do not reap the leader until the grace period ends: its PID
+                    // reserves the group ID, including if it has already exited.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                }
+            }
+            // Keep cancellation from signalling a recycled process-group ID after
+            // try_wait reaps the leader. The canceller holds this same lock while
+            // signalling the group.
+            let status = {
+                let mut active = self.shared.proc_pid.lock().unwrap();
+                let status = child.try_wait();
+                if !matches!(&status, Ok(None)) {
+                    *active = None;
+                }
+                status?
+            };
+            match status {
                 Some(status) => {
                     if refresh.take().is_some() {
                         self.last_wire = None;
@@ -8836,14 +9194,20 @@ impl Agent {
                 }
                 None => {
                     let now = Instant::now();
-                    if now >= deadline {
+                    if now >= deadline && !killed {
                         if refresh.take().is_some() {
                             self.last_wire = None;
                         }
                         killed = true;
+                        #[cfg(target_os = "linux")]
+                        {
+                            if unsafe { libc::killpg(pid, libc::SIGINT) } != 0 {
+                                timeout_cleanup_issues.record(format!("cannot send SIGINT to process group {pid}: {}", std::io::Error::last_os_error()));
+                            }
+                            timeout_grace = Some(Instant::now() + Duration::from_secs(2));
+                        }
+                        #[cfg(not(target_os = "linux"))]
                         kill_group(pid);
-                        let status = child.wait()?;
-                        break status.code().unwrap_or(-signal_of(&status));
                     }
                     if self.shared.is_cancelled() && !cancel_killed {
                         if refresh.take().is_some() {
@@ -8852,7 +9216,7 @@ impl Agent {
                         kill_group(pid);
                         cancel_killed = true;
                     }
-                    if refresh.is_none() && !cancel_killed {
+                    if refresh.is_none() && !cancel_killed && !killed {
                         if let Some((interval, read, stop_at, budget, cap)) = ka_plan {
                             let due = self
                                 .cache_t0
@@ -8919,7 +9283,6 @@ impl Agent {
                 }
             }
         };
-        *self.shared.proc_pid.lock().unwrap() = None;
         drop(file);
         self.check_cancel()?; // cancel() killed it: the turn ends, output is not shown
         let dur = t1.elapsed().as_secs_f64();
@@ -8950,8 +9313,6 @@ impl Agent {
             .unwrap_or(40000);
         let mut text = text;
         let mode = judge::mode_for(self.cfg.get("judge"), judge::TEST_LOG);
-        // Judge the text exactly as archived in log/outputs (which keeps the `$ cmd` header),
-        // so back-references like "lines 3-12 of the full output" match the file line numbers.
         if let Some((decision, extra)) = self
             .prepare_test_log(
                 mode,
@@ -8987,17 +9348,23 @@ impl Agent {
         }
         // The header is the command echo, not tool output; strip it after judging.
         let text = text.strip_prefix(&prefix).unwrap_or(&text).to_string();
+        let text = collapse_cr_frames(&text);
         let shown = truncate_middle(&text, limit, Some(&outfile.to_string_lossy()));
         let tail = if killed {
-            format!("[killed after {timeout}s timeout]")
+            #[cfg(target_os = "linux")]
+            { bash_linux_timeout_tail(timeout, timeout_snapshot.as_ref(), &timeout_cleanup_issues) }
+            #[cfg(not(target_os = "linux"))]
+            { bash_timeout_tail(timeout, cfg!(windows)) }
         } else {
             format!("[exit {rc}, {dur:.1}s]")
         };
         self.gate.note_bash(&cmd, killed);
-        Ok(if shown.trim().is_empty() {
+        Ok(if shown.is_empty() {
             tail
+        } else if shown.ends_with('\n') {
+            format!("{shown}{tail}")
         } else {
-            format!("{}\n{tail}", shown.trim_end_matches('\n'))
+            format!("{shown}\n{tail}")
         })
     }
 
@@ -9865,7 +10232,7 @@ impl Agent {
                 let k = index + 1;
                 self.check_cancel()?;
                 let name = call.get("name").and_then(Value::as_str).map(str::to_string);
-                let (args, mut result) = match call.get("arguments") {
+                let (mut args, mut result) = match call.get("arguments") {
                     Some(Value::String(s)) if !s.is_empty() => {
                         match serde_json::from_str::<Value>(s) {
                             Ok(args) => (args, None),
@@ -9881,6 +10248,7 @@ impl Agent {
                     Some(Value::Object(_)) => (call["arguments"].clone(), None),
                     _ => (json!({}), None),
                 };
+                normalize_tool_arguments(name.as_deref(), &mut args);
                 if result.is_none() {
                     result = call
                         .get("invalid")
@@ -10886,13 +11254,136 @@ mod tests {
     }
 
     #[test]
+    fn p1_cr_display_frames_preserve_lfs_and_unicode() {
+        for (input, expected) in [
+            ("", ""), ("plain\n", "plain\n"), ("a\r\nb\r\n", "a\nb\n"),
+            ("old\rnew", "new"), ("a\r", ""), ("a\r\rb\r\n", "b\n"),
+            ("一\r二\n三\r", "二\n"), ("\x1b[31mred\r\x1b[0m終", "\x1b[0m終"),
+            ("a\r\r\n\n", "\n\n"),
+        ] {
+            assert_eq!(collapse_cr_frames(input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn p1_truncate_boundaries_scalars_and_path_are_honest() {
+        assert_eq!(truncate_middle("中文\n", 0, None), "中文\n");
+        assert_eq!(truncate_middle("中文\n", -1, None), "中文\n");
+        assert_eq!(truncate_middle("中文\n", 3, None), "中文\n");
+        let tiny = truncate_middle("甲乙丙丁", 1, None);
+        assert!(tiny.contains("3 chars truncated") && tiny.ends_with('丁'), "{tiny}");
+        let single = truncate_middle("甲乙丙丁戊己庚辛壬癸", 6, None);
+        assert!(single.starts_with("甲乙\n") && single.ends_with("庚辛壬癸"), "{single}");
+        assert!(single.contains("4 chars truncated"), "{single}");
+        let lines = truncate_middle("aa\nbb\ncc\ndd\nee\nff\n", 12, Some("/tmp/a 'quoted'"));
+        assert!(lines.starts_with("aa\n\n"), "{lines}");
+        assert!(lines.ends_with("ee\nff\n"), "{lines}");
+        assert!(lines.contains("9 chars truncated; full output: /tmp/a 'quoted'"), "{lines}");
+        assert!(lines.contains("omitted display lines 2-4"), "{lines}");
+        assert!(lines.contains("file line numbers unavailable"));
+        assert!(lines.contains("grep -n") && lines.contains("sed -n"));
+        assert!(lines.contains("<OUTPUT_FILE>") && lines.contains("shell-quoted path"));
+    }
+
+    #[test]
+    fn truncate_middle_reports_omitted_display_lines() {
+        let cases = [
+            ("aa\nbb\ncc\ndd\nee\nff\n", 12, "2-4"),
+            ("甲乙丙丁戊己庚辛壬癸", 6, "1-1"),
+            ("a\nb\nc\nd", 1, "1-3"),
+            ("a\r\nb\r\nc\r\nd\r\n", 6, "1-3"),
+            ("\n\n\n\n", 1, "1-3"),
+        ];
+        for (text, limit, lines) in cases {
+            let shown = truncate_middle(text, limit, None);
+            assert!(shown.contains(&format!("omitted display lines {lines} (may include partial lines)")), "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn p1_truncation_does_not_claim_file_lines_for_capped_or_changed_logs() {
+        use std::io::Write as _;
+        let dir = temp_dir("p1-capped");
+        let path = dir.join("out 'file'.txt");
+        let header = "$ printf foo\nprintf bar\n";
+        let content = format!("{header}{}\nlast line\n", "x".repeat(4_000_010));
+        std::fs::write(&path, content.as_bytes()).unwrap();
+        let capped = read_bash_output_capped(&path);
+        assert!(String::from_utf8_lossy(&capped).contains("bytes omitted here"));
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"appended\n").unwrap();
+        let shown = truncate_middle(&String::from_utf8_lossy(&capped), 90, Some(&path.to_string_lossy()));
+        assert!(shown.contains("omitted display lines "), "{shown}");
+        assert!(shown.contains("file line numbers unavailable"), "{shown}");
+        assert!(shown.contains("<OUTPUT_FILE>"));
+        assert!(!shown.contains("file lines "));
+        assert!(std::fs::read_to_string(&path).unwrap().ends_with("appended\n"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn p1_bash_alias_normalization_and_validation() {
+        for key in ["cmd", "script"] {
+            let mut args = json!({(key): "echo ok", "extra": 3});
+            normalize_tool_arguments(Some("bash"), &mut args);
+            assert_eq!(args, json!({"command": "echo ok", "extra": 3}));
+            assert_eq!(invalid_arguments(Some("bash"), &args), None);
+        }
+        for key in ["timeout", "timeoutSeconds", "timeout_seconds"] {
+            let mut args = json!({"command": "echo ok", (key): "3"});
+            normalize_tool_arguments(Some("bash"), &mut args);
+            assert_eq!(args, json!({"command": "echo ok", "timeout_s": "3"}));
+        }
+        let mut conflicts = json!({"cmd": "one", "script": "two", "timeout": 1,
+                                   "timeoutSeconds": 2, "timeout_seconds": 3});
+        normalize_tool_arguments(Some("bash"), &mut conflicts);
+        assert_eq!(conflicts, json!({"command": "one", "timeout_s": 1}));
+        for canonical in [Value::Null, json!(false), json!("canonical")] {
+            let mut args = json!({"command": canonical, "cmd": "ignored", "timeout_s": null, "timeout": 5});
+            normalize_tool_arguments(Some("bash"), &mut args);
+            assert_eq!(args["command"], canonical);
+            assert_eq!(args["timeout_s"], Value::Null);
+            assert!(args.get("cmd").is_none() && args.get("timeout").is_none());
+            if !canonical.is_string() { assert!(invalid_arguments(Some("bash"), &args).is_some()); }
+        }
+        let mut other = json!({"cmd": "unchanged", "timeout": 2});
+        let original = other.clone();
+        normalize_tool_arguments(Some("spawn_subagent"), &mut other);
+        assert_eq!(other, original);
+        let mut not_object = json!([1]);
+        normalize_tool_arguments(Some("bash"), &mut not_object);
+        assert!(invalid_arguments(Some("bash"), &not_object).unwrap().contains("JSON object"));
+        for invalid in [json!([]), json!("no"), json!(true)] {
+            let mut args = json!({"command": "echo ignored", "timeout": invalid});
+            normalize_tool_arguments(Some("bash"), &mut args);
+            assert!(invalid_arguments(Some("bash"), &args).unwrap().contains("timeout_s"));
+        }
+        let specs = tool_specs_for("user", false, true);
+        let schema = &specs[0]["parameters"];
+        assert_eq!(schema["additionalProperties"], false);
+        assert!(schema["properties"].get("cmd").is_none());
+        assert!(schema["properties"].get("timeout").is_none());
+    }
+
+    #[test]
+    fn p1_timeout_advice_is_platform_specific() {
+        let unix = bash_timeout_tail(12, false);
+        assert!(unix.starts_with("[killed after 12s timeout]\n"));
+        assert!(unix.contains("safe to retry") && unix.contains("timeout_s"));
+        assert!(unix.contains("nohup ... > LOG 2>&1 &"));
+        let windows = bash_timeout_tail(12, true);
+        assert!(windows.starts_with("[killed after 12s timeout]\n"));
+        assert!(windows.contains("safe to retry") && windows.contains("log"));
+        assert!(!windows.contains("nohup"));
+    }
+
+    #[test]
     fn truncate_middle_keeps_head_and_tail() {
         let s = truncate_middle(
             &("a".repeat(100) + &"b".repeat(100)),
             50,
             Some("/x/out.txt"),
         );
-        assert!(s.starts_with(&"a".repeat(25)) && s.ends_with(&"b".repeat(25)));
+        assert!(s.starts_with(&"a".repeat(16)) && s.ends_with(&"b".repeat(34)));
         assert!(s.contains("150 chars truncated; full output: /x/out.txt"));
         assert_eq!(truncate_middle("short", 50, None), "short");
     }
@@ -11080,21 +11571,155 @@ mod tests {
         assert_eq!(meta(&h)["cost_usd"], 0.0);
     }
 
+    #[cfg(target_os = "linux")]
+    fn fixture_proc_stat(pid: i32, name: &str, state: char, group: i32, start: u64) -> String {
+        // Fields after pgrp: session through itrealvalue (fields 6..21).
+        format!("{pid} ({name}) {state} 1 {group} {} {start}", vec!["0"; 16].join(" "))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fixture_proc_member(root: &Path, pid: i32, state: char, group: i32, sigign: Option<&str>) {
+        let dir = root.join(pid.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("stat"), fixture_proc_stat(pid, "name ) ( with spaces", state, group, 123)).unwrap();
+        if let Some(sigign) = sigign {
+            std::fs::write(dir.join("status"), format!("Name: test\nSigIgn:\t{sigign}\n")).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_parsing_handles_comm_and_sigign_masks() {
+        let stat = fixture_proc_stat(12, "weird ) name (has spaces)", 'S', 42, 999);
+        assert_eq!(parse_proc_stat(&stat), Ok(ProcIdentity { state: 'S', group: 42, start: 999 }));
+        assert!(parse_proc_stat("12 (bad) S 1").is_err());
+        assert!(parse_proc_stat("broken").is_err());
+        assert_eq!(parse_proc_sigint_ignored("SigIgn:\t0000000000000002\n"), Ok(true));
+        assert_eq!(parse_proc_sigint_ignored("SigIgn:\t10000000000000000\n"), Ok(false));
+        assert!(parse_proc_sigint_ignored("SigIgn: 02zz\n").is_err());
+        assert!(parse_proc_sigint_ignored("Name: test\n").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_snapshot_excludes_zombies_other_groups_and_leader() {
+        let root = temp_dir("proc-snapshot");
+        fixture_proc_member(&root, 40, 'S', 40, Some("2")); // shell
+        fixture_proc_member(&root, 41, 'S', 40, Some("0002"));
+        fixture_proc_member(&root, 42, 'Z', 40, None); // zombie, no status needed
+        fixture_proc_member(&root, 43, 'X', 40, None);
+        fixture_proc_member(&root, 44, 'S', 99, None);
+        fixture_proc_member(&root, 45, 'R', 40, Some("0"));
+        let snapshot = inspect_proc_group(&root, 40, 40);
+        assert_eq!(snapshot.ignored_alive, 1);
+        assert_eq!(snapshot.other_alive, 1);
+        assert_eq!(snapshot.issues.count, 0);
+        let text = bash_linux_timeout_tail(1, Some(&snapshot), &ProcIssues::default());
+        assert!(text.contains("A live group member ignoring SIGINT was observed"));
+        assert!(text.contains("Other live group members were observed"));
+        // An observed survivor does not make an incomplete enumeration complete.
+        fixture_proc_member(&root, 46, 'S', 40, None);
+        let incomplete = inspect_proc_group(&root, 40, 40);
+        let text = bash_linux_timeout_tail(1, Some(&incomplete), &ProcIssues::default());
+        assert!(text.contains("A live group member ignoring SIGINT was observed"), "{text}");
+        assert!(text.contains("inspection was incomplete") && text.contains("unknown"), "{text}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_snapshot_reports_missing_malformed_and_unreadable_entries() {
+        let root = temp_dir("proc-incomplete");
+        fixture_proc_member(&root, 10, 'S', 10, None); // missing status
+        fixture_proc_member(&root, 11, 'S', 10, Some("not-hex"));
+        std::fs::create_dir(root.join("12")).unwrap();
+        std::fs::create_dir(root.join("12/stat")).unwrap(); // read error even as root
+        std::fs::create_dir(root.join("13")).unwrap(); // missing stat
+        std::fs::create_dir(root.join("14")).unwrap();
+        std::fs::write(root.join("14/stat"), "malformed").unwrap();
+        let snapshot = inspect_proc_group(&root, 10, 999);
+        assert_eq!(snapshot.ignored_alive, 0);
+        assert_eq!(snapshot.issues.count, 5, "{snapshot:?}");
+        let text = bash_linux_timeout_tail(1, Some(&snapshot), &ProcIssues::default());
+        assert!(text.contains("unknown") && text.contains("inspection was incomplete"), "{text}");
+        assert!(!text.contains("No live SIGINT-ignoring group members"), "{text}");
+        std::fs::remove_dir_all(&root).unwrap();
+        let missing = inspect_proc_group(&root, 10, 999);
+        let text = bash_linux_timeout_tail(1, Some(&missing), &ProcIssues::default());
+        assert!(text.contains("cannot enumerate") && text.contains("unknown"), "{text}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_snapshot_reports_no_members_and_visibility_restrictions() {
+        let root = temp_dir("proc-empty");
+        fixture_proc_member(&root, 10, 'Z', 10, Some("2"));
+        let snapshot = inspect_proc_group(&root, 10, 999);
+        let text = bash_linux_timeout_tail(1, Some(&snapshot), &ProcIssues::default());
+        assert!(text.contains("No live SIGINT-ignoring group members were observed"), "{text}");
+        assert!(!text.contains("A live group member"), "{text}");
+        let mut cleanup = ProcIssues::default();
+        cleanup.record("cannot enumerate /proc: denied");
+        let text = bash_linux_timeout_tail(1, Some(&snapshot), &cleanup);
+        assert!(text.contains("unknown") && text.contains("cannot enumerate"), "{text}");
+        assert!(!text.contains("No live SIGINT-ignoring group members"), "{text}");
+        assert!(bash_linux_timeout_tail(1, None, &ProcIssues::default()).contains("unknown"));
+        assert_eq!(proc_visibility_issue("1 0 0:1 / /proc rw - proc proc rw,hidepid=0\n"), None);
+        assert!(proc_visibility_issue("1 0 0:1 / /proc rw - proc proc rw,hidepid=2\n").unwrap().contains("hidepid"));
+        assert!(proc_visibility_issue("missing").is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn test_process_is_running(pid: i32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => {
+                let (_, rest) = stat.rsplit_once(')').expect("invalid /proc stat");
+                !matches!(rest.split_whitespace().next(), Some("Z" | "X"))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => panic!("cannot inspect process {pid}: {err}"),
+        }
+    }
+
     #[tokio::test]
     async fn bash_timeout_kills_the_process_group() {
         let (h, work) = session("timeout", json!({}));
         let mut agent = agent_at(&h);
         agent.start().unwrap();
-        let args = obj(json!({"command": "sleep 30 & echo $! > pid.txt; wait",
+        #[cfg(target_os = "linux")]
+        let command = "python3 -c 'import os,signal,time; signal.signal(signal.SIGINT, signal.SIG_DFL); open(\"pid.txt\",\"w\").write(str(os.getpid())); time.sleep(30)' & wait";
+        #[cfg(not(target_os = "linux"))]
+        let command = "sleep 30 & echo $! > pid.txt; wait";
+        let args = obj(json!({"command": command,
                               "timeout_s": 1, "description": "sleep"}));
         let out = agent.tool_bash(&args, 1).await.unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            assert!(out.contains("[timed out after 1s]"), "{out}");
+            assert!(!out.contains("A live group member ignoring SIGINT was observed"), "{out}");
+            assert!(out.contains("No live SIGINT-ignoring group members were observed") || out.contains("unknown"), "{out}");
+        }
+        #[cfg(not(target_os = "linux"))]
         assert!(out.contains("[killed after 1s timeout]"), "{out}");
+        assert!(agent.shared.proc_pid.lock().unwrap().is_none());
         let pid: i32 = std::fs::read_to_string(work.join("pid.txt"))
             .unwrap()
             .trim()
             .parse()
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        #[cfg(target_os = "linux")]
+        let alive = {
+            // kill -0 also succeeds for zombies awaiting their new parent's reap.
+            let mut running = false;
+            for _ in 0..40 {
+                running = test_process_is_running(pid);
+                if !running { break; }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            running
+        };
+        #[cfg(not(target_os = "linux"))]
         let alive = std::process::Command::new("kill")
             .args(["-0", &pid.to_string()])
             .stderr(std::process::Stdio::null())
@@ -11104,7 +11729,238 @@ mod tests {
         assert!(!alive, "sleep process {pid} survived the timeout kill");
         // The full output is on disk with the command header.
         let saved = std::fs::read_to_string(agent.out_path(1)).unwrap();
-        assert!(saved.starts_with("$ sleep 30"));
+        assert!(saved.starts_with(&format!("$ {command}")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bash_timeout_interrupts_group_and_preserves_sigint_ignored_background() {
+        let (h, work) = session("timeout-sigint-linux", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        // Both children acknowledge readiness; the handled child records SIGINT
+        // but deliberately remains alive until the grace-period cleanup.
+        let cmd = r#"python3 -c 'import os,signal,time; signal.signal(signal.SIGINT, signal.SIG_IGN); open("ignored.pid","w").write(str(os.getpid())); time.sleep(30)' &
+python3 -c 'import os,signal,time; signal.signal(signal.SIGINT, lambda *_: open("interrupt", "w").write("yes")); open("handled.pid","w").write(str(os.getpid())); time.sleep(30)' &
+while [ ! -s ignored.pid ] || [ ! -s handled.pid ]; do sleep 0.01; done
+wait"#;
+        let start = Instant::now();
+        let result = agent.tool_bash(&obj(json!({"command": cmd, "timeout_s": 1, "description": "wait"})), 1).await;
+        let elapsed = start.elapsed();
+        let ignored: i32 = std::fs::read_to_string(work.join("ignored.pid")).unwrap().parse().unwrap();
+        let handled: i32 = std::fs::read_to_string(work.join("handled.pid")).unwrap().parse().unwrap();
+        let ignored_alive = test_process_is_running(ignored);
+        let mut handled_alive = true;
+        for _ in 0..40 {
+            handled_alive = test_process_is_running(handled);
+            if !handled_alive { break; }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        // Clean up the intentionally retained child before asserting.
+        unsafe { libc::kill(ignored, libc::SIGKILL); libc::kill(handled, libc::SIGKILL); }
+        let out = result.unwrap();
+        assert!(out.contains("[timed out after 1s]"), "{out}");
+        assert!(out.contains("A live group member ignoring SIGINT was observed"), "{out}");
+        assert!(out.contains("does not prove it is a background job"), "{out}");
+        assert!(out.contains("output file"), "{out}");
+        assert!(elapsed >= Duration::from_millis(2900), "grace period too short: {elapsed:?}");
+        assert!(work.join("interrupt").exists(), "handled child did not receive SIGINT");
+        assert!(ignored_alive, "SIGINT-ignored background child was killed");
+        assert!(!handled_alive, "SIGINT-handling child survived cleanup");
+        assert!(agent.shared.proc_pid.lock().unwrap().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bash_cancel_during_timeout_grace_kills_ignored_background() {
+        let (h, work) = session("cancel-timeout-grace-linux", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let shared = agent.shared.clone();
+        let child_work = work.clone();
+        let cancel = tokio::spawn(async move {
+            for _ in 0..500 {
+                if child_work.join("interrupt").exists() {
+                    shared.cancel();
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            shared.cancel();
+            false
+        });
+        let cmd = r#"python3 -c 'import os,signal,time; signal.signal(signal.SIGINT, signal.SIG_IGN); open("ignored.pid","w").write(str(os.getpid())); time.sleep(30)' &
+python3 -c 'import os,signal,time; signal.signal(signal.SIGINT, lambda *_: open("interrupt", "w").write("yes")); open("ready","w").write("yes"); time.sleep(30)' &
+while [ ! -s ignored.pid ] || [ ! -s ready ]; do sleep 0.01; done
+wait"#;
+        let result = agent.tool_bash(&obj(json!({"command": cmd, "timeout_s": 1, "description": "wait"})), 1).await;
+        let ready = cancel.await.unwrap();
+        let pid: i32 = std::fs::read_to_string(work.join("ignored.pid")).unwrap().parse().unwrap();
+        let mut alive = true;
+        for _ in 0..40 {
+            alive = test_process_is_running(pid);
+            if !alive { break; }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if alive { unsafe { libc::kill(pid, libc::SIGKILL); } }
+        assert!(ready, "timeout SIGINT was not observed");
+        assert!(matches!(result, Err(AgentError::Cancelled)));
+        assert!(!alive, "ignored background survived cancellation");
+        assert!(agent.shared.proc_pid.lock().unwrap().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bash_cancel_kills_current_group_and_clears_registration() {
+        let (h, work) = session("cancel-group-linux", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let shared = agent.shared.clone();
+        let child_work = work.clone();
+        let cancel = tokio::spawn(async move {
+            let mut ready = false;
+            for _ in 0..500 {
+                if child_work.join("bg.pid").exists() && child_work.join("fg.pid").exists() {
+                    ready = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            shared.cancel();
+            ready
+        });
+        let cmd = "sleep 30 & echo $! > bg.pid; sleep 30 & echo $! > fg.pid; wait";
+        let result = agent.tool_bash(&obj(json!({"command": cmd, "timeout_s": 10, "description": "wait"})), 1).await;
+        assert!(cancel.await.unwrap(), "command did not become ready");
+        assert!(matches!(result, Err(AgentError::Cancelled)));
+        assert!(agent.shared.proc_pid.lock().unwrap().is_none());
+        for name in ["bg.pid", "fg.pid"] {
+            let pid: i32 = std::fs::read_to_string(work.join(name)).unwrap().trim().parse().unwrap();
+            let mut running = true;
+            for _ in 0..40 {
+                running = test_process_is_running(pid);
+                if !running { break; }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(!running, "group member {pid} survived cancellation");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_output_repeating_command_header_is_not_stripped_twice() {
+        let (h, work) = session("bash-header-output", json!({"judge": {"modes": {judge::TEST_LOG: "off"}}}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let cmd = "cat header.txt";
+        std::fs::write(work.join("header.txt"), format!("$ {cmd}\nactual output\n")).unwrap();
+        let result = agent.tool_bash(&obj(json!({"command": cmd, "description": "read"})), 1).await.unwrap();
+        assert!(result.starts_with("$ cat header.txt\nactual output\n"), "{result}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_normal_exit_clears_process_registration() {
+        let (h, _) = session("bash-normal-reap", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let result = agent.tool_bash(&obj(json!({"command": "exit 0", "description": "exit"})), 1).await.unwrap();
+        assert!(result.contains("[exit 0"), "{result}");
+        assert!(agent.shared.proc_pid.lock().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn p1_cr_display_does_not_change_archive_or_judge_input() {
+        let command = "npm() { :; }; printf 'Tests: 2 passed, 2 total\\n'; i=0; while [ $i -lt 40 ]; do i=$((i+1)); printf 'old\\rProgress: %s%%\\n' \"$i\"; done; printf 'first\\r最後\\r\\n\\n'; npm test";
+        let expected_body = format!("Tests: 2 passed, 2 total\n{}first\r最後\r\n\n",
+            (1..=40).map(|i| format!("old\rProgress: {i}%\n")).collect::<String>());
+        for mode in ["off", "shadow", "active"] {
+            let (h, _) = session("p1-cr-judge", json!({"shell": "bash", "tool_output_max_chars": 100000,
+                "judge": {"modes": {judge::TEST_LOG: mode}}}));
+            let mut agent = agent_at(&h);
+            agent.start().unwrap();
+            let output = agent.tool_bash(&obj(json!({"command": command, "description": "test"})), 1).await.unwrap();
+            let saved = std::fs::read(agent.out_path(1)).unwrap();
+            let raw = format!("$ {command}\n{expected_body}");
+            assert_eq!(saved, raw.as_bytes(), "{mode}");
+            assert!(!output.contains('\r'), "{output:?}");
+            assert!(output.contains("最後\n\n[exit"), "{mode}: {output:?}");
+            if mode == "off" {
+                assert!(judge_records(&h).is_empty());
+            } else {
+                let record = judge_records(&h).into_iter().find(|r| r["decision"] == "tool.admission.test-log").unwrap();
+                assert_eq!(record["original_chars"], raw.chars().count());
+                let plan = testlog::plan_with_extra(command, &raw, &agent.out_path(1).to_string_lossy(),
+                    &turngate::last_user_message(&agent.items), "test", &Default::default());
+                let expected = judge::test_log_plan(
+                    if mode == "active" { judge::Mode::Active } else { judge::Mode::Shadow }, plan).unwrap();
+                assert_eq!(record["outcome"], expected.outcome);
+                assert_eq!(record["folded_chars"], expected.plan.folded_chars);
+                if expected.applied { assert!(output.contains("[test-log:"), "{output}"); }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn p1_aliases_use_real_dispatch_and_direct_entry_validation() {
+        let (h, work) = session("p1-dispatch", json!({"shell": "bash"}));
+        let mut agent = agent_at(&h);
+        let events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let observed = events.clone();
+        agent.set_observer(Some(Box::new(move |kind, data| {
+            observed.lock().unwrap().push((kind.to_string(), data.clone()));
+        })));
+        let calls = vec![
+            ("cmd", json!({"cmd":"printf cmd > cmd.txt", "timeout":5}), true),
+            ("script", json!({"script":"printf script > script.txt", "timeoutSeconds":5}), true),
+            ("third", json!({"cmd":"printf third > third.txt", "timeout_seconds":"5"}), true),
+            ("priority", json!({"command":"printf yes > priority.txt", "cmd":"printf no > wrong.txt", "timeout_s":5, "timeout":0}), true),
+            ("multi", json!({"cmd":"printf first > multi.txt", "script":"printf second > wrong.txt", "timeout":5, "timeoutSeconds":0}), true),
+            ("null", json!({"command":null, "cmd":"touch wrong.txt"}), false),
+            ("invalid", json!({"command":true, "cmd":"touch wrong.txt"}), false),
+            ("badtimeout", json!({"cmd":"touch wrong.txt", "timeout":"bad"}), false),
+            ("range", json!({"cmd":"touch wrong.txt", "timeout":0}), false),
+            ("nonobject", json!([1]), false),
+        ];
+        let output: Vec<Value> = calls.iter().map(|(id, args, _)| json!({
+            "type":"function_call", "id":format!("f-{id}"), "call_id":id,
+            "name":"bash", "arguments":args.to_string()
+        })).collect();
+        let response = json!({"status":"completed", "model":"fake", "usage":usage(), "output":output});
+        scripted(&mut agent, vec![Ok(response), Ok(say("done"))]);
+        assert_eq!(agent.run().await.unwrap(), 0);
+        for (id, _, ok) in calls {
+            let result = agent.items.iter().find(|item| item["type"] == "function_call_output" && item["call_id"] == id).unwrap();
+            let text = result["output"].as_str().unwrap();
+            if ok { assert!(text.contains("[exit 0"), "{id}: {text}"); }
+            else { assert!(text.contains("not run") || text.contains("nothing was run"), "{id}: {text}"); }
+        }
+        for name in ["cmd", "script", "third", "priority", "multi"] { assert!(work.join(format!("{name}.txt")).exists()); }
+        assert_eq!(std::fs::read_to_string(work.join("multi.txt")).unwrap(), "first");
+        assert!(!work.join("wrong.txt").exists());
+        let journal = std::fs::read_to_string(h.join("log/journal.jsonl")).unwrap();
+        let entries: Vec<Value> = journal.lines().filter_map(|s| serde_json::from_str(s).ok()).collect();
+        let args: Vec<Value> = entries.iter().filter(|v| v["kind"] == "tool_call")
+            .filter_map(|v| v["args"].as_str()).filter_map(|s| serde_json::from_str(s).ok()).collect();
+        assert!(args.iter().any(|v| v["command"] == "printf cmd > cmd.txt" && v["timeout_s"] == 5 && v.get("cmd").is_none()), "{journal}");
+        let events = events.lock().unwrap();
+        for kind in ["tool_start", "tool_end"] {
+            assert!(events.iter().any(|(event, data)| event == kind && data["args"]["command"] == "printf cmd > cmd.txt"
+                && data["args"]["timeout_s"] == 5 && data["args"].get("cmd").is_none()), "{kind}");
+        }
+        drop(events);
+        for args in [json!({"cmd":"touch wrong.txt", "timeout":"bad"}),
+                     json!({"cmd":"touch wrong.txt", "timeout":0}),
+                     json!({"command":null, "cmd":"touch wrong.txt"})] {
+            let invalid = agent.tool_bash(&obj(args), 30).await.unwrap();
+            assert!(invalid.contains("not run") || invalid.contains("nothing was run"), "{invalid}");
+            assert!(!work.join("wrong.txt").exists());
+        }
+        let direct = agent.tool_bash(&obj(json!({"script":"printf direct > direct.txt", "timeout_seconds":5})), 31).await.unwrap();
+        assert!(direct.contains("[exit 0"), "{direct}");
+        assert!(work.join("direct.txt").exists());
     }
 
     #[tokio::test]
@@ -11116,6 +11972,7 @@ mod tests {
                               "description": "print"}));
         let out = agent.tool_bash(&args, 1).await.unwrap();
         assert!(out.contains("chars truncated; full output:"), "{out}");
+        assert!(out.contains("omitted display lines "), "{out}");
         assert!(out.contains("[exit 0"), "{out}");
         let saved = std::fs::read_to_string(agent.out_path(1)).unwrap();
         assert!(saved.contains(&"x".repeat(500)));
