@@ -11,7 +11,7 @@
 | 入口/展示适配 | `main.rs`、`cli.rs`、`server.rs`、`ui.rs`、`tui.rs`、`src/web/app.js`、Electron 壳 | 命令/请求/输入采集、协议错误映射、DOM/终端展示 | 在展示模块中实现共享业务服务 |
 | 用例/状态编排 | `control.rs`、`agent.rs`、`workbench.rs`、`model_catalog.rs`、`workbench_host.rs` | 会话操作、执行生命周期、模型目录缓存及刷新、工作台宿主端口 | 让业务服务依赖具体页面或入口 |
 | 共享基础能力 | `repo_ops.rs`、`osutil.rs` | 仓库/命令执行、路径与 worktree 授权、系统平台能力 | 依赖入口、工作台、控制器或 gitflow |
-| 规则/值转换 | `present.rs`、`src/web/draft-rules.js`、`src/web/session-lifecycle.js` 等 | 模型标识/展示值转换、草稿规则、网页加载代次与流所有权 | 规则读写 DOM、存储或网络 |
+| 规则/值转换 | `present.rs`、`workbench_state_rules.rs`、`src/web/draft-rules.js`、`src/web/session-lifecycle.js` 等 | 模型标识/展示值转换、草稿规则、网页加载代次与流所有权 | 规则读写 DOM、存储或网络 |
 | 外部能力/持久化 | `providers.rs`、`connections.rs`、`session.rs`、`auth.rs`、`osutil.rs` 等 | 服务发现、模型调用、配置/会话持久化、系统能力 | 通过 UI 模块暴露业务能力 |
 
 这是按主要职责归类，不是严格的依赖 DAG。例如 `session.rs` 还包含会话业务规则，
@@ -25,14 +25,30 @@
 - `app.js` 的全局 `view` 仍同时保存页面数据、请求状态与 DOM 引用；
   加载代次、流句柄和首事件等待已交给 `session-lifecycle.js`，但未拆出全局 store。
 
-本轮之后静态提取为 **240 条模块依赖边、10 对双向依赖**。
+当前静态提取为 **241 条模块依赖边、10 对双向依赖**（包括新增的 `workbench_state → workbench_state_rules`）。
 上一轮模型目录新增 4 条边；本轮 `repo_ops` 承接原 `workbench` 的仓库/命令/路径能力，
 新增 `control/gitflow/workbench/server → repo_ops`、`repo_ops → osutil` 以及
 `workbench/server → workbench_host → control`，同时删除 `control → workbench`、
 `gitflow → workbench`、`workbench → server` 三条边，双向依赖从 13 对降到 10 对。
 不能仅以总边数变化衡量分层效果。
 
-## 2. 本轮已固定的两个边界
+## 2. 工作台状态：规则与存储适配分离
+
+```text
+server / workbench → workbench_state（SQLite 事务与读写）
+                              ↓
+                   workbench_state_rules（纯校验与合并）
+```
+
+`workbench_state::patch(changes, client, seq)` 和 `read()` 的签名及 HTTP 接口不变。
+规则层接收借用的 JSON 值，负责请求和键校验、修订号比较、单条草稿合并及
+Python 兼容 JSON 序列化；不访问 SQLite、环境变量或其他项目模块。
+存储适配层负责 `BEGIN IMMEDIATE`、逐项读取修订号与旧值、写入及失败回滚。
+故同一请求内 revision 键碰撞、错误先后顺序与并发事务语义保持原样，
+不需要在内存中预先复制整份 patch 或生成批量写入计划。
+`scripts/check_boundaries.py` 强制规则层不得反向依赖任何项目模块。
+
+## 3. 既有边界
 
 ### 模型目录：入口依赖服务，不再依赖另一个入口
 
@@ -91,7 +107,7 @@ Node 使用 `module.exports`，不引入构建器或运行时依赖。
 会话切换及 DOM 恢复。存储键 `freehand.drafts/freehand.draftImages/freehand.draftFiles`
 和 `state.js` 的 `{changes, client, seq}` 同步协议均不变。
 
-## 3. 防止重新耦合
+## 4. 防止重新耦合
 
 ```bash
 python3 scripts/check_boundaries.py
@@ -136,7 +152,7 @@ cargo test --test pty
 Node/VM 测试不替代真实浏览器端到端测试；会话快速切换、SSE 首事件前离开、发送失败后导航、
 双标签页交互仍为人工未验证项。详细记录见 `VALIDATION-OPTIMIZATION.md`。
 
-## 4. 本轮新增的四个边界
+## 5. 其他已固定的边界
 
 ### 4.1 `repo_ops`：仓库、命令与路径基础能力
 
@@ -204,7 +220,7 @@ activeLease: null | { revision, stream, resolveReady, settled }
 交给生命周期对象；所有异步回调继续同时检查 `view.session === id` 与 `owns/isCurrent`。
 脚本顺序为 `state.js → draft-rules.js → session-lifecycle.js → app.js`。
 
-## 5. 后续拆分顺序
+## 6. 后续拆分顺序
 
 1. 继续减少 `agent ↔ session` 依赖，明确哪些是读取事实、哪些是状态修改。
 2. 拆 `app.js` 的页面状态与 DOM 控制器，沿用草稿规则和生命周期对象作为无副作用层。

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use rusqlite::{params, Connection};
 use serde_json::{json, Map, Value};
 
-use crate::auth;
+use crate::{auth, workbench_state_rules as rules};
 
 pub const KEYS: [&str; 8] = [
     "folded", "next", "theme", "sidebar", "drawer", "codeWrap", "wide", "noside",
@@ -72,22 +72,11 @@ pub fn read() -> Result<Map<String, Value>, String> {
 
 /// `patch(changes, client, seq)`: ValueError messages are the original's.
 pub fn patch(changes: &Value, client: &Value, seq: &Value) -> Result<Map<String, Value>, String> {
-    let Some(changes) = changes.as_object().filter(|c| c.len() <= 100) else {
-        return Err("Invalid UI state patch.".to_string());
-    };
-    let client = match client {
-        Value::String(s) if s.chars().count() <= 80 => s.clone(),
-        _ => return Err("Invalid draft revision.".to_string()),
-    };
-    // type(seq) is int: a JSON integer, not a float or a bool.
-    let seq = match seq {
-        Value::Number(n) if n.as_i64().is_some_and(|s| s >= 0) => n.as_i64().unwrap_or(0),
-        _ => return Err("Invalid draft revision.".to_string()),
-    };
+    let request = rules::parse_request(changes, client, seq)?;
     let db = connect()?;
     db.execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| e.to_string())?;
-    let outcome = patch_in(&db, changes, &client, seq);
+    let outcome = patch_in(&db, &request);
     match outcome {
         Ok(()) => {
             db.execute_batch("COMMIT").map_err(|e| e.to_string())?;
@@ -113,7 +102,7 @@ fn newer(db: &Connection, key: &str, client: &str, seq: i64) -> Result<bool, Str
             |row| row.get(0),
         )
         .ok();
-    if old.is_some_and(|old| old >= seq) {
+    if !rules::is_newer(client, old, seq) {
         return Ok(false);
     }
     db.execute(
@@ -124,60 +113,44 @@ fn newer(db: &Connection, key: &str, client: &str, seq: i64) -> Result<bool, Str
     Ok(true)
 }
 
-fn patch_in(
-    db: &Connection,
-    changes: &Map<String, Value>,
-    client: &str,
-    seq: i64,
-) -> Result<(), String> {
-    for (key, value) in changes {
-        if key.chars().count() > 200
-            || !(key.starts_with("freehand.") || KEYS.contains(&key.as_str()))
-        {
-            return Err("Unknown UI state key.".to_string());
-        }
+fn patch_in(db: &Connection, request: &rules::Request<'_>) -> Result<(), String> {
+    for (key, value) in request.changes {
+        rules::validate_key(key, &KEYS)?;
         let mut value = value.clone();
         if let Value::Object(patch) = &value {
-            // Patch individual drafts, not the whole dictionary: two tabs can save
-            // different sessions safely.
+            // Keep the read, per-draft revision checks and writes in transaction order.
             let old: Option<String> = db
                 .query_row("SELECT value FROM ui WHERE key = ?", params![key], |row| {
                     row.get(0)
                 })
                 .ok();
-            let mut merged: Map<String, Value> = old
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default();
+            let mut merged = rules::draft_from_old(old.as_deref());
             for (name, item) in patch {
-                if !newer(db, &format!("{key}\u{1f}{name}"), client, seq)? {
-                    continue;
-                }
-                if item.is_null() {
-                    merged.shift_remove(name);
-                } else {
-                    merged.insert(name.clone(), item.clone());
+                if newer(
+                    db,
+                    &format!("{key}\u{1f}{name}"),
+                    request.client,
+                    request.seq,
+                )? {
+                    rules::apply_draft(&mut merged, name, item);
                 }
             }
-            // json.dumps(merged, ensure_ascii=False) with default separators.
-            value = Value::String(py_json_dumps(&Value::Object(merged)));
-        } else if !newer(db, key, client, seq)? {
+            value = Value::String(rules::serialize_draft(merged));
+        } else if !newer(db, key, request.client, request.seq)? {
             continue;
         }
-        if value.is_null() {
-            db.execute("DELETE FROM ui WHERE key = ?", params![key])
-                .map_err(|e| e.to_string())?;
-        } else if let Value::String(text) = &value {
-            if text.len() > LIMIT {
-                return Err("UI state is too large or invalid.".to_string());
+        match rules::state_value(&value, LIMIT)? {
+            None => {
+                db.execute("DELETE FROM ui WHERE key = ?", params![key])
+                    .map_err(|e| e.to_string())?;
             }
-            db.execute(
-                "INSERT OR REPLACE INTO ui VALUES (?, ?)",
-                params![key, text],
-            )
-            .map_err(|e| e.to_string())?;
-        } else {
-            return Err("UI state is too large or invalid.".to_string());
+            Some(text) => {
+                db.execute(
+                    "INSERT OR REPLACE INTO ui VALUES (?, ?)",
+                    params![key, text],
+                )
+                .map_err(|e| e.to_string())?;
+            }
         }
     }
     let size: i64 = db
@@ -193,35 +166,6 @@ fn patch_in(
         );
     }
     Ok(())
-}
-
-/// Python `json.dumps(value, ensure_ascii=False)`: `", "` / `": "` separators.
-fn py_json_dumps(value: &Value) -> String {
-    match value {
-        Value::Null => "null".to_string(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => serde_json::to_string(s).unwrap_or_default(),
-        Value::Array(items) => format!(
-            "[{}]",
-            items
-                .iter()
-                .map(py_json_dumps)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        Value::Object(map) => format!(
-            "{{{}}}",
-            map.iter()
-                .map(|(k, v)| format!(
-                    "{}: {}",
-                    serde_json::to_string(k).unwrap_or_default(),
-                    py_json_dumps(v)
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
 }
 
 pub fn size() -> u64 {
@@ -242,6 +186,97 @@ pub fn read_sorted() -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn memory_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE ui (key TEXT PRIMARY KEY, value TEXT NOT NULL);\
+             CREATE TABLE revisions (key TEXT, client TEXT, seq INTEGER, \
+             PRIMARY KEY (key, client))",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn revision_collisions_follow_patch_order() {
+        let db = memory_db();
+        let changes = json!({"freehand.a": {"b": "x"}, "freehand.a\u{1f}b": "y"});
+        let client = json!("tab");
+        let seq = json!(1);
+        let request = rules::parse_request(&changes, &client, &seq).unwrap();
+        patch_in(&db, &request).unwrap();
+        let value: String = db
+            .query_row("SELECT value FROM ui WHERE key = 'freehand.a'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(value, r#"{"b": "x"}"#);
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM ui WHERE key = ?",
+                ["freehand.a\u{1f}b"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn failed_patch_rolls_back_values_and_revisions() {
+        let root = std::env::temp_dir().join(format!(
+            "freehand-wbstate-rollback-test-{}",
+            std::process::id()
+        ));
+        let _guard = crate::session::test_env_guard(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        patch(&json!({"theme": "original"}), &json!("tab"), &json!(1)).unwrap();
+        assert_eq!(
+            patch(
+                &json!({"theme": "dark", "sidebar": 3}),
+                &json!("tab"),
+                &json!(2)
+            )
+            .unwrap_err(),
+            "UI state is too large or invalid."
+        );
+        let db = connect().unwrap();
+        let ui: i64 = db
+            .query_row("SELECT COUNT(*) FROM ui", [], |row| row.get(0))
+            .unwrap();
+        let revisions: i64 = db
+            .query_row("SELECT COUNT(*) FROM revisions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!((ui, revisions), (1, 1));
+        let theme: String = db
+            .query_row("SELECT value FROM ui WHERE key = 'theme'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let seq: i64 = db
+            .query_row(
+                "SELECT seq FROM revisions WHERE key = 'theme' AND client = 'tab'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(theme, "original");
+        assert_eq!(seq, 1);
+    }
+
+    #[test]
+    fn earlier_invalid_value_precedes_later_invalid_key() {
+        let db = memory_db();
+        let changes = json!({"theme": 3, "unknown": "x"});
+        let client = json!("");
+        let seq = json!(0);
+        let request = rules::parse_request(&changes, &client, &seq).unwrap();
+        assert_eq!(
+            patch_in(&db, &request).unwrap_err(),
+            "UI state is too large or invalid."
+        );
+    }
 
     #[test]
     fn patch_read_round_trip_and_revisions() {

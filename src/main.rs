@@ -117,6 +117,7 @@ mod workbench;
 mod workbench_host;
 #[allow(dead_code)]
 mod workbench_state;
+mod workbench_state_rules;
 #[allow(dead_code)]
 mod wsclient;
 

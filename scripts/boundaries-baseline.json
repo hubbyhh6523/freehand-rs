@@ -3,7 +3,7 @@
   "generated_by": "scripts/check_boundaries.py --update",
   "head_at_generation": "45e41e5",
   "modules": {
-    "count": 58,
+    "count": 59,
     "names": [
       "acp",
       "acp_mcp",
@@ -62,11 +62,12 @@
       "workbench",
       "workbench_host",
       "workbench_state",
+      "workbench_state_rules",
       "wsclient"
     ]
   },
   "edges": {
-    "count": 240,
+    "count": 241,
     "pairs": [
       [
         "acp",
@@ -1027,6 +1028,10 @@
       [
         "workbench_state",
         "auth"
+      ],
+      [
+        "workbench_state",
+        "workbench_state_rules"
       ]
     ],
     "bidirectional": [
@@ -1307,6 +1312,10 @@
       },
       "workbench_state.rs": {
         "item": 6,
+        "field": 0
+      },
+      "workbench_state_rules.rs": {
+        "item": 0,
         "field": 0
       },
       "wsclient.rs": {

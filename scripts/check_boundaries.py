@@ -256,6 +256,9 @@ def module_names():
 
 _GROUPED_USE = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?use\s+crate::\{")
 _PLAIN_CRATE = re.compile(r"crate::([A-Za-z_]\w*)")
+_RULE_SUPER = re.compile(r"\bsuper::([A-Za-z_]\w*)")
+_RULE_ROOT_GLOB = re.compile(r"\b(?:crate|super)\s*::\s*\*")
+_RULE_GROUPED_SUPER = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?use\s+super::\{")
 
 
 def module_edges(name, text, modules):
@@ -263,7 +266,16 @@ def module_edges(name, text, modules):
     for m in _PLAIN_CRATE.finditer(text):
         if m.group(1) in modules:
             targets.add(m.group(1))
-    for m in _GROUPED_USE.finditer(text):
+    if name == "workbench_state_rules":
+        if _RULE_ROOT_GLOB.search(text):
+            targets.add("wildcard_root_import")
+        for m in _RULE_SUPER.finditer(text):
+            if m.group(1) in modules:
+                targets.add(m.group(1))
+    grouped = list(_GROUPED_USE.finditer(text))
+    if name == "workbench_state_rules":
+        grouped += list(_RULE_GROUPED_SUPER.finditer(text))
+    for m in grouped:
         open_index = m.end() - 1
         end = _brace_end(text, open_index)
         body = text[open_index + 1 : end - 1]
@@ -280,6 +292,8 @@ def module_edges(name, text, modules):
                 cur += ch
         entries.append(cur)
         for entry in entries:
+            if name == "workbench_state_rules" and entry.strip().startswith("*"):
+                targets.add("wildcard_root_import")
             head = re.match(r"\s*([A-Za-z_]\w*)", entry)
             if head and head.group(1) in modules:
                 targets.add(head.group(1))
@@ -1128,6 +1142,11 @@ def compare_layers(rust):
             fails.append(
                 f"FAIL layers: repo_ops -> {target} crosses its service boundary; "
                 "repo_ops must stay independent of server/workbench/control/gitflow"
+            )
+        if source == "workbench_state_rules":
+            fails.append(
+                f"FAIL layers: workbench_state_rules -> {target} crosses its rule boundary; "
+                "state rules must not depend on project modules"
             )
         if source == "workbench_host" and target in host_forbidden:
             fails.append(

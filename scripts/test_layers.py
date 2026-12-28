@@ -4,7 +4,7 @@ import unittest
 
 sys.dont_write_bytecode = True
 
-from check_boundaries import compare_layers
+from check_boundaries import compare_layers, module_edges, strip_rust
 
 
 class LayerTests(unittest.TestCase):
@@ -41,6 +41,28 @@ class LayerTests(unittest.TestCase):
         ]:
             with self.subTest(edge=edge):
                 self.assertEqual(compare_layers({"edges": [edge]}), [])
+
+    def test_state_rules_stay_independent_of_adapters(self):
+        self.assertEqual(compare_layers({"edges": [["workbench_state", "workbench_state_rules"]]}), [])
+        for target in ["workbench_state", "server", "workbench", "auth", "session"]:
+            with self.subTest(target=target):
+                self.assertEqual(len(compare_layers({"edges": [["workbench_state_rules", target]]})), 1)
+
+    def test_state_rule_super_references_are_detected(self):
+        modules = {"workbench_state_rules", "auth", "server"}
+        for source, expected in [
+            ("use super::auth;", {"auth"}),
+            ("fn f() { super::auth::home(); }", {"auth"}),
+            ("use super::{auth, server::Hub};", {"auth", "server"}),
+            ("use crate::{auth, server::Hub};", {"auth", "server"}),
+            ("use super::*;", {"wildcard_root_import"}),
+            ("use crate::*;", {"wildcard_root_import"}),
+            ("use super::{auth, *};", {"auth", "wildcard_root_import"}),
+        ]:
+            with self.subTest(source=source):
+                edges = module_edges("workbench_state_rules", strip_rust(source), modules)
+                self.assertEqual(edges, expected)
+                self.assertEqual(len(compare_layers({"edges": [["workbench_state_rules", target] for target in edges]})), len(expected))
 
     def test_repo_ops_and_host_port_stay_independent(self):
         for target in ["server", "workbench", "control", "gitflow"]:
