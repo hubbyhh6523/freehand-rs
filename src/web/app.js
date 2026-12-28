@@ -873,20 +873,41 @@ function group() {
   return view.group;
 }
 
-// The stream does not expose stable reasoning block IDs. Count contiguous observed
-// reasoning chunks, never their contents; history supplies one thought per record.
-function traceThought() {
-  if (view.traceThoughtOpen) return;
-  const box = group();
-  const row = el("div", "trace-thought", "Thinking");
-  row.dataset.traceKind = "thought";
-  add(row, box);
-  view.traceThoughtOpen = true;
-  if (!view.replaying) view.callNodes?.add(row);
-  traceUpdate(box);
+// IDs are optional; without one, count contiguous observed fragments as before.
+function traceId(value) { return typeof value === "string" && value.trim() ? value : null; }
+function traceTime(value) { return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null; }
+function traceMetadata(node, data) {
+  for (const key of ["started_at_ms", "ended_at_ms"]) {
+    const value = traceTime(data[key]);
+    if (value !== null) node[key] = value;
+  }
+}
+function traceThought(data = {}) {
+  if (!data || typeof data !== "object") data = {};
+  const id = traceId(data.thought_id);
+  view.traceThoughtIds ||= new Map();
+  let row = id && view.traceThoughtIds.get(id);
+  if (row && !row.parentNode) { view.traceThoughtIds.delete(id); row = null; }
+  if (!row && !id && view.traceThoughtOpen) row = view.traceThoughtRow;
+  // Completion metadata alone is not evidence that any thought text was observed.
+  if (!row && data.thought_done && !data.snapshot && !String(data.delta || data.text || "").trim()) return;
+  if (!row) {
+    const box = group();
+    row = el("div", "trace-thought", "Thinking");
+    row.dataset.traceKind = "thought";
+    if (id) { row.dataset.traceIdentified = "true"; view.traceThoughtIds.set(id, row); }
+    add(row, box);
+    if (!view.replaying) view.callNodes?.add(row);
+  }
+  if (data.snapshot && !view.replaying) view.callNodes?.add(row);
+  traceMetadata(row, data);
+  row.traceDone ||= Boolean(data.thought_done);
+  view.traceThoughtOpen = !row.traceDone;
+  view.traceThoughtRow = view.traceThoughtOpen ? row : null;
+  traceUpdate(row.closest(".work"));
 }
 
-function traceEndThought() { view.traceThoughtOpen = false; }
+function traceEndThought() { view.traceThoughtOpen = false; view.traceThoughtRow = null; }
 
 function traceTool(tool) {
   tool.box.dataset.traceKind = "tool";
@@ -910,12 +931,21 @@ function traceUpdate(box) {
     box.before(card);
     body.append(box);
   }
-  // A reasoning count is an observed fragment count, not provider-private reasoning.
+  const rows = [...box.querySelectorAll("[data-trace-kind]")];
+  const observed = rows.some((row) => row.dataset.traceKind === "thought" && !row.dataset.traceIdentified);
   const failed = box.querySelectorAll('[data-trace-kind=tool].failed').length;
   const stopped = box.querySelectorAll('[data-trace-kind=tool].stopped').length;
-  card.firstChild.textContent = `Thinking ${thoughts} observed · Tools ${tools}`
-    + (failed ? ` · ${failed} failed` : "") + (stopped ? ` · ${stopped} stopped` : "");
-  card.firstChild.title = "Thinking counts observed fragments; providers may split or omit them.";
+  let elapsed = "";
+  if (!box.classList.contains("live") && rows.length && rows.every((row) =>
+    traceTime(row.started_at_ms) !== null && traceTime(row.ended_at_ms) !== null && row.ended_at_ms >= row.started_at_ms)) {
+    const start = Math.min(...rows.map((row) => row.started_at_ms));
+    const end = Math.max(...rows.map((row) => row.ended_at_ms));
+    elapsed = ` · ${duration((end - start) / 1000)} elapsed`;
+  }
+  card.firstChild.textContent = `Thinking ${thoughts}${observed ? " observed" : ""} · Tools ${tools}`
+    + (failed ? ` · ${failed} failed` : "") + (stopped ? ` · ${stopped} stopped` : "") + elapsed;
+  card.firstChild.title = [observed ? "Thinking counts observed fragments; providers may split or omit them." : "",
+    elapsed ? "Elapsed is the span of recorded server wall-clock timestamps; clock changes can affect it." : ""].filter(Boolean).join(" ");
 }
 
 function endGroup() {
@@ -923,8 +953,8 @@ function endGroup() {
   view.group = null;
   traceEndThought();
   if (!box) return;
-  traceUpdate(box);
   box.classList.remove("live");
+  traceUpdate(box);
   const plain = !box.classList.contains("cmds") || box.classList.contains("mine");
   box.classList.toggle("plain", plain);
   if (plain) box.open = true;                         // else it stays as the person left it
@@ -991,17 +1021,45 @@ function addTool(name, args) {
 }
 
 function endTool(tool, data) {
-  tool.box.classList.remove("running");
-  const stopped = data.status === "stopped" || String(data.status || "").startsWith("killed");
+  if (tool.finished) return; // A repeated or stale event cannot change a completed tool or its disclosure.
+  traceMetadata(tool.box, data);
+  const ms = traceTime(data.duration_ms);
+  if (ms !== null) {
+    tool.durationMs = ms;
+    tool.status.title = "Duration supplied by the server.";
+  } else if (traceTime(tool.box.started_at_ms) !== null && traceTime(tool.box.ended_at_ms) !== null
+    && tool.box.ended_at_ms >= tool.box.started_at_ms) {
+    tool.durationMs = tool.box.ended_at_ms - tool.box.started_at_ms;
+    tool.status.title = "Duration estimated from server wall-clock timestamps; clock changes can affect it.";
+  }
+  const state = data.tool_state == null ? null : ["running", "success", "failed", "cancelled", "timed_out", "unknown"].includes(data.tool_state) ? data.tool_state : "unknown";
+  tool.box.classList.toggle("running", state === "running" || (!state && data.done === false));
+  const stopped = state ? state === "cancelled" || state === "timed_out" : data.status === "stopped" || String(data.status || "").startsWith("killed");
   tool.box.classList.toggle("stopped", stopped);
   // No result is unknown, not a failure. Non-bash live results may falsely report success.
-  const failed = data.ok === false && !stopped && data.done !== false
+  const failed = state ? state === "failed" : data.ok === false && !stopped && data.done !== false
     && data.status !== "no result" && data.status !== "not run";
   tool.box.classList.toggle("failed", failed);
-  tool.status.textContent = data.status || "";
-  tool.output.textContent = data.output || (data.done === false ? "" : "(no output)");
+  const detail = state && state !== "running" && data.status === "not run" ? "" : String(data.status || "");
+  const label = state && detail && detail !== state ? `${state} · ${detail}` : state || detail;
+  tool.status.textContent = label + (tool.durationMs != null ? ` · ${duration(tool.durationMs / 1000)}` : "");
+  if (data.output != null && String(data.output)) {
+    // A history snapshot becomes the base for any subsequent live deltas.
+    tool.outputBase = String(data.output);
+    tool.live = "";
+    tool.output.textContent = tool.outputBase;
+  } else if (!tool.output.textContent && data.done !== false && state !== "running") {
+    tool.output.textContent = tool.live || "(no output)";
+  }
   tool.box.open = failed;
   traceUpdate(tool.box.closest(".work"));
+}
+
+// Without an ID, route events only when there is exactly one active tool.
+function activeTool(tool, active) {
+  view.traceActiveTools ||= new Set();
+  if (active) view.traceActiveTools.add(tool); else view.traceActiveTools.delete(tool);
+  view.tool = view.traceActiveTools.size === 1 ? view.traceActiveTools.values().next().value : null;
 }
 
 // The live status is separate from process segments, so it cannot swallow answers or notices.
@@ -1198,7 +1256,7 @@ function tick() {
   const boxes = log.querySelectorAll(".turn.live > summary > .took");
   const took = boxes[boxes.length - 1];
   if (took && view.turnStart) took.textContent = duration((Date.now() - view.turnStart) / 1000);
-  if (view.tool) view.tool.status.textContent = `running · ${duration((Date.now() - view.tool.started) / 1000)}`;
+
 }
 setInterval(tick, 1000);
 const working = (label) => { view.label = label; tick(); };
@@ -1742,6 +1800,11 @@ function show(ev) {
   if (Number.isSafeInteger(ev.seq)) {
     view.lastSeq = view.lastSeq === null ? ev.seq : Math.max(view.lastSeq, ev.seq);
   }
+  if (!view.replaying && ev.type === "tool_output" && Number.isSafeInteger(ev.seq)) {
+    view.traceOutputSeqs ||= new Set();
+    if (view.traceOutputSeqs.has(ev.seq)) return;
+    view.traceOutputSeqs.add(ev.seq);
+  }
   if (ev.type === "user") {
     // History and a live echo can name the same message; identical text in another turn is still a new one.
     const key = !ev.queued && Number.isSafeInteger(ev.n) ? `turn:${ev.n}`
@@ -1914,60 +1977,98 @@ function showEvent(ev) {
       view.traceWhitespace = "";
       break;
     case "reasoning":
-      if (String(ev.delta || "").trim()) { view.traceWhitespace = ""; if (view.text) closeBlocks(); traceThought(); }
+      if (String(ev.delta || "").trim()) { view.traceWhitespace = ""; if (view.text) closeBlocks(); traceThought(ev); } else if (ev.thought_done && (view.traceThoughtOpen || traceId(ev.thought_id))) traceThought(ev);
       break;
     case "thought":
       if (String(ev.text || "").trim()) {
         view.traceWhitespace = "";
         if (view.text) closeBlocks();
-        traceEndThought(); traceThought(); traceEndThought();
+        traceEndThought(); traceThought(ev); traceEndThought();
       }
       break;
     case "block_end":
-      // This generic boundary is not a reliable thought boundary. Keep one
-      // Markdown node across provider text items.
+      // Only the explicit summary-part metadata closes a thought; other
+      // block_end events must keep the same Markdown node across text items.
+      if (ev.thought_done && traceId(ev.thought_id)) traceThought(ev);
       if (view.text) {
         view.text.node.dataset.raw = view.text.raw;
         closePaced(view.text);
       }
       break;
-    case "tool_start":
+    case "tool_start": {
+      const known = traceId(ev.call_id) && view.traceToolIds?.get(ev.call_id);
+      if (known?.finished && known.box.parentNode) break;
       traceEndThought();
       view.traceWhitespace = "";
       view.callNodes = new Set();
       closeBlocks();
-      view.tool = addTool(ev.name, ev.args || {});
-      traceTool(view.tool);
+      const id = traceId(ev.call_id);
+      view.traceToolIds ||= new Map();
+      let tool = id && view.traceToolIds.get(id);
+      if (tool && !tool.box.parentNode) { view.traceToolIds.delete(id); tool = null; }
+      if (!tool) {
+        tool = addTool(ev.name, ev.args || {});
+        if (id) view.traceToolIds.set(id, tool);
+        traceTool(tool);
+      }
+      traceMetadata(tool.box, ev);
+      const ms = traceTime(ev.duration_ms);
+      if (ms !== null && !tool.finished) { tool.durationMs = ms; tool.status.textContent = `running · ${duration(ms / 1000)}`; }
+      if (!tool.finished) activeTool(tool, true);
       view.workDescription = toolDescription(ev.args) || view.workDescription;
       working(toolDescription(ev.args) || "working");
-      if (/transcript\.json/.test(view.tool.command)) {
+      if (/transcript\.json/.test(tool.command)) {
         endGroup();
         view.editing = add(contextLine("The model is editing its context", "", "live"));
       }
       break;
-    case "tool_output":
-      if (view.tool) {
-        const output = view.tool.output;
+    }
+    case "tool_output": {
+      const id = traceId(ev.call_id);
+      const tool = id ? view.traceToolIds?.get(id) : view.tool;
+      if (tool && !tool.finished) {
+        const output = tool.output;
         const follow = output.scrollHeight - output.clientHeight - output.scrollTop < 24;
-        view.tool.live = (view.tool.live + ev.delta).slice(-6000);
-        output.textContent = view.tool.live;
+        tool.live = (tool.live + ev.delta).slice(-6000);
+        output.textContent = (tool.outputBase || "") + tool.live;
         if (follow) output.scrollTop = output.scrollHeight;
       }
       break;
-    case "tool_end":
-      if (view.tool) endTool(view.tool, ev);
-      view.tool = null;
+    }
+    case "tool_end": {
+      const id = traceId(ev.call_id);
+      const tool = id ? view.traceToolIds?.get(id) : view.tool;
+      if (tool && !tool.finished) {
+        endTool(tool, ev);
+        if (ev.tool_state == null ? ev.done !== false : !["running", "unknown"].includes(ev.tool_state)) { tool.finished = true; activeTool(tool, false); }
+      }
       working("thinking");
-      if (!view.replaying) refreshChangedSoon();      // workspace overview follows files changed by commands
+      if (!view.replaying) refreshChangedSoon();
       break;
+    }
     case "tool": {
+      // An orphan in a closed historical session is not a currently running command.
+      if (view.replaying && !view.replayBusy && (ev.tool_state === "running" || (ev.tool_state == null && ev.done === false))) {
+        ev = { ...ev, done: true, tool_state: ev.tool_state === "running" ? "unknown" : ev.tool_state, status: ev.status || "no result" };
+      }
       traceEndThought();
       view.traceWhitespace = "";
       closeBlocks();
       view.workDescription = toolDescription(ev.args) || view.workDescription;
-      const tool = addTool(ev.name, ev.args || {});
-      traceTool(tool);
-      endTool(tool, ev);
+      const id = traceId(ev.call_id);
+      view.traceToolIds ||= new Map();
+      let tool = id && view.traceToolIds.get(id);
+      if (tool && !tool.box.parentNode) { view.traceToolIds.delete(id); tool = null; }
+      if (!tool) {
+        tool = addTool(ev.name, ev.args || {});
+        if (id) view.traceToolIds.set(id, tool);
+        traceTool(tool);
+      }
+      if (!tool.finished) {
+        endTool(tool, ev);
+        tool.finished = ev.tool_state == null ? ev.done !== false : !["running", "unknown"].includes(ev.tool_state);
+        activeTool(tool, !tool.finished && (!view.replaying || view.replayBusy));
+      }
       break;
     }
     case "compaction_start":
@@ -2067,7 +2168,15 @@ function showEvent(ev) {
         cut.after(el("div", "note", ev.kept ? "Stopped mid-reply: the model has what it wrote so far."
           : "Stopped mid-reply: the model does not keep this part, and it is gone on a reload."));
       }
-      if (view.tool) { endTool(view.tool, { ok: false, status: "stopped", output: view.tool.live }); view.tool = null; }
+      const activeTools = new Set([view.tool, ...(view.traceActiveTools || []), ...(view.traceToolIds?.values() || [])]);
+      for (const tool of activeTools) {
+        if (tool && !tool.finished && tool.box.classList.contains("running")) {
+          endTool(tool, { status: "stopped" });
+          tool.finished = true;
+        }
+      }
+      view.tool = null;
+      view.traceActiveTools?.clear();
       endGroup();
       view.traceWhitespace = "";
       const good = ev.status === "replied" || ev.status === "done";
@@ -2156,18 +2265,16 @@ function withLinks(node, text) {
 }
 
 function replay(history, busy, root) {
-  Object.assign(view, { replayRoot: root, replaying: true, retry: null, callNodes: new Set(), text: null,
-    tool: null, group: null, traceThoughtOpen: false, traceWhitespace: "", editing: null, workDescription: "", paced: new Set(), userMessages: new Set(),
+  Object.assign(view, { replayRoot: root, replaying: true, replayBusy: busy, retry: null, callNodes: new Set(), text: null,
+    tool: null, group: null, traceThoughtOpen: false, traceThoughtRow: null, traceThoughtIds: new Map(), traceToolIds: new Map(), traceActiveTools: new Set(), traceOutputSeqs: new Set(), traceWhitespace: "", editing: null, workDescription: "", paced: new Set(), userMessages: new Set(),
     sent: [], asked: null, clock: 0 });
-  const last = history.at(-1);
-  const running = busy && last?.type === "tool" && !last.done;   // opened mid-turn: this command is still going
   try {
-    for (const ev of running ? history.slice(0, -1) : history) show(ev);
+    for (const ev of history) show(ev);
     closeBlocks();
-    if (running) { view.tool = addTool(last.name, last.args || {}); traceTool(view.tool); }
     if (!busy) { endGroup(); foldTurn(); }
   } finally {
     view.replaying = false;
+    view.replayBusy = false;
     view.replayRoot = null;
   }
 }
@@ -3965,7 +4072,7 @@ function clearSession(loading = false) {
   stopListening();
   clearTimeout(view.retryTimer);
   Object.assign(view, { retry: null, callNodes: new Set(), session: null,
-    text: null, tool: null, group: null, traceThoughtOpen: false, traceWhitespace: "", waiting: [],
+    text: null, tool: null, group: null, traceThoughtOpen: false, traceThoughtRow: null, traceThoughtIds: new Map(), traceToolIds: new Map(), traceActiveTools: new Set(), traceOutputSeqs: new Set(), traceWhitespace: "", waiting: [],
                        userMessages: new Set(), sent: [], workDescription: "" });
   bringDraft();
   setWorking(false);
@@ -3985,10 +4092,30 @@ function drawOpening(data) {
   setState(null);
   drawHistory(data.history, atWork(data.state), data.older, data.previews);
   setState(data.state);
+  // The optional snapshot contains only IDs already observed with non-empty text, never the text itself.
+  if (Array.isArray(data.thought_traces)) {
+    for (const thought of data.thought_traces) {
+      if (!thought || typeof thought !== "object" || !traceId(thought.thought_id)) continue;
+      // Metadata-only snapshots are valid. If a body is explicitly supplied,
+      // however, an empty body is not evidence of a thought.
+      const bodies = ["text", "delta", "content"].filter((key) => Object.hasOwn(thought, key));
+      if (bodies.length && !bodies.some((key) => typeof thought[key] === "string" && thought[key].trim())
+        && !view.traceThoughtIds?.get(thought.thought_id)?.parentNode) continue;
+      log.querySelector(".welcome")?.remove();
+      traceThought({ thought_id: thought.thought_id, started_at_ms: thought.started_at_ms,
+        ended_at_ms: thought.ended_at_ms, thought_done: thought.thought_done, snapshot: true });
+    }
+  }
   if (data.said) {                                    // the reply being written: what there is of it is simply there
     show({ type: "text", delta: data.said });
     if (view.text) view.text.shown = view.text.raw.length;
   }
+}
+
+// A sequence is only meaningful within the controller instance that issued it.
+function streamBootChanged(expected, received) {
+  return typeof expected === "string" && expected.length > 0
+    && typeof received === "string" && received.length > 0 && expected !== received;
 }
 
 // carry: the session is being made for what is in the input (picking a model, sending): the text and the images
@@ -4047,7 +4174,7 @@ async function openSession(id, carry = false, onOpen) {
   const stream = new EventSource(authURL(`/api/sessions/${id}/events?after=${data.seq}`));
   const lease = lifecycle.attach(load, stream);
   if (!lease) return false;
-  let greeted = false;
+  let greeted = false, streamBoot = data.boot;
   stream.onmessage = (message) => {
     if (!current() || view.session !== id || !lifecycle.owns(load, stream)) {
       stream.close();
@@ -4055,6 +4182,11 @@ async function openSession(id, carry = false, onOpen) {
       return;
     }
     const ev = JSON.parse(message.data);
+    if (streamBootChanged(streamBoot, ev.boot)) {
+      guard(openSession)(id);                        // a restarted controller may reuse the old integer cursor
+      return;
+    }
+    if (typeof ev.boot === "string" && ev.boot) streamBoot = ev.boot;
     if (typeof notice === "function" && view.reconnecting) { view.reconnecting = false; notice(""); }
     if (ev.type === "hello") {
       if (ev.snapshot) drawOpening({ ...ev.snapshot, state: ev.state });

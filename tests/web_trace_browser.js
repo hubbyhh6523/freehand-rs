@@ -19,8 +19,8 @@ function extract(name) {
   if (!match) throw new Error(`Missing function ${name} in src/web/app.js`);
   return match[0];
 }
-const names = ["add", "closeBlocks", "group", "traceThought", "traceEndThought", "traceTool", "traceUpdate",
-  "endGroup", "step", "toolDescription", "addTool", "endTool", "rollbackCall", "show", "showEvent", "replay", "olderFragment"];
+const names = ["add", "closeBlocks", "group", "traceId", "traceTime", "traceMetadata", "traceThought", "traceEndThought", "traceTool", "traceUpdate",
+  "endGroup", "step", "toolDescription", "addTool", "endTool", "activeTool", "rollbackCall", "show", "showEvent", "replay", "olderFragment", "drawOpening", "streamBootChanged"];
 const app = names.map(extract).join("\n\n");
 
 // All UI not under test is stubbed; the DOM, events, fragment, selectors, disclosure
@@ -29,6 +29,7 @@ const harness = String.raw`
 const log = document.getElementById("log");
 let view;
 const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
+const duration = s => Math.round(s) + "s";
 const icon = () => document.createElementNS("http://www.w3.org/2000/svg", "svg");
 const nearBottom = () => true, toBottom = () => {}, syncLatest = () => {};
 const atWork = state => Boolean(state && (state.busy || state.elsewhere));
@@ -42,6 +43,12 @@ const paced = (node, draw, end) => ({ node, draw, end, raw: "" });
 const feed = (p, text) => { p.raw += text; p.node.dataset.raw = p.raw; p.draw(p.raw); };
 const closePaced = p => { p.node.dataset.raw = p.raw; p.end(); };
 const retryState = ev => { view.retry = ev; };
+const setState = state => { view.state = state; };
+function drawHistory(history, busy) {
+  const fragment = document.createDocumentFragment();
+  replay(history, busy, fragment);
+  log.replaceChildren(fragment);
+}
 function reset() {
   log.replaceChildren();
   view = { replaying: false, replayRoot: null, group: null, text: null, tool: null,
@@ -62,6 +69,222 @@ function test(name, fn) {
 }
 `;
 const tests = String.raw`
+test('restart detection distinguishes matching cursors from different controller boots', () => {
+  check(streamBootChanged('old-boot', 'new-boot'), 'colliding numeric cursors cannot hide a restart');
+  check(!streamBootChanged('same', 'same'), 'same controller keeps its replay');
+  check(!streamBootChanged(undefined, 'new') && !streamBootChanged('old', undefined), 'older servers remain compatible');
+});
+
+test('blank completions never create thought rows, but close observed thoughts', () => {
+  show({type:'reasoning', thought_id:'empty', thought_done:true, delta:'   '});
+  show({type:'block_end', thought_id:'empty2', thought_done:true});
+  show({type:'reasoning', thought_done:true});
+  count(log, '.trace-thought', 0);
+  show({type:'reasoning', thought_id:'seen', delta:'private'});
+  show({type:'block_end', thought_id:'seen', thought_done:true, ended_at_ms:20});
+  show({type:'reasoning', thought_id:'seen', thought_done:true});
+  count(log, '.trace-thought', 1);
+  eq(log.querySelector('.trace-thought').ended_at_ms, 20, 'completion metadata');
+  check(!log.outerHTML.includes('private'), 'private thought text hidden');
+});
+
+test('terminal tool retains exit detail and user disclosure on duplicate and stale events', () => {
+  show({type:'tool_start', call_id:'a', name:'bash', args:{command:'fail'}});
+  show({type:'tool_end', call_id:'a', tool_state:'failed', status:'exit 17', duration_ms:2000, output:'bad'});
+  const tool = log.querySelector('.step');
+  eq(tool.querySelector('.status').textContent, 'failed · exit 17 · 2s', 'exit detail retained');
+  check(tool.open && tool.classList.contains('failed'), 'failure initially open');
+  tool.open = false;
+  show({type:'tool_end', call_id:'a', tool_state:'failed', status:'exit 17'});
+  show({type:'tool', call_id:'a', name:'bash', tool_state:'running', done:false});
+  show({type:'tool_start', call_id:'a', name:'bash', args:{command:'fail'}});
+  check(!tool.open && tool.classList.contains('failed') && !tool.classList.contains('running'), 'terminal disclosure and state retained');
+  eq(tool.querySelector('.tool-output').textContent, 'bad', 'output retained');
+  eq(tool.querySelector('.status').textContent, 'failed · exit 17 · 2s', 'status retained');
+  check(!view.tool, 'stale start is not active');
+});
+
+
+test('real unknown history resumes by call ID and duplicate terminal events cannot change it', () => {
+  // Projected tool_call without a result: done=false, ok=false and status=no result.
+  drawOpening({history:[{type:'tool', name:'bash', args:{command:'long job'}, call_id:'job',
+    tool_state:'unknown', done:false, ok:false, status:'no result', at:null, started_at_ms:1000}], state:{busy:true}});
+  const tool = log.querySelector('.step');
+  eq(tool.querySelector('.status').textContent, 'unknown · no result', 'unknown history status');
+  check(!tool.classList.contains('failed'), 'unknown is not failed');
+  show({type:'tool_output', call_id:'job', seq:11, delta:'partial'});
+  show({type:'tool_end', name:'bash', call_id:'job', tool_state:'cancelled', ok:false,
+    status:'not run', output:'', ended_at_ms:3000, duration_ms:2000});
+  count(log, '.step', 1);
+  eq(tool.querySelector('.status').textContent, 'cancelled · 2s', 'cancelled without not run');
+  eq(tool.querySelector('.tool-output').textContent, 'partial', 'empty cancellation keeps streamed output');
+  check(tool.classList.contains('stopped') && !tool.classList.contains('failed'), 'cancelled state');
+  tool.open = true;
+  show({type:'tool_end', call_id:'job', tool_state:'success', status:'done', output:'incorrect'});
+  show({type:'tool_output', call_id:'job', seq:12, delta:'stale'});
+  show({type:'tool', name:'bash', args:{command:'long job'}, call_id:'job', tool_state:'running', done:false});
+  eq(tool.querySelector('.tool-output').textContent, 'partial', 'duplicate or stale events cannot replace output');
+  eq(tool.querySelector('.status').textContent, 'cancelled · 2s', 'duplicate terminal cannot replace state');
+  check(tool.open && tool.classList.contains('stopped') && !view.tool, 'disclosure and inactive state preserved');
+});
+
+test('completed-looking unknown history can still receive later output and an authoritative failure', () => {
+  // Same projection as control.rs history_projects_trace_fields_and_keeps_old_tool_records_compatible.
+  drawOpening({history:[{type:'tool', name:'mystery', args:{}, call_id:'call-2', tool_state:'unknown',
+    started_at_ms:20, ended_at_ms:22, duration_ms:2, done:true, ok:false, status:'', at:3,
+    output:'unknown tool mystery'}], state:{busy:true}});
+  const tool = log.querySelector('.step');
+  show({type:'tool_output', call_id:'call-2', seq:15, delta:' / later'});
+  eq(tool.querySelector('.tool-output').textContent, 'unknown tool mystery / later', 'unknown snapshot plus delta');
+  show({type:'tool_end', call_id:'call-2', tool_state:'failed', status:'exit 4', output:'failure detail', duration_ms:1000});
+  check(tool.classList.contains('failed') && tool.open, 'later failure is authoritative');
+  eq(tool.querySelector('.status').textContent, 'failed · exit 4 · 1s', 'failure replaces unknown');
+  eq(tool.querySelector('.tool-output').textContent, 'failure detail', 'authoritative nonempty final output');
+  tool.open = false;
+  show({type:'tool_end', call_id:'call-2', tool_state:'failed', status:'exit 4', output:''});
+  check(!tool.open, 'duplicate terminal preserves disclosure');
+  eq(tool.querySelector('.tool-output').textContent, 'failure detail', 'duplicate preserves final output');
+});
+
+test('real running history preserves full snapshot output when live deltas arrive', () => {
+  const initial = 'prefix-'.repeat(1100);
+  drawOpening({history:[{type:'tool', name:'bash', args:{command:'stream'}, call_id:'stream',
+    tool_state:'running', done:false, ok:false, status:'no result', at:null, output:initial, started_at_ms:1000}], state:{busy:true}});
+  const tool = log.querySelector('.step');
+  show({type:'tool_output', call_id:'stream', seq:21, delta:'-next'});
+  eq(tool.querySelector('.tool-output').textContent, initial + '-next', 'snapshot plus first delta');
+  show({type:'tool_output', call_id:'stream', seq:22, delta:'-last'});
+  show({type:'tool_end', name:'bash', call_id:'stream', tool_state:'timed_out', status:'not run', output:'', duration_ms:4000});
+  eq(tool.querySelector('.tool-output').textContent, initial + '-next-last', 'empty terminal output preserves all received content');
+  eq(tool.querySelector('.status').textContent, 'timed_out · 4s', 'timeout without not run');
+  show({type:'tool_end', call_id:'stream', tool_state:'timed_out', output:'wrong'});
+  eq(tool.querySelector('.tool-output').textContent, initial + '-next-last', 'duplicate timeout preserves content');
+});
+
+test('unknown in a closed history is not active but still accepts an identified completion', () => {
+  drawOpening({history:[{type:'tool', name:'bash', args:{command:'unfinished'}, call_id:'orphan',
+    tool_state:'unknown', done:false, ok:false, status:'no result'}], state:{busy:false}});
+  check(!view.tool && !log.querySelector('.step').classList.contains('running'), 'closed history not active');
+  show({type:'tool_end', call_id:'orphan', tool_state:'success', output:'complete'});
+  count(log, '.step', 1);
+  eq(log.querySelector('.status').textContent, 'success', 'identified completion replaces unknown');
+  eq(log.querySelector('.tool-output').textContent, 'complete', 'completion output');
+});
+
+test('thought snapshots accept metadata but reject explicit empty bodies and never expose content', () => {
+  drawOpening({history:[{type:'thought', thought_id:'observed', text:'history secret'}], state:{busy:true},
+    thought_traces:[{thought_id:'metadata'}, {thought_id:'body', text:'snapshot secret'},
+      {thought_id:'blank', text:'  '}, {thought_id:'empty', delta:''}, {thought_id:'null', content:null},
+      {thought_id:'observed', text:'', thought_done:true, ended_at_ms:99}]});
+  count(log, '.trace-thought', 3);
+  eq(view.traceThoughtIds.get('observed').ended_at_ms, 99, 'empty completion updates observed thought');
+  check(!view.traceThoughtIds.has('blank') && !view.traceThoughtIds.has('empty') && !view.traceThoughtIds.has('null'), 'empty body does not create a thought');
+  check(!log.outerHTML.includes('secret'), 'thought bodies never appear');
+  show({type:'reasoning', thought_id:'blank', delta:'live secret'});
+  count(log, '.trace-thought', 4);
+  check(!log.outerHTML.includes('secret'), 'live body also hidden');
+});
+
+test('busy replay restores every unfinished tool and routes ID-less events only if unique', () => {
+  const fragment = document.createDocumentFragment();
+  replay([
+    {type:'tool', call_id:'a', name:'bash', args:{command:'first'}, done:false, tool_state:'running'},
+    {type:'tool', call_id:'b', name:'bash', args:{command:'second'}, done:false},
+    {type:'thought', text:'hidden'}
+  ], true, fragment);
+  log.append(fragment);
+  const tools = log.querySelectorAll('.step');
+  eq(tools.length, 2, 'both tools rendered');
+  check(!view.tool && tools[0].classList.contains('running') && tools[1].classList.contains('running'), 'both active');
+  show({type:'tool_output', delta:'ambiguous'});
+  show({type:'tool_end', call_id:'a', tool_state:'success', output:'first complete'});
+  show({type:'tool_output', delta:'unique'});
+  eq(tools[1].querySelector('.tool-output').textContent, 'unique', 'unique fallback output');
+  show({type:'tool_end', tool_state:'failed', status:'exit 3', output:'second complete'});
+  check(tools[1].classList.contains('failed'), 'unique fallback completion');
+  eq(tools[0].querySelector('.tool-output').textContent, 'first complete', 'ID completion targets first');
+});
+
+test('duplicate output sequence is ignored without suppressing hello and snapshot replacement', () => {
+  show({type:'tool_start', call_id:'a', name:'bash', args:{command:'one'}});
+  show({type:'tool_output', seq:10, call_id:'a', delta:'one'});
+  show({type:'tool_output', seq:10, call_id:'a', delta:'one'});
+  eq(log.querySelector('.tool-output').textContent, 'one', 'duplicate output');
+  show({type:'hello', seq:10, state:{busy:true, marker:'hello'}});
+  eq(view.state.marker, 'hello', 'hello at same seq is processed');
+  drawOpening({history:[{type:'tool', call_id:'b', name:'bash', args:{command:'two'}, done:false}],
+    state:{busy:true}, thought_traces:[{thought_id:'snapshot', started_at_ms:100}]});
+  show({type:'hello', seq:10, state:{busy:true, marker:'snapshot hello'}});
+  eq(view.state.marker, 'snapshot hello', 'snapshot hello is processed');
+  count(log, '.trace-thought', 1);
+  show({type:'tool_output', seq:10, call_id:'b', delta:'new snapshot stream'});
+  eq(log.querySelector('.tool-output').textContent, 'new snapshot stream', 'snapshot reset output sequence tracking');
+});
+
+test('snapshot thoughts deduplicate with history and stream, hide content, and roll back on retry', () => {
+  drawOpening({history:[{type:'thought', thought_id:'a', text:'history private', started_at_ms:100}],
+    state:{busy:true}, thought_traces:[{thought_id:'a', started_at_ms:100},
+      {thought_id:'b', started_at_ms:150, ignored:'snapshot private'}, {thought_id:'  '}, null]});
+  count(log, '.trace-thought', 2);
+  show({type:'reasoning', thought_id:'a', delta:'stream private'});
+  show({type:'reasoning', thought_id:'b', thought_done:true, ended_at_ms:250});
+  count(log, '.trace-thought', 2);
+  check(!log.outerHTML.includes('private'), 'no snapshot, history or stream thought body');
+  show({type:'retry'});
+  count(log, '.trace-thought', 0);
+  show({type:'reasoning', thought_id:'b', delta:'retry private'});
+  count(log, '.trace-thought', 1);
+});
+
+test('elapsed identifies recorded server wall-clock span after snapshot', () => {
+  drawOpening({history:[{type:'tool', call_id:'t', name:'bash', args:{command:'done'}, done:true,
+    tool_state:'success', started_at_ms:1000, ended_at_ms:2000}], state:{busy:true},
+    thought_traces:[{thought_id:'a', started_at_ms:1500, ended_at_ms:4000, thought_done:true}]});
+  show({type:'assistant', text:'done'});
+  const card = log.querySelector('.trace-card');
+  check(card.querySelector('summary').textContent.includes('3s elapsed'), 'span uses endpoints');
+  check(card.querySelector('summary').title.includes('server wall-clock'), 'clock source disclosed');
+});
+
+test('IDs match concurrent tools, deduplicate events, and survive busy replay', () => {
+  show({type:'tool_start', call_id:'a', name:'bash', args:{command:'first'}, started_at_ms:1000});
+  show({type:'tool_start', call_id:'b', name:'bash', args:{command:'second'}, started_at_ms:2000});
+  show({type:'tool_start', call_id:'a', name:'bash', args:{command:'first'}, started_at_ms:1000});
+  show({type:'tool_end', call_id:'b', tool_state:'failed', duration_ms:1000, ended_at_ms:3000});
+  show({type:'tool_end', call_id:'a', tool_state:'success', ended_at_ms:4000, output:'kept'});
+  show({type:'tool_end', call_id:'a', tool_state:'success', ended_at_ms:4000});
+  const tools = log.querySelectorAll('[data-trace-kind=tool]');
+  eq(tools.length, 2, 'deduplicated tools');
+  check(tools[0].textContent.includes('kept'), 'duplicate completion preserves output');
+  check(!tools[0].classList.contains('failed') && tools[1].classList.contains('failed'), 'states matched by ID');
+  endGroup();
+  summary(log.querySelector('.trace-card'), 'Thinking 0 · Tools 2 · 1 failed · 3s elapsed');
+  reset();
+  const fragment = document.createDocumentFragment();
+  replay([{type:'tool', call_id:'resume', name:'bash', args:{command:'resume'}, done:false, started_at_ms:1000}], true, fragment);
+  log.append(fragment);
+  show({type:'tool_end', call_id:'resume', tool_state:'success', ended_at_ms:3000});
+  count(log, '[data-trace-kind=tool]', 1);
+  eq(log.querySelector('.status').textContent, 'success · 2s', 'reconnected completion');
+});
+test('explicitly completed history is not restored as running', () => {
+  const fragment = document.createDocumentFragment();
+  replay([{type:'tool', call_id:'done', name:'bash', args:{command:'finished'}, tool_state:'success'}], true, fragment);
+  log.append(fragment);
+  check(!view.tool, 'completed history should not become active');
+  check(!log.querySelector('.step').classList.contains('running'), 'completed tool not running');
+});
+test('thought completion, deduplication and retry preserve privacy', () => {
+  show({type:'reasoning', thought_id:'x', delta:'private secret', started_at_ms:1000});
+  show({type:'reasoning', thought_id:'x', thought_done:true, ended_at_ms:2000});
+  show({type:'reasoning', thought_id:'x', delta:'more secret'});
+  show({type:'reasoning', thought_id:'y', delta:'another secret'});
+  count(log, '.trace-thought', 2);
+  check(!log.outerHTML.includes('secret'), 'thought content hidden');
+  rollbackCall();
+  show({type:'reasoning', thought_id:'x', delta:'retry secret'});
+  count(log, '.trace-thought', 1);
+});
 test('live reasoning and tools group in order; thinking never leaks', () => {
   const secret1 = 'PRIVATE_THOUGHT_alpha_39', secret2 = 'PRIVATE_THOUGHT_beta_72';
   show({type: 'model_call'});

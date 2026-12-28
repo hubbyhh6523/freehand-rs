@@ -124,7 +124,7 @@ function setup() {
   };
   const add = (node, where) => (where || log).appendChild(node);
   const context = vm.createContext({ view, log, el, add, clearTimeout, document: { createElement: (tag) => new Element(tag) }, icon: () => el("svg") });
-  const names = ["group", "traceThought", "traceEndThought", "traceTool", "traceUpdate", "endGroup", "step", "toolDescription", "addTool", "endTool", "rollbackCall"];
+  const names = ["duration", "group", "traceId", "traceTime", "traceMetadata", "traceThought", "traceEndThought", "traceTool", "traceUpdate", "endGroup", "step", "toolDescription", "addTool", "endTool", "rollbackCall"];
   vm.runInContext(names.map(extract).join("\n\n"), context, { filename: "app.js" });
   return { ...context, view, log };
 }
@@ -256,4 +256,105 @@ test("rollback also updates a group that has already ended", () => {
   assert.equal(thought.parentNode, null);
   assert.ok(app.log.contains(tool.box));
   assert.ok(app.log.contains(work));
+});
+
+
+test("identified thoughts deduplicate and complete without exposing content", () => {
+  const app = setup();
+  app.traceThought({ thought_id: "a", started_at_ms: 1000 });
+  app.traceEndThought();
+  app.traceThought({ thought_id: "a", ended_at_ms: 3000, thought_done: true, delta: "secret" });
+  app.traceThought({ thought_id: "b", started_at_ms: 2500, ended_at_ms: 5000, thought_done: true, delta: "hidden" });
+  assert.equal(thoughts(app.view.group).length, 2);
+  assert.doesNotMatch(summary(cards(app.log)[0]), /observed/);
+  app.endGroup();
+  assert.match(summary(cards(app.log)[0]), /4s/);
+  assert.doesNotMatch(snapshot(app.log), /secret/);
+});
+
+test("elapsed is hidden for incomplete timestamps and uses span rather than summed durations", () => {
+  const app = setup();
+  app.traceThought({ started_at_ms: 1000, ended_at_ms: 3000 });
+  const tool = addTracedTool(app);
+  app.endTool(tool, { tool_state: "success", duration_ms: 2000, started_at_ms: 2000, ended_at_ms: 4000 });
+  assert.doesNotMatch(summary(cards(app.log)[0]), /3s/);
+  app.endGroup();
+  assert.match(summary(cards(app.log)[0]), /observed.*3s/);
+  const other = setup();
+  other.traceThought({ thought_id: "missing", started_at_ms: 1000 });
+  const t = addTracedTool(other);
+  other.endTool(t, { tool_state: "success", started_at_ms: 1000, ended_at_ms: 5000 });
+  other.endGroup();
+  assert.doesNotMatch(summary(cards(other.log)[0]), /4s/);
+});
+
+test("explicit tool state wins over ambiguous legacy result and unknown duration stays hidden", () => {
+  const app = setup();
+  const tool = addTracedTool(app);
+  app.endTool(tool, { tool_state: "unknown", ok: false, status: "error" });
+  assert.equal(tool.box.classList.contains("failed"), false);
+  assert.equal(tool.status.textContent, "unknown · error");
+  app.endTool(tool, { tool_state: "failed", duration_ms: 2000 });
+  assert.equal(tool.box.classList.contains("failed"), true);
+  assert.equal(tool.status.textContent, "failed · 2s");
+});
+
+
+test("explicit running state stays active without inventing output", () => {
+  const app = setup();
+  const tool = addTracedTool(app);
+  app.endTool(tool, { tool_state: "running", duration_ms: 1000 });
+  assert.equal(tool.box.classList.contains("running"), true);
+  assert.equal(tool.output.textContent, "");
+  assert.equal(tool.status.textContent, "running · 1s");
+});
+
+test("blank identified completion cannot create a thought row", () => {
+  const app = setup();
+  app.traceThought({ thought_id: "empty", thought_done: true, delta: " \n" });
+  assert.equal(thoughts(app.log).length, 0);
+  app.traceThought({ thought_id: "seen", delta: "private" });
+  app.traceThought({ thought_id: "seen", thought_done: true, ended_at_ms: 10 });
+  assert.equal(thoughts(app.log).length, 1);
+  assert.equal(thoughts(app.log)[0].ended_at_ms, 10);
+  assert.doesNotMatch(snapshot(app.log), /private/);
+});
+
+test("tool status keeps exit detail and identifies the duration clock", () => {
+  const app = setup();
+  const tool = addTracedTool(app);
+  app.endTool(tool, { tool_state: "failed", status: "exit 42", started_at_ms: 1000, ended_at_ms: 3000 });
+  assert.equal(tool.status.textContent, "failed · exit 42 · 2s");
+  assert.match(tool.status.title, /server wall-clock/);
+  app.endTool(tool, { tool_state: "failed", status: "exit 42", duration_ms: 900 });
+  assert.match(tool.status.title, /supplied by the server/);
+});
+
+test("snapshot metadata deduplicates a thought and remains eligible for rollback", () => {
+  const app = setup();
+  app.traceThought({ thought_id: "snapshot", started_at_ms: 1, snapshot: true });
+  app.traceThought({ thought_id: "snapshot", delta: "private", ended_at_ms: 10, thought_done: true });
+  assert.equal(thoughts(app.log).length, 1);
+  assert.doesNotMatch(snapshot(app.log), /private/);
+  app.rollbackCall();
+  assert.equal(thoughts(app.log).length, 0);
+});
+
+
+test("empty cancellation preserves output and suppresses misleading not-run detail", () => {
+  const app = setup();
+  const tool = addTracedTool(app);
+  tool.output.textContent = "already received";
+  app.endTool(tool, { tool_state: "cancelled", status: "not run", output: "" });
+  assert.equal(tool.output.textContent, "already received");
+  assert.equal(tool.status.textContent, "cancelled");
+  assert.equal(tool.box.classList.contains("stopped"), true);
+  const empty = addTracedTool(app);
+  app.endTool(empty, { tool_state: "timed_out", status: "not run", output: "" });
+  assert.equal(empty.output.textContent, "(no output)");
+  assert.equal(empty.status.textContent, "timed_out");
+  const running = addTracedTool(app);
+  app.endTool(running, { tool_state: "running", status: "not run", output: "" });
+  assert.equal(running.status.textContent, "running · not run");
+  assert.equal(running.output.textContent, "");
 });

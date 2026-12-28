@@ -11,7 +11,7 @@
 //! another thread needs mid-turn (cancel, queue, take pending) goes through the agent's
 //! shared handle, as the Python original reaches the same state through attributes.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -152,6 +152,62 @@ fn py_float(v: Option<&Value>) -> f64 {
     }
 }
 
+/// Copy the optional observability fields without changing the old wire shape.
+/// A few old journals and providers do not have any of these keys.
+fn copy_optional_fields(from: &Map<String, Value>, to: &mut Map<String, Value>, fields: &[&str]) {
+    for field in fields {
+        if let Some(value) = from.get(*field) {
+            to.insert((*field).to_string(), value.clone());
+        }
+    }
+}
+
+/// Explicit optional SSE fields keep the wire schema visible to the contract checker.
+fn copy_trace_wire_fields(from: &Map<String, Value>, event: &mut Map<String, Value>) {
+    if let Some(value) = from.get("call_id") {
+        event.insert("call_id".into(), value.clone());
+    }
+    if let Some(value) = from.get("tool_state") {
+        event.insert("tool_state".into(), value.clone());
+    }
+    if let Some(value) = from.get("thought_id") {
+        event.insert("thought_id".into(), value.clone());
+    }
+    if let Some(value) = from.get("thought_done") {
+        event.insert("thought_done".into(), value.clone());
+    }
+    if let Some(value) = from.get("started_at_ms") {
+        event.insert("started_at_ms".into(), value.clone());
+    }
+    if let Some(value) = from.get("ended_at_ms") {
+        event.insert("ended_at_ms".into(), value.clone());
+    }
+    if let Some(value) = from.get("duration_ms") {
+        event.insert("duration_ms".into(), value.clone());
+    }
+}
+
+fn copy_optional_result_fields(
+    entry: &mut Map<String, Value>,
+    result: Option<&Map<String, Value>>,
+    fields: &[&str],
+) {
+    if let Some(result) = result {
+        copy_optional_fields(result, entry, fields);
+    }
+}
+
+/// `tool_state` is authoritative when present. In particular, `unknown` is not
+/// success: it means the old/partial protocol did not establish an outcome.
+fn tool_ok(state: Option<&Value>, fallback: bool) -> bool {
+    match state.and_then(Value::as_str) {
+        Some("success") => true,
+        Some("failed" | "cancelled" | "unknown") => false,
+        Some(_) => false,
+        None => fallback,
+    }
+}
+
 fn now_s() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -202,6 +258,25 @@ fn history_each_records(
     // known-calls index loads lazily, only for an old-format cut.
     let mut known = export::LazyKnown::new(d);
     let events = records.unwrap_or_else(|| export::journal(d));
+    // Older export projections may not yet copy every optional reasoning field.
+    // Keep the raw metadata by thought id so history remains lossless when it is present.
+    let reasoning_metadata: HashMap<String, Map<String, Value>> = events
+        .iter()
+        .filter_map(|event| {
+            let event = event.as_object()?;
+            if event.get("kind").and_then(Value::as_str) != Some("reasoning") {
+                return None;
+            }
+            let thought_id = event.get("thought_id").and_then(Value::as_str)?.to_string();
+            let mut fields = Map::new();
+            copy_optional_fields(
+                event,
+                &mut fields,
+                &["thought_id", "started_at_ms", "ended_at_ms", "thought_done"],
+            );
+            Some((thought_id, fields))
+        })
+        .collect();
     if !stored.is_empty() {
         let mut stored = stored.iter().skip(image_offset.max(0) as usize);
         for ev in &events {
@@ -223,7 +298,13 @@ fn history_each_records(
         let Some(e) = e.as_object() else { continue };
         let kind = e.get("kind").and_then(Value::as_str).unwrap_or_default();
         let get = |key: &str| e.get(key).cloned().unwrap_or(Value::Null);
-        match kind {
+        // Tool names share the timeline kind namespace. Export marks collisions
+        // so that even names such as user or rewind reach the tool branch.
+        match if e.get("tool_source") == Some(&Value::Bool(true)) {
+            "__marked_tool"
+        } else {
+            kind
+        } {
             "user" => {
                 let queued = truthy(e.get("queued"));
                 let mut entry = obj(json!({
@@ -248,9 +329,26 @@ fn history_each_records(
             "assistant" => push!(obj(json!({
                 "type": "assistant", "text": get("text"), "at": get("ts"),
             }))),
-            "reasoning" => push!(obj(json!({
-                "type": "thought", "text": get("text"), "at": get("ts"),
-            }))),
+            "reasoning" => {
+                let mut entry = obj(json!({
+                    "type": "thought", "text": get("text"), "at": get("ts"),
+                }));
+                copy_optional_fields(
+                    e,
+                    &mut entry,
+                    &["thought_id", "started_at_ms", "ended_at_ms", "thought_done"],
+                );
+                if let Some(thought_id) = entry.get("thought_id").and_then(Value::as_str) {
+                    if let Some(raw) = reasoning_metadata.get(thought_id) {
+                        copy_optional_fields(
+                            raw,
+                            &mut entry,
+                            &["thought_id", "started_at_ms", "ended_at_ms", "thought_done"],
+                        );
+                    }
+                }
+                push!(entry);
+            }
             "finish" => push!(obj(json!({
                 "type": "finish", "summary": get("summary"), "at": get("ts"),
             }))),
@@ -306,7 +404,7 @@ fn history_each_records(
                 "type": "changes", "files": get("files"),
                 "commit": get("commit"), "to": get("to"),
             }))),
-            "bash" | "apply_patch" | "view_image" | "spawn_subagent" => {
+            _ if e.contains_key("args") && e.contains_key("result") => {
                 let result = e.get("result").and_then(Value::as_object);
                 let args = e
                     .get("args")
@@ -318,18 +416,72 @@ fn history_each_records(
                 } else {
                     args
                 };
+                let result_map = result.filter(|r| !r.is_empty());
+                // New trace exports put the terminal payload on the folded tool entry,
+                // not only in the legacy nested result.  A terminal state is authoritative
+                // even when the execution result itself is null (notably cancellation).
+                let terminal = e.get("ended_at_ms").is_some()
+                    || e.get("tool_state")
+                        .and_then(Value::as_str)
+                        .is_some_and(|state| matches!(state, "success" | "failed" | "cancelled"));
+                let trace_output = e.get("output").filter(|output| !output.is_null());
+                let output = trace_output
+                    .or_else(|| result_map.and_then(|result| result.get("output")))
+                    .filter(|output| !output.is_null());
                 let mut entry = obj(json!({
                     "type": "tool", "name": kind, "args": args,
-                    "done": result.is_some_and(|r| !r.is_empty()),
-                    "ok": true, "status": "",
-                    "at": result.map(|r| r.get("ts").cloned().unwrap_or(Value::Null))
-                        .unwrap_or(Value::Null),
+                    "done": result_map.is_some() || terminal,
+                    "ok": tool_ok(e.get("tool_state"), result_map.is_some()
+                        || (kind == "bash" && e.get("call_id").is_none())), "status": "",
+                    "at": result_map.map(|r| r.get("ts").cloned().unwrap_or(Value::Null))
+                        .unwrap_or_else(|| e.get("ended_at_ms").cloned().unwrap_or(Value::Null)),
                 }));
+                copy_optional_result_fields(
+                    &mut entry,
+                    result_map,
+                    &[
+                        "call_id",
+                        "tool_state",
+                        "started_at_ms",
+                        "ended_at_ms",
+                        "duration_ms",
+                    ],
+                );
+                copy_optional_fields(
+                    e,
+                    &mut entry,
+                    &[
+                        "call_id",
+                        "tool_state",
+                        "started_at_ms",
+                        "ended_at_ms",
+                        "duration_ms",
+                    ],
+                );
+                if let Some(output) = output {
+                    if trace_output.is_some() || !matches!(kind, "apply_patch" | "view_image") {
+                        let text = py_str(Some(output));
+                        let text = if kind == "bash" && trace_output.is_some() {
+                            bash_parts(&text).0
+                        } else {
+                            text
+                        };
+                        entry.insert("output".into(), json!(clip(&text, OUTPUT_MAX)));
+                    }
+                }
+                if result_map.is_none() && terminal {
+                    entry.insert("done".into(), json!(true));
+                    entry.insert("ok".into(), json!(tool_ok(e.get("tool_state"), false)));
+                    if let Some(state) = e.get("tool_state").and_then(Value::as_str) {
+                        entry.insert("status".into(), json!(state));
+                    }
+                }
                 if kind == "bash" {
-                    if let Some(result) = result.filter(|r| !r.is_empty()) {
+                    if let Some(result) = result_map {
                         let took = format!("{:.1}s", py_float(result.get("duration_s")));
-                        let ok =
-                            py_int(result.get("exit_code")) == 0 && !truthy(result.get("killed"));
+                        let ok = result.get("exit_code").is_some_and(|code| {
+                            code.as_i64() == Some(0) || code.as_str() == Some("0")
+                        }) && !truthy(result.get("killed"));
                         // Bounded read, on demand: prefetching outputs in
                         // parallel batches measured slower on this CPU
                         // quota and raised the peak by ~22 MB, so each
@@ -340,12 +492,30 @@ fn history_each_records(
                             .and_then(|a| a.get("command"))
                             .and_then(Value::as_str);
                         let path = export::py_str_always(result.get("output"), "None");
-                        entry.insert(
-                            "output".into(),
-                            json!(agent::bash_output_clipped_at(
-                                &path, command, 65_536, OUTPUT_MAX
-                            )),
-                        );
+                        let file_output =
+                            agent::bash_output_clipped_at(&path, command, 65_536, OUTPUT_MAX);
+                        // The terminal trace contains the provider-visible result;
+                        // use it when the archived output cannot be read.
+                        let output = if file_output.is_empty() {
+                            trace_output
+                                .and_then(Value::as_str)
+                                .map(|text| bash_parts(text).0)
+                                .unwrap_or(file_output)
+                        } else {
+                            file_output
+                        };
+                        if output.is_empty()
+                            && trace_output.is_none()
+                            && matches!(
+                                e.get("tool_state").and_then(Value::as_str),
+                                Some("cancelled" | "unknown")
+                            )
+                        {
+                            entry.insert("output".into(), Value::Null);
+                        } else {
+                            entry.insert("output".into(), json!(clip(&output, OUTPUT_MAX)));
+                        }
+                        let ok = tool_ok(entry.get("tool_state"), ok);
                         entry.insert("ok".into(), json!(ok));
                         entry.insert(
                             "status".into(),
@@ -359,16 +529,23 @@ fn history_each_records(
                         );
                     }
                 } else if kind == "spawn_subagent" {
-                    if let Some(result) = result.filter(|r| !r.is_empty()) {
-                        entry.insert(
-                            "output".into(),
-                            json!(clip(&py_str(result.get("output")), OUTPUT_MAX)),
-                        );
+                    if let Some(result) = result_map {
+                        if trace_output.is_none() {
+                            if let Some(output) =
+                                result.get("output").filter(|value| !value.is_null())
+                            {
+                                entry.insert(
+                                    "output".into(),
+                                    json!(clip(&py_str(Some(output)), OUTPUT_MAX)),
+                                );
+                            }
+                        }
                         entry.insert(
                             "status".into(),
                             json!(format!("{:.1}s", py_float(result.get("duration_s")))),
                         );
-                    } else {
+                        entry.insert("ok".into(), json!(tool_ok(entry.get("tool_state"), true)));
+                    } else if e.get("ended_at_ms").is_none() {
                         entry.insert("ok".into(), json!(false));
                         entry.insert(
                             "status".into(),
@@ -379,7 +556,7 @@ fn history_each_records(
                             }),
                         );
                     }
-                } else if result.is_none_or(|r| r.is_empty()) {
+                } else if result_map.is_none() && e.get("ended_at_ms").is_none() {
                     entry.insert("ok".into(), json!(false));
                     entry.insert(
                         "status".into(),
@@ -388,6 +565,39 @@ fn history_each_records(
                         } else {
                             "no result"
                         }),
+                    );
+                }
+                if terminal {
+                    if let Some(state) = e.get("tool_state").and_then(Value::as_str) {
+                        entry.insert("status".into(), json!(state));
+                    }
+                    entry.insert(
+                        "ok".into(),
+                        json!(tool_ok(
+                            e.get("tool_state"),
+                            entry.get("ok").and_then(Value::as_bool).unwrap_or(false)
+                        )),
+                    );
+                }
+                if result_map.is_some() && kind != "bash" && kind != "spawn_subagent" {
+                    if !matches!(kind, "apply_patch" | "view_image")
+                        && entry.get("output").is_none()
+                    {
+                        if let Some(output) = result_map.and_then(|r| r.get("output")) {
+                            entry.insert(
+                                "output".into(),
+                                json!(clip(&py_str(Some(output)), OUTPUT_MAX)),
+                            );
+                        }
+                    }
+                    let fallback_ok = !result_map
+                        .and_then(|r| r.get("output"))
+                        .map(|value| py_str(Some(value)))
+                        .unwrap_or_default()
+                        .starts_with(&format!("unknown tool {}", kind));
+                    entry.insert(
+                        "ok".into(),
+                        json!(tool_ok(entry.get("tool_state"), fallback_ok)),
                     );
                 }
                 push!(entry);
@@ -776,6 +986,9 @@ pub fn doing(
                     map.insert(k, v);
                 }
             }
+            if let Some(call_id) = event.get("call_id") {
+                map.insert("call_id".into(), call_id.clone());
+            }
             Some(map)
         }
         "retry" => make("retrying", Vec::new()),
@@ -789,6 +1002,9 @@ pub fn doing(
 fn bash_parts(result: &str) -> (String, bool, String) {
     let (body, tail) = match result.rsplit_once('\n') {
         Some((body, tail)) if tail.starts_with('[') => (body.to_string(), tail.to_string()),
+        None if result.starts_with('[') && result.ends_with(']') => {
+            (String::new(), result.to_string())
+        }
         _ => (result.to_string(), String::new()),
     };
     let ok = tail.starts_with("[exit 0");
@@ -892,6 +1108,12 @@ struct State {
     last_snap: Option<SnapshotEvent>,
     retry: Option<Map<String, Value>>,
     doing: Option<Map<String, Value>>,
+    /// Live tool output keyed by call_id, retained until tool_end so a cancelled
+    /// end event can carry the output already shown to the interface.
+    tool_output: HashMap<String, String>,
+    /// Current attempt's visible thought metadata, captured with the SSE seq.
+    /// Thought content is never copied into this snapshot.
+    thought_traces: Vec<Map<String, Value>>,
     transport_notice: Option<Map<String, Value>>,
     seq: i64,
     /// Event envelope: the last model-call turn seen, stamped onto events
@@ -927,6 +1149,12 @@ impl State {
             .and_then(Value::as_str)
             .map(str::to_string)
     }
+}
+
+struct OpeningSnapshot {
+    said: String,
+    seq: i64,
+    thoughts: Vec<Map<String, Value>>,
 }
 
 struct Inner {
@@ -1002,6 +1230,59 @@ impl Inner {
                 state.retry = None;
             }
             state.doing = doing(&event, state.doing.as_ref());
+            // Keep the metadata snapshot and its event cursor under the same lock.
+            // A failed/retried attempt is discarded before its replacement arrives.
+            if matches!(
+                kind.as_str(),
+                "model_call" | "retry" | "transport_fallback" | "turn_end"
+            ) {
+                state.thought_traces.clear();
+            } else if matches!(kind.as_str(), "reasoning" | "block_end") {
+                if let Some(id) = event
+                    .get("thought_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    let found = state.thought_traces.iter().position(|entry| {
+                        entry.get("thought_id").and_then(Value::as_str) == Some(id)
+                    });
+                    let visible = kind == "reasoning"
+                        && event
+                            .get("delta")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| !text.trim().is_empty());
+                    if found.is_some() || visible {
+                        let index = found.unwrap_or_else(|| {
+                            state.thought_traces.push(obj(json!({"thought_id": id})));
+                            state.thought_traces.len() - 1
+                        });
+                        copy_optional_fields(
+                            &event,
+                            &mut state.thought_traces[index],
+                            &["started_at_ms", "ended_at_ms", "thought_done"],
+                        );
+                    }
+                }
+            }
+            if kind == "tool_output" {
+                if let (Some(call_id), Some(delta)) = (
+                    event.get("call_id").and_then(Value::as_str),
+                    event.get("delta").and_then(Value::as_str),
+                ) {
+                    let output = state.tool_output.entry(call_id.to_string()).or_default();
+                    output.push_str(delta);
+                    if output.chars().count() > OUTPUT_MAX {
+                        *output = output
+                            .chars()
+                            .rev()
+                            .take(OUTPUT_MAX)
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect();
+                    }
+                }
+            }
             if kind == "transport_fallback" {
                 state.transport_notice = Some(event.clone());
             } else if matches!(kind.as_str(), "model_call" | "turn_end") {
@@ -1097,15 +1378,24 @@ impl Inner {
     /// The (said, seq) to open with, once the journal stood still while the
     /// history was read: a reply that moved from the live buffer into the
     /// journal during the read is in the history, not repeated in `said`.
-    fn opening_said(&self, size: u64) -> Option<(String, i64)> {
-        let (mut said, start, seq) = {
+    fn opening_said(&self, size: u64) -> Option<OpeningSnapshot> {
+        let (mut said, start, seq, thoughts) = {
             let state = self.state();
-            (state.said.clone(), state.reply_start, state.seq)
+            (
+                state.said.clone(),
+                state.reply_start,
+                state.seq,
+                state.thought_traces.clone(),
+            )
         };
         if !said.is_empty() && self.reply_written(start, size) {
             said = String::new();
         }
-        (size == self.journal_size()).then_some((said, seq))
+        (size == self.journal_size()).then_some(OpeningSnapshot {
+            said,
+            seq,
+            thoughts,
+        })
     }
 
     /// Whether another Freehand process runs a turn of this session now: it holds the
@@ -1223,11 +1513,21 @@ impl Inner {
                         self.emit(obj(json!({"type": "text", "delta": delta})));
                     }
                     "response.reasoning_summary_text.delta" => {
-                        self.emit(obj(json!({"type": "reasoning", "delta": delta})));
+                        let mut out = obj(json!({"type": "reasoning", "delta": delta}));
+                        copy_trace_wire_fields(&data, &mut out);
+                        if let Some(stream_data) = data.get("data").and_then(Value::as_object) {
+                            copy_trace_wire_fields(stream_data, &mut out);
+                        }
+                        self.emit(out);
                     }
-                    "response.output_item.done"
-                    | "response.completed"
-                    | "response.reasoning_summary_part.done" => {
+                    "response.reasoning_summary_part.done" => {
+                        // Keep the existing event type and publish completion metadata only
+                        // when the provider supplied a real summary-part boundary.
+                        let mut out = obj(json!({"type": "block_end"}));
+                        copy_trace_wire_fields(&data, &mut out);
+                        self.emit(out);
+                    }
+                    "response.output_item.done" | "response.completed" => {
                         self.emit(obj(json!({"type": "block_end"})));
                     }
                     _ => {}
@@ -1235,30 +1535,61 @@ impl Inner {
             }
             "tool_start" => {
                 let name = data.get("name").cloned().unwrap_or(Value::Null);
-                self.emit(obj(json!({
+                let mut event = obj(json!({
                     "type": "tool_start", "name": name,
                     "args": data.get("args").cloned().unwrap_or(Value::Null),
-                })));
+                }));
+                copy_trace_wire_fields(&data, &mut event);
+                self.emit(event);
                 if data.get("name").and_then(Value::as_str) == Some("bash") {
-                    self.follow_output();
+                    self.follow_output(data.get("call_id").cloned());
                 }
             }
             "tool_end" => {
                 if let Some(tail) = self.state().tail.clone() {
                     tail.store(true, Ordering::SeqCst);
                 }
+                let has_result = data.get("result").is_some_and(|value| !value.is_null());
                 let result = py_str(data.get("result"));
-                let (output, ok, status) =
+                let result_empty = result.is_empty();
+                let call_id = data
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let prior_output = call_id
+                    .as_deref()
+                    .and_then(|id| self.state().tool_output.get(id).cloned());
+                let (output, fallback_ok, status) =
                     if data.get("name").and_then(Value::as_str) == Some("bash") {
                         bash_parts(&result)
                     } else {
-                        (result, true, String::new())
+                        let ok = data.get("result").is_some_and(|v| !v.is_null())
+                            && !result.starts_with("unknown tool ");
+                        (result, ok, String::new())
                     };
-                self.emit(obj(json!({
+                let mut event = obj(json!({
                     "type": "tool_end",
                     "name": data.get("name").cloned().unwrap_or(Value::Null),
-                    "output": clip(&output, OUTPUT_MAX), "ok": ok, "status": status,
-                })));
+                    "output": if has_result {
+                        Some(clip(
+                            if result_empty { prior_output.as_deref().unwrap_or(&output) } else { &output },
+                            OUTPUT_MAX,
+                        ))
+                    } else {
+                        prior_output.as_deref().map(|text| clip(text, OUTPUT_MAX))
+                    },
+                    "ok": tool_ok(data.get("tool_state"), fallback_ok),
+                    "status": if data.get("tool_state").and_then(Value::as_str) == Some("cancelled") {
+                        "cancelled".to_string()
+                    } else if status == "not run" && data.get("tool_state").and_then(Value::as_str) == Some("unknown") {
+                        String::new()
+                    } else { status },
+                }));
+                copy_trace_wire_fields(&data, &mut event);
+                self.emit(event);
+                if let Some(call_id) = call_id {
+                    self.state().tool_output.remove(&call_id);
+                }
             }
             "compaction_start" => self.emit(obj(json!({"type": "compaction_start"}))),
             "compaction" | "compaction_failed" => {
@@ -1327,7 +1658,7 @@ impl Inner {
         }
     }
 
-    fn follow_output(&self) {
+    fn follow_output(&self, call_id: Option<Value>) {
         // While a command runs, pass on what it prints. The runtime writes a command's
         // output to a file of its own as it comes; that file is read here, so the runtime
         // does not have to know anybody is watching.
@@ -1404,7 +1735,11 @@ impl Inner {
                         }
                         if !text.is_empty() && !done {
                             sent += text.chars().count();
-                            inner.emit(obj(json!({"type": "tool_output", "delta": text})));
+                            let mut event = obj(json!({"type": "tool_output", "delta": text}));
+                            if let Some(call_id) = &call_id {
+                                event.insert("call_id".into(), call_id.clone());
+                            }
+                            inner.emit(event);
                         }
                     }
                     if done {
@@ -1639,6 +1974,8 @@ impl Controller {
                 last_snap: None,
                 retry: None,
                 doing: None,
+                tool_output: HashMap::new(),
+                thought_traces: Vec::new(),
                 transport_notice: None,
                 seq: 0,
                 last_turn: None,
@@ -2768,9 +3105,11 @@ impl Controller {
             } else {
                 obj(json!({"history": history(&self.inner.dir)}))
             };
-            if let Some((said, seq)) = self.inner.opening_said(size) {
-                page.insert("said".into(), json!(said));
-                page.insert("seq".into(), json!(seq));
+            if let Some(snapshot) = self.inner.opening_said(size) {
+                page.insert("said".into(), json!(snapshot.said));
+                page.insert("seq".into(), json!(snapshot.seq));
+                page.insert("boot".into(), json!(self.inner.shared.boot()));
+                page.insert("thought_traces".into(), json!(snapshot.thoughts));
                 return Some(page);
             }
         }
@@ -2784,8 +3123,8 @@ impl Controller {
         for _ in 0..3 {
             let size = self.inner.journal_size();
             write(&self.inner.dir);
-            if let Some(pair) = self.inner.opening_said(size) {
-                return Some(pair);
+            if let Some(snapshot) = self.inner.opening_said(size) {
+                return Some((snapshot.said, snapshot.seq));
             }
         }
         None
@@ -2843,6 +3182,10 @@ impl Controller {
             .unwrap_or_else(|e| e.into_inner())
             .push((id, Arc::new(listener)));
         (id, missed, seq)
+    }
+
+    pub(crate) fn boot(&self) -> &str {
+        self.inner.shared.boot()
     }
 
     pub fn state(&self) -> Map<String, Value> {
@@ -4888,6 +5231,345 @@ mod tests {
     }
 
     #[test]
+    fn observe_projects_trace_fields_and_reasoning_metadata() {
+        let root = temp_root("observe-trace");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+        ctl.inner.observe(
+            "stream",
+            &json!({
+                "event": "response.reasoning_summary_text.delta",
+                "data": {
+                    "delta": "thinking",
+                    "thought_id": "thought-1",
+                    "started_at_ms": 10,
+                    "ended_at_ms": 11,
+                    "thought_done": true,
+                },
+            }),
+        );
+        ctl.inner.observe(
+            "tool_start",
+            &json!({
+                "name": "mystery", "args": {}, "call_id": "call-1",
+                "started_at_ms": 20,
+            }),
+        );
+        ctl.inner.observe(
+            "tool_end",
+            &json!({
+                "name": "mystery", "result": "unknown tool mystery", "call_id": "call-1",
+                "tool_state": "unknown", "started_at_ms": 20, "ended_at_ms": 22,
+                "duration_ms": 2,
+            }),
+        );
+        ctl.inner.observe(
+            "tool_end",
+            &json!({"name": "spawn_subagent", "result": "failed to spawn",
+                    "tool_state": "failed", "call_id": "call-4"}),
+        );
+        let events = ctl.replay_after(0).unwrap();
+        assert_eq!(events[3]["ok"], json!(false));
+        assert_eq!(events[3]["output"], json!("failed to spawn"));
+        assert_eq!(events[0]["type"], json!("reasoning"));
+        assert_eq!(events[0]["thought_id"], json!("thought-1"));
+        assert_eq!(events[0]["thought_done"], json!(true));
+        assert_eq!(events[1]["type"], json!("tool_start"));
+        assert_eq!(events[1]["call_id"], json!("call-1"));
+        assert_eq!(events[2]["type"], json!("tool_end"));
+        assert_eq!(events[2]["ok"], json!(false));
+        assert_eq!(events[2]["tool_state"], json!("unknown"));
+        assert_eq!(events[2]["duration_ms"], json!(2));
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn history_projects_trace_fields_and_keeps_old_tool_records_compatible() {
+        let root = temp_root("history-trace");
+        append_journal(
+            &root,
+            &[
+                json!({
+                    "kind": "tool_call", "tool": "mystery", "args": "{}",
+                    "call_id": "call-2", "started_at_ms": 20,
+                }),
+                json!({
+                    "kind": "tool_result", "tool": "mystery", "output": "unknown tool mystery",
+                    "call_id": "call-2", "tool_state": "unknown", "started_at_ms": 20,
+                    "ended_at_ms": 22, "duration_ms": 2, "ts": 3,
+                }),
+                json!({"kind": "tool_call", "tool": "missing", "args": "{}",
+                       "call_id": "call-3", "started_at_ms": 25}),
+                json!({"kind": "trace_tool_end", "tool": "missing", "call_id": "call-3",
+                       "tool_state": "failed", "started_at_ms": 25,
+                       "ended_at_ms": 26, "duration_ms": 1}),
+                json!({
+                    "kind": "reasoning", "text": "thinking", "thought_id": "thought-2",
+                    "started_at_ms": 30, "ended_at_ms": 31, "thought_done": true,
+                }),
+                json!({"kind": "tool_call", "tool": "bash", "args": "{}"}),
+                json!({
+                    "kind": "tool_result", "tool": "bash", "exit_code": 0,
+                    "output": "", "duration_s": 0.1,
+                }),
+            ],
+        );
+        let shown = history(&root);
+        let mystery = shown
+            .iter()
+            .find(|entry| entry["type"] == json!("tool") && entry["name"] == json!("mystery"))
+            .unwrap();
+        assert_eq!(mystery["call_id"], json!("call-2"));
+        assert_eq!(mystery["tool_state"], json!("unknown"));
+        assert_eq!(mystery["ok"], json!(false));
+        assert_eq!(mystery["duration_ms"], json!(2));
+        assert_eq!(mystery["output"], json!("unknown tool mystery"));
+        let missing = shown
+            .iter()
+            .find(|entry| entry["name"] == json!("missing"))
+            .unwrap();
+        assert_eq!(missing["done"], json!(true));
+        assert_eq!(missing["ok"], json!(false));
+        assert_eq!(missing["status"], json!("failed"));
+        let thought = shown
+            .iter()
+            .find(|entry| entry["type"] == json!("thought"))
+            .unwrap();
+        assert_eq!(thought["thought_id"], json!("thought-2"));
+        assert_eq!(thought["thought_done"], json!(true));
+        let old = shown
+            .iter()
+            .find(|entry| entry["type"] == json!("tool") && entry["name"] == json!("bash"))
+            .unwrap();
+        assert!(old.get("call_id").is_none());
+        assert_eq!(old["ok"], json!(true));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn doing_keeps_active_tool_call_id() {
+        let active = doing(
+            &obj(json!({
+                "type": "tool_start", "name": "bash", "call_id": "live-1",
+                "args": {"command": "printf x"}
+            })),
+            None,
+        )
+        .unwrap();
+        assert_eq!(active["call_id"], json!("live-1"));
+    }
+
+    #[test]
+    fn history_reads_top_level_trace_output_and_terminal_state() {
+        let root = temp_root("history-top-level-trace");
+        append_journal(
+            &root,
+            &[
+                json!({
+                    "kind": "tool_call", "tool": "custom", "args": "{}",
+                    "call_id": "c1", "started_at_ms": 10,
+                }),
+                json!({
+                    "kind": "trace_tool_end", "tool": "custom", "call_id": "c1",
+                    "tool_state": "cancelled", "started_at_ms": 10, "ended_at_ms": 12,
+                    "duration_ms": 2, "output": "partial output",
+                }),
+            ],
+        );
+        let item = history(&root)
+            .into_iter()
+            .find(|e| e.get("name") == Some(&json!("custom")))
+            .unwrap();
+        assert_eq!(item["done"], json!(true));
+        assert_eq!(item["ok"], json!(false));
+        assert_eq!(item["status"], json!("cancelled"));
+        assert_eq!(item["output"], json!("partial output"));
+        assert_eq!(item["duration_ms"], json!(2));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn new_tool_call_without_terminal_state_is_not_success() {
+        let root = temp_root("history-active-trace");
+        append_journal(
+            &root,
+            &[
+                json!({"kind": "tool_call", "tool": "custom", "args": "{}",
+                    "call_id": "active", "started_at_ms": 10}),
+                json!({"kind": "tool_call", "tool": "bash", "args": "{}",
+                    "call_id": "active-bash", "started_at_ms": 11}),
+            ],
+        );
+        let item = history(&root)
+            .into_iter()
+            .find(|e| e.get("name") == Some(&json!("custom")))
+            .unwrap();
+        assert_eq!(item["done"], json!(false));
+        assert_eq!(item["ok"], json!(false));
+        let bash = history(&root)
+            .into_iter()
+            .find(|e| e.get("name") == Some(&json!("bash")))
+            .unwrap();
+        assert_eq!(bash["done"], json!(false));
+        assert_eq!(bash["ok"], json!(false));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn history_projects_colliding_tool_names_from_real_journal_records() {
+        let root = temp_root("history-colliding-tools");
+        let mut records = vec![json!({"kind": "user", "text": "first", "ts": 1})];
+        for (i, name) in [
+            "user",
+            "reasoning",
+            "turn_end",
+            "rewind",
+            "assistant",
+            "finish",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let id = format!("call-{i}");
+            records.push(json!({"kind": "tool_call", "tool": name, "args": "{}",
+                "call_id": id, "started_at_ms": 10}));
+            records.push(
+                json!({"kind": "trace_tool_end", "tool": name, "call_id": id,
+                "tool_state": "failed", "output": format!("unknown tool {name}"),
+                "started_at_ms": 10, "ended_at_ms": 12, "duration_ms": 2}),
+            );
+        }
+        records.push(json!({"kind": "user", "text": "second", "ts": 2}));
+        append_journal(&root, &records);
+        let shown = history(&root);
+        assert_eq!(shown.len(), 8, "{shown:?}");
+        assert_eq!(shown[0]["n"], json!(0));
+        assert_eq!(shown[7]["n"], json!(1));
+        for (entry, name) in shown[1..7].iter().zip([
+            "user",
+            "reasoning",
+            "turn_end",
+            "rewind",
+            "assistant",
+            "finish",
+        ]) {
+            assert_eq!(entry["type"], json!("tool"));
+            assert_eq!(entry["name"], json!(name));
+            assert_eq!(entry["done"], json!(true));
+            assert_eq!(entry["ok"], json!(false));
+            assert_eq!(entry["output"], json!(format!("unknown tool {name}")));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn history_uses_terminal_output_when_result_or_bash_archive_is_missing() {
+        let root = temp_root("history-trace-fallback");
+        let missing = root.join("missing-bash-output");
+        append_journal(
+            &root,
+            &[
+                json!({"kind":"tool_call", "tool":"custom", "args":"{}", "call_id":"a", "started_at_ms":10}),
+                json!({"kind":"trace_tool_end", "tool":"custom", "call_id":"a", "tool_state":"failed",
+                "output":"validation error", "started_at_ms":10, "ended_at_ms":11, "duration_ms":1}),
+                json!({"kind":"tool_call", "tool":"bash", "args":"{\"command\":\"echo x\"}", "call_id":"b", "started_at_ms":20}),
+                json!({"kind":"tool_result", "tool":"bash", "call_id":"b", "exit_code":2,
+                "duration_s":0.1, "output":missing, "ts":1}),
+                json!({"kind":"trace_tool_end", "tool":"bash", "call_id":"b", "tool_state":"failed",
+                "output":"some error\n[exit 2, 0.1s]", "started_at_ms":20, "ended_at_ms":21, "duration_ms":1}),
+                json!({"kind":"tool_call", "tool":"bash", "args":"{}", "call_id":"c", "started_at_ms":30}),
+                json!({"kind":"trace_tool_end", "tool":"bash", "call_id":"c", "tool_state":"failed",
+                "output":"invalid command", "started_at_ms":30, "ended_at_ms":31, "duration_ms":1}),
+                json!({"kind":"tool_call", "tool":"spawn_subagent", "args":"{}", "call_id":"d", "started_at_ms":40}),
+                json!({"kind":"trace_tool_end", "tool":"spawn_subagent", "call_id":"d", "tool_state":"cancelled",
+                "started_at_ms":40, "ended_at_ms":41, "duration_ms":1}),
+                json!({"kind":"tool_call", "tool":"bash", "args":"{}", "call_id":"e", "started_at_ms":50}),
+                json!({"kind":"tool_result", "tool":"bash", "call_id":"e", "output":missing, "duration_s":0.1}),
+                json!({"kind":"trace_tool_end", "tool":"bash", "call_id":"e", "tool_state":"unknown",
+                "started_at_ms":50, "ended_at_ms":51, "duration_ms":1}),
+            ],
+        );
+        let shown = history(&root);
+        assert_eq!(shown.len(), 5, "{shown:?}");
+        assert_eq!(shown[0]["output"], json!("validation error"));
+        assert_eq!(shown[1]["output"], json!("some error"));
+        assert_eq!(shown[2]["output"], json!("invalid command"));
+        assert!(shown[3].get("output").is_none() || shown[3]["output"].is_null());
+        assert_eq!(shown[3]["status"], json!("cancelled"));
+        assert_eq!(shown[4]["tool_state"], json!("unknown"));
+        assert_eq!(shown[4]["output"], Value::Null);
+        for entry in &shown {
+            assert_eq!(entry["ok"], json!(false), "{entry:?}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn history_bash_without_exit_code_does_not_default_to_success() {
+        let root = temp_root("history-bash-no-exit");
+        append_journal(
+            &root,
+            &[
+                json!({"kind":"tool_call", "tool":"bash", "args":"{}"}),
+                json!({"kind":"tool_result", "tool":"bash", "duration_s":0.1, "output":""}),
+            ],
+        );
+        let shown = history(&root);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0]["type"], json!("tool"));
+        assert_eq!(shown[0]["ok"], json!(false));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bash_result_with_only_exit_tail_has_no_output() {
+        assert_eq!(
+            bash_parts("[exit 0, 0.1s]"),
+            (String::new(), true, "0.1s".into())
+        );
+        assert_eq!(
+            bash_parts("[exit 1, 0.2s]"),
+            (String::new(), false, "exit 1 · 0.2s".into())
+        );
+    }
+
+    #[test]
+    fn live_cancelled_and_unknown_tools_keep_missing_and_streamed_output() {
+        let root = temp_root("live-tool-missing-output");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+        ctl.inner.observe(
+            "tool_end",
+            &json!({"name":"bash", "result":null,
+            "call_id":"cancelled", "tool_state":"cancelled", "ended_at_ms":12}),
+        );
+        ctl.inner.observe(
+            "tool_end",
+            &json!({"name":"bash", "result":null,
+            "call_id":"unknown", "tool_state":"unknown", "ended_at_ms":13}),
+        );
+        ctl.inner.emit(obj(
+            json!({"type":"tool_output", "call_id":"partial", "delta":"partial"}),
+        ));
+        ctl.inner.observe(
+            "tool_end",
+            &json!({"name":"bash", "result":null,
+            "call_id":"partial", "tool_state":"cancelled", "ended_at_ms":14}),
+        );
+        let events = ctl.replay_after(0).unwrap();
+        assert_eq!(events[0]["status"], json!("cancelled"));
+        assert_eq!(events[0]["output"], Value::Null);
+        assert_eq!(events[0]["ok"], json!(false));
+        assert_eq!(events[1]["output"], Value::Null);
+        assert_ne!(events[1]["status"], json!("not run"));
+        assert_eq!(events[3]["output"], json!("partial"));
+        assert_eq!(events[3]["status"], json!("cancelled"));
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn opening_history_pairs_the_streamed_reply_with_its_cursor() {
         // Upstream 4eab151: a conversation opened while the model writes has
         // the reply so far, and what follows the cursor neither repeats nor
@@ -4941,6 +5623,65 @@ mod tests {
             json!({"type": "turn_end", "status": "error", "summary": "no connection"}),
         ));
         assert_eq!(ctl.opening_history(true).unwrap()["said"], json!(""));
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opening_history_carries_visible_thought_metadata_at_its_cursor() {
+        let root = temp_root("opening-thought-trace");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+        ctl.inner.observe("model_call", &json!({"turn": 1}));
+        ctl.inner.observe(
+            "stream",
+            &json!({
+                "event": "response.reasoning_summary_text.delta",
+                "data": {"delta": "   "}, "thought_id": "empty", "started_at_ms": 1
+            }),
+        );
+        let empty = ctl.opening_history(true).unwrap();
+        assert_eq!(empty["thought_traces"], json!([]));
+        ctl.inner.observe(
+            "stream",
+            &json!({
+                "event": "response.reasoning_summary_text.delta",
+                "data": {"delta": "private text"}, "thought_id": "t1", "started_at_ms": 10
+            }),
+        );
+        let active = ctl.opening_history(true).unwrap();
+        assert_eq!(
+            active["thought_traces"],
+            json!([{"thought_id":"t1", "started_at_ms":10}])
+        );
+        assert!(!active["thought_traces"]
+            .to_string()
+            .contains("private text"));
+        let cursor = active["seq"].as_i64().unwrap();
+        ctl.inner.observe(
+            "stream",
+            &json!({
+                "event": "response.reasoning_summary_part.done", "data": {}, "thought_id": "t1",
+                "started_at_ms": 10, "ended_at_ms": 20, "thought_done": true
+            }),
+        );
+        let replay = ctl.replay_after(cursor).unwrap();
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0]["type"], "block_end");
+        assert_eq!(replay[0]["thought_id"], "t1");
+        assert_eq!(replay[0]["thought_done"], true);
+        let done = ctl.opening_history(true).unwrap();
+        assert_eq!(
+            done["thought_traces"],
+            json!([{
+                "thought_id":"t1", "started_at_ms":10, "ended_at_ms":20, "thought_done":true
+            }])
+        );
+        ctl.emit(obj(json!({"type":"retry", "attempt":1})));
+        assert_eq!(
+            ctl.opening_history(true).unwrap()["thought_traces"],
+            json!([])
+        );
         ctl.set_closed();
         let _ = std::fs::remove_dir_all(&root);
     }

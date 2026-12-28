@@ -17,7 +17,7 @@ use std::future::Future;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -613,6 +613,42 @@ fn now() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolState {
+    Success,
+    Failed,
+    Cancelled,
+    TimedOut,
+    Unknown,
+}
+
+impl ToolState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ToolTrace {
+    call_id: String,
+    started_at_ms: i64,
+    started: Instant,
+    state: ToolState,
 }
 
 /// transcript.json's items, parsed typed: no root Value and no clone of
@@ -1743,10 +1779,61 @@ pub struct OneShotReply {
 type Observer = Box<dyn FnMut(&str, &Value) + Send>;
 type StreamListener = Box<dyn FnMut(&str, &Value) + Send>;
 
+/// Metadata for a thought in the current model request. This never contains its text.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct ThoughtTrace {
+    thought_id: String,
+    started_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ended_at_ms: Option<i64>,
+    thought_done: bool,
+    /// At least one streamed delta contained non-whitespace text visible to the UI.
+    has_visible_content: bool,
+}
+
+struct Thought {
+    thought_id: String,
+    started_at_ms: i64,
+    summary: String,
+    has_visible_content: bool,
+}
+
+struct CompletedThought {
+    thought: Thought,
+    ended_at_ms: i64,
+}
+
+impl Thought {
+    fn new() -> Self {
+        static NEXT_THOUGHT: AtomicU64 = AtomicU64::new(0);
+        let sequence = NEXT_THOUGHT.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Self {
+            thought_id: format!("thought-{}-{nanos:x}-{sequence:x}", std::process::id()),
+            started_at_ms: now_ms(),
+            summary: String::new(),
+            has_visible_content: false,
+        }
+    }
+
+    fn trace(&self, ended_at_ms: Option<i64>) -> ThoughtTrace {
+        ThoughtTrace {
+            thought_id: self.thought_id.clone(),
+            started_at_ms: self.started_at_ms,
+            ended_at_ms,
+            thought_done: ended_at_ms.is_some(),
+            has_visible_content: self.has_visible_content,
+        }
+    }
+}
+
 #[derive(Default)]
 struct StreamState {
-    summary: String,
-    pending_summaries: Vec<String>,
+    thought: Option<Thought>,
+    pending_summaries: Vec<CompletedThought>,
     listener: Option<StreamListener>,
     compacting: bool,
 }
@@ -1756,6 +1843,8 @@ pub struct Shared {
     inbox: Mutex<Vec<(String, Vec<Value>)>>,
     steer: Mutex<Option<SteerFn>>,
     stream: Mutex<StreamState>,
+    // Separate from stream: listeners may request a snapshot while stream is locked.
+    thought_traces: Mutex<Vec<ThoughtTrace>>,
     observer: Mutex<Option<Observer>>,
     trace: Mutex<Option<Trace>>,
     req: Mutex<Option<i64>>,
@@ -1771,6 +1860,9 @@ pub struct Shared {
     /// The turn of the request currently streaming (for trace notes made
     /// from the stream callback, which has no Agent handle).
     current_turn: AtomicI64,
+    /// The active tool boundary. It is shared so tool implementations can retain
+    /// the same trace identity in their compatibility journal record.
+    tool_trace: Mutex<Option<ToolTrace>>,
 }
 
 impl Shared {
@@ -1780,6 +1872,7 @@ impl Shared {
             inbox: Mutex::new(Vec::new()),
             steer: Mutex::new(None),
             stream: Mutex::new(StreamState::default()),
+            thought_traces: Mutex::new(Vec::new()),
             observer: Mutex::new(None),
             trace: Mutex::new(None),
             req: Mutex::new(None),
@@ -1788,7 +1881,30 @@ impl Shared {
             boot: uuid_hex()[..12].to_string(),
             eseq: Arc::new(AtomicI64::new(0)),
             current_turn: AtomicI64::new(0),
+            tool_trace: Mutex::new(None),
         }
+    }
+
+    /// Metadata-only, point-in-time snapshot for the current request/attempt.
+    /// Includes completed blocks before and after journal writes and the active block.
+    /// Failed attempts are cleared; the next attempt starts a fresh snapshot. Callers
+    /// can filter `has_visible_content` to match the UI's non-whitespace display.
+    /// This only takes the snapshot lock, so it is also safe inside stream listeners
+    /// and observers; the returned owned value holds no lock across an await.
+    #[cfg(test)]
+    fn thought_traces(&self) -> Vec<ThoughtTrace> {
+        self.thought_traces.lock().unwrap().clone()
+    }
+
+    /// Called under the stream lock; snapshot readers never take the stream lock.
+    fn sync_thought_traces(&self, stream: &StreamState) {
+        let mut traces = self.thought_traces.lock().unwrap();
+        *traces = stream
+            .pending_summaries
+            .iter()
+            .map(|done| done.thought.trace(Some(done.ended_at_ms)))
+            .chain(stream.thought.iter().map(|thought| thought.trace(None)))
+            .collect();
     }
 
     /// Next event-envelope sequence number (from 1, per Agent instance).
@@ -1798,6 +1914,46 @@ impl Shared {
 
     pub(crate) fn boot(&self) -> &str {
         &self.boot
+    }
+
+    fn begin_tool_trace(&self) -> ToolTrace {
+        static NEXT_CALL: AtomicU64 = AtomicU64::new(0);
+        let sequence = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let trace = ToolTrace {
+            call_id: format!("tool-{}-{nanos:x}-{sequence:x}", std::process::id()),
+            started_at_ms: now_ms(),
+            started: Instant::now(),
+            state: ToolState::Unknown,
+        };
+        *self.tool_trace.lock().unwrap() = Some(trace.clone());
+        trace
+    }
+
+    fn tool_trace(&self) -> Option<ToolTrace> {
+        self.tool_trace.lock().unwrap().clone()
+    }
+
+    fn tool_state(&self) -> ToolState {
+        self.tool_trace
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|trace| trace.state)
+            .unwrap_or(ToolState::Unknown)
+    }
+
+    fn set_tool_state(&self, state: ToolState) {
+        if let Some(trace) = self.tool_trace.lock().unwrap().as_mut() {
+            trace.state = state;
+        }
+    }
+
+    fn finish_tool_trace(&self) -> Option<ToolTrace> {
+        self.tool_trace.lock().unwrap().take()
     }
 
     fn token(&self) -> CancellationToken {
@@ -2351,35 +2507,61 @@ fn on_stream_shared(shared: &Shared, kind: &str, data: &Value) {
     if shared.is_cancelled() {
         return;
     }
+    let mut event = obj(json!({"event": kind, "data": data}));
     {
         let mut stream = shared.stream.lock().unwrap();
         if stream.compacting {
             return;
         }
-        if kind == "response.reasoning_summary_text.delta" {
-            let delta = py_str(data.get("delta"));
-            stream.summary.push_str(&delta);
-        } else if kind == "response.reasoning_summary_part.done" && !stream.summary.is_empty() {
-            let summary = std::mem::take(&mut stream.summary);
-            if let Some(trace) = shared.trace.lock().unwrap().as_mut() {
-                let req = *shared.req.lock().unwrap();
-                trace.note(
-                    req,
-                    "summary",
-                    obj(json!({"text": summary,
-                               "turn": shared.current_turn.load(Ordering::SeqCst)})),
-                );
+        if kind == "response.reasoning_summary_part.added" {
+            // A new part cannot complete an earlier part whose done event was missing.
+            stream.thought = None;
+        } else if kind == "response.reasoning_summary_text.delta" {
+            // Only text the control consumer can actually display starts a thought.
+            if let Some(delta) = data.get("delta").and_then(Value::as_str) {
+                if !delta.is_empty() && stream.thought.is_none() {
+                    stream.thought = Some(Thought::new());
+                }
+                if let Some(thought) = stream.thought.as_mut() {
+                    thought.summary.push_str(delta);
+                    thought.has_visible_content |= !delta.trim().is_empty();
+                    event.insert("thought_id".into(), json!(thought.thought_id));
+                    event.insert("started_at_ms".into(), json!(thought.started_at_ms));
+                }
             }
-            // A failed attempt's thoughts must not reappear after reloading the conversation.
-            stream
-                .pending_summaries
-                .push(summary.chars().take(20000).collect());
+        } else if kind == "response.reasoning_summary_part.done" {
+            if let Some(thought) = stream.thought.take() {
+                let ended_at_ms = now_ms().max(thought.started_at_ms);
+                event.insert("thought_id".into(), json!(thought.thought_id));
+                event.insert("started_at_ms".into(), json!(thought.started_at_ms));
+                event.insert("ended_at_ms".into(), json!(ended_at_ms));
+                event.insert("thought_done".into(), json!(true));
+                if let Some(trace) = shared.trace.lock().unwrap().as_mut() {
+                    let req = *shared.req.lock().unwrap();
+                    trace.note(
+                        req,
+                        "summary",
+                        obj(json!({"text": thought.summary,
+                                   "turn": shared.current_turn.load(Ordering::SeqCst)})),
+                    );
+                }
+                // A failed attempt's thoughts must not reappear after reloading the conversation.
+                let thought = Thought {
+                    summary: thought.summary.chars().take(20000).collect(),
+                    ..thought
+                };
+                stream.pending_summaries.push(CompletedThought {
+                    thought,
+                    ended_at_ms,
+                });
+            }
         }
+        shared.sync_thought_traces(&stream);
         if let Some(listener) = stream.listener.as_mut() {
             listener(kind, data);
         }
     }
-    shared.observe("stream", &json!({"event": kind, "data": data}));
+    shared.observe("stream", &Value::Object(event));
 }
 
 fn kill_group(pid: i32) {
@@ -5380,7 +5562,7 @@ impl Agent {
         added
     }
 
-    pub fn handle_refusal(&self, resp: &Value) -> Option<String> {
+    fn refusal_details(resp: &Value) -> Option<Value> {
         // Chat/Anthropic digests always carry the key, null when there was no refusal.
         let mut details = resp.get("refusal").filter(|v| !v.is_null()).cloned();
         if details.is_none() {
@@ -5402,7 +5584,11 @@ impl Agent {
                 }
             }
         }
-        let details = details?;
+        details
+    }
+
+    pub fn handle_refusal(&self, resp: &Value) -> Option<String> {
+        let details = Self::refusal_details(resp)?;
         let category = details
             .get("category")
             .and_then(Value::as_str)
@@ -6168,12 +6354,22 @@ impl Agent {
     }
 
     async fn send_once(&mut self, token: Option<&str>, kind: &str) -> Result<Value, ProviderError> {
+        self.send_once_deferred(token, kind, false).await
+    }
+
+    async fn send_once_deferred(
+        &mut self,
+        token: Option<&str>,
+        kind: &str,
+        defer_thought_commit: bool,
+    ) -> Result<Value, ProviderError> {
         let t1 = now();
         *self.shared.req.lock().unwrap() = None;
         {
             let mut stream = self.shared.stream.lock().unwrap();
-            stream.summary = String::new();
-            stream.pending_summaries = Vec::new();
+            stream.thought = None;
+            stream.pending_summaries.clear();
+            self.shared.sync_thought_traces(&stream);
         }
         self.response_started = false;
         self.last_transport = "http".to_string();
@@ -6268,14 +6464,24 @@ impl Agent {
                     }
                 }
                 self.outcome(true, fields);
-                let summaries: Vec<String> =
-                    std::mem::take(&mut self.shared.stream.lock().unwrap().pending_summaries);
-                for summary in summaries {
-                    self.journal("reasoning", obj(json!({"text": summary})));
+                {
+                    let mut stream = self.shared.stream.lock().unwrap();
+                    // A missing part.done never creates a completed journal entry.
+                    stream.thought = None;
+                    self.shared.sync_thought_traces(&stream);
+                }
+                if !defer_thought_commit {
+                    self.commit_thoughts();
                 }
                 Ok(out)
             }
             Err(exc) => {
+                {
+                    let mut stream = self.shared.stream.lock().unwrap();
+                    stream.thought = None;
+                    stream.pending_summaries.clear();
+                    self.shared.sync_thought_traces(&stream);
+                }
                 let (error_type, status, code, error) = match &exc {
                     ProviderError::HttpStatus(e) => (
                         "HTTPStatusError",
@@ -6308,15 +6514,47 @@ impl Agent {
         }
     }
 
+    // Keep the metadata snapshot stable while journal I/O is in progress; no lock
+    // is held while writing, and readers never need the stream or journal locks.
+    fn commit_thoughts(&self) {
+        let summaries = {
+            let mut stream = self.shared.stream.lock().unwrap();
+            std::mem::take(&mut stream.pending_summaries)
+        };
+        for completed in summaries {
+            self.journal(
+                "reasoning",
+                obj(json!({
+                    "text": completed.thought.summary,
+                    "thought_id": completed.thought.thought_id,
+                    "started_at_ms": completed.thought.started_at_ms,
+                    "ended_at_ms": completed.ended_at_ms,
+                    "thought_done": true,
+                })),
+            );
+        }
+    }
+
+    fn discard_thoughts(&self) {
+        let mut stream = self.shared.stream.lock().unwrap();
+        stream.thought = None;
+        stream.pending_summaries.clear();
+        self.shared.sync_thought_traces(&stream);
+    }
+
     async fn send_request(
         &mut self,
         token: Option<&str>,
         kind: &str,
+        defer_thought_commit: bool,
     ) -> Result<Value, SendFailure> {
         let limit = self.retry_limit("request_max_retries");
         for attempt in 0..=limit {
             self.check_cancel().map_err(SendFailure::from)?;
-            match self.send_once(token, kind).await {
+            match self
+                .send_once_deferred(token, kind, defer_thought_commit)
+                .await
+            {
                 Ok(out) => return Ok(out),
                 Err(ProviderError::HttpStatus(exc)) => {
                     let err = ModelError::new(exc.status as i64, exc.body.clone());
@@ -6556,6 +6794,10 @@ impl From<AgentError> for SendFailure {
 
 impl Agent {
     pub async fn call_model(&mut self) -> Result<Value, CallFailure> {
+        self.call_model_inner(false).await
+    }
+
+    async fn call_model_inner(&mut self, defer_thought_commit: bool) -> Result<Value, CallFailure> {
         let mut force_refresh = false;
         let mut refreshed = false;
         let mut unreadable = 0i64;
@@ -6614,7 +6856,10 @@ impl Agent {
             };
             force_refresh = false;
             self.meta.insert("auth".into(), json!(kind));
-            match self.send_request(token.as_deref(), kind).await {
+            match self
+                .send_request(token.as_deref(), kind, defer_thought_commit)
+                .await
+            {
                 Ok(out) => return Ok(out),
                 Err(SendFailure::Cancelled) => return Err(CallFailure::Cancelled),
                 Err(SendFailure::Model(err)) => return Err(CallFailure::Model(err)),
@@ -8640,6 +8885,55 @@ impl Agent {
         }
     }
 
+    fn finish_tool_boundary(
+        &self,
+        name: Option<&str>,
+        args: &Value,
+        result: Option<&str>,
+        state: ToolState,
+    ) {
+        self.shared.set_tool_state(state);
+        let Some(trace) = self.shared.finish_tool_trace() else {
+            return;
+        };
+        let ended_at_ms = now_ms().max(trace.started_at_ms);
+        let duration_ms = trace.started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+        let mut fields = obj(json!({
+            "call_id": trace.call_id,
+            "tool": name,
+            "tool_state": state.as_str(),
+            "started_at_ms": trace.started_at_ms,
+            "ended_at_ms": ended_at_ms,
+            "duration_ms": duration_ms,
+        }));
+        // The provider still receives the original result. Keep a bounded,
+        // Unicode-safe copy for history, including validation/tool errors.
+        if let Some(result) = result {
+            fields.insert("output".into(), json!(clip(result, 20000)));
+        }
+        self.journal("trace_tool_end", fields);
+        self.observe(
+            "tool_end",
+            json!({
+                "name": name,
+                "args": args,
+                "result": result,
+                "call_id": trace.call_id,
+                "started_at_ms": trace.started_at_ms,
+                "ended_at_ms": ended_at_ms,
+                "duration_ms": duration_ms,
+                "tool_state": state.as_str(),
+            }),
+        );
+    }
+
+    fn add_tool_trace_fields(&self, fields: &mut Map<String, Value>) {
+        if let Some(trace) = self.shared.tool_trace() {
+            fields.insert("call_id".into(), json!(trace.call_id));
+            fields.insert("started_at_ms".into(), json!(trace.started_at_ms));
+        }
+    }
+
     fn provider_tool_result(&self, call_id: &Value, output: &str) -> Value {
         let id = py_str(Some(call_id));
         match self.provider {
@@ -9084,6 +9378,7 @@ impl Agent {
         let mut normalized = Value::Object(args.clone());
         normalize_tool_arguments(Some("bash"), &mut normalized);
         if let Some(error) = invalid_arguments(Some("bash"), &normalized) {
+            self.shared.set_tool_state(ToolState::Failed);
             return Ok(error);
         }
         let args = normalized
@@ -9111,6 +9406,7 @@ impl Agent {
             _ => None,
         };
         let Some(timeout) = timeout else {
+            self.shared.set_tool_state(ToolState::Failed);
             return Ok(format!(
                 "bash: timeout_s must be a number of seconds, got {}; the command was not run",
                 json_dumps_py(&raw_timeout, true)
@@ -9120,6 +9416,7 @@ impl Agent {
             ));
         };
         if !(1..=86400).contains(&timeout) {
+            self.shared.set_tool_state(ToolState::Failed);
             return Ok(format!(
                 "bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
             ));
@@ -9155,6 +9452,7 @@ impl Agent {
         ));
         if let Some(hook) = self.pre_bash_hook.as_mut() {
             if let Some(blocked) = hook(&cmd) {
+                self.shared.set_tool_state(ToolState::Failed);
                 return Ok(format!("bash: blocked by hook: {blocked}"));
             }
         }
@@ -9214,7 +9512,7 @@ impl Agent {
         type Refresh =
             Pin<Box<dyn Future<Output = std::result::Result<Value, Option<u16>>> + Send>>;
         let mut refresh: Option<Refresh> = None;
-        let rc = loop {
+        let (rc, exit_state) = loop {
             #[cfg(target_os = "linux")]
             if let Some(until) = timeout_grace {
                 if self.shared.is_cancelled() {
@@ -9257,7 +9555,8 @@ impl Agent {
                     if refresh.take().is_some() {
                         self.last_wire = None;
                     }
-                    break status.code().unwrap_or(-signal_of(&status));
+                    let rc = status.code().unwrap_or(-signal_of(&status));
+                    break (rc, bash_exit_state(&status));
                 }
                 None => {
                     let now = Instant::now();
@@ -9355,6 +9654,11 @@ impl Agent {
         };
         drop(file);
         self.check_cancel()?; // cancel() killed it: the turn ends, output is not shown
+        self.shared.set_tool_state(if killed {
+            ToolState::TimedOut
+        } else {
+            exit_state
+        });
         let dur = t1.elapsed().as_secs_f64();
         if let Some(hook) = self.post_bash_hook.as_mut() {
             hook(&cmd, rc, dur);
@@ -9367,14 +9671,13 @@ impl Agent {
             .unwrap_or(&full_text)
             .to_string();
         self.meta_inc("bash_calls", 1);
-        self.journal(
-            "tool_result",
-            obj(json!({
-                "tool": "bash", "exit_code": rc, "killed": killed,
-                "duration_s": (dur * 10.0).round() / 10.0,
-                "chars": text.chars().count(), "output": outfile.to_string_lossy()
-            })),
-        );
+        let mut fields = obj(json!({
+            "tool": "bash", "exit_code": rc, "killed": killed,
+            "duration_s": (dur * 10.0).round() / 10.0,
+            "chars": text.chars().count(), "output": outfile.to_string_lossy()
+        }));
+        self.add_tool_trace_fields(&mut fields);
+        self.journal("tool_result", fields);
         let limit = self
             .cfg
             .get("tool_output_max_chars")
@@ -9450,12 +9753,14 @@ impl Agent {
     /// failure is reported in its slot and does not stop the others.
     pub async fn tool_spawn_subagent(&mut self, args: &Map<String, Value>) -> AgentResult<String> {
         if self.subagent_depth > 0 {
+            self.shared.set_tool_state(ToolState::Failed);
             return Ok(
                 "spawn_subagent: subagents cannot spawn subagents (depth is fixed at 1); do this work yourself with bash"
                     .to_string(),
             );
         }
         if !self.subagents_enabled() {
+            self.shared.set_tool_state(ToolState::Failed);
             return Ok(
                 "spawn_subagent: subagents are disabled (subagents_enabled is false in config.json); do this work yourself with bash"
                     .to_string(),
@@ -9468,6 +9773,7 @@ impl Agent {
         let max_total = self.subagent_max_total();
         let spawned = self.meta_i64("subagents_spawned").max(0) as usize;
         if spawned + tasks.len() > max_total {
+            self.shared.set_tool_state(ToolState::Failed);
             return Ok(format!(
                 "spawn_subagent: this session has spawned {spawned} of at most {max_total} subagents (subagent_max_total); {} more would exceed the limit, so none were run",
                 tasks.len()
@@ -9509,7 +9815,7 @@ impl Agent {
             let (tx, rx) = tokio::sync::oneshot::channel();
             receivers.push(rx);
             std::thread::spawn(move || {
-                let outcome = (|| -> Result<String, AgentError> {
+                let outcome = (|| -> Result<(String, bool), AgentError> {
                     let mut child = child?;
                     if !slots.acquire(&token) {
                         return Err(AgentError::Cancelled);
@@ -9523,29 +9829,48 @@ impl Agent {
                     match outcome {
                         Ok((status, summary)) => {
                             child.finish(&status, &summary);
-                            Ok(if matches!(status.as_str(), "replied" | "done") {
-                                summary
-                            } else {
-                                format!("[subagent stopped: {status}] {summary}")
-                            })
+                            let success = matches!(status.as_str(), "replied" | "done");
+                            Ok((
+                                if success {
+                                    summary
+                                } else {
+                                    format!("[subagent stopped: {status}] {summary}")
+                                },
+                                success,
+                            ))
                         }
                         Err(AgentError::Cancelled) => Err(AgentError::Cancelled),
-                        Err(e) => Ok(format!("[subagent failed] {e}")),
+                        Err(e) => Ok((format!("[subagent failed] {e}"), false)),
                     }
                 })();
                 let _ = tx.send(outcome);
             });
         }
         let mut results = Vec::new();
+        let mut all_succeeded = true;
         for rx in receivers {
             match rx.await {
-                Ok(Ok(text)) => results.push(text),
+                Ok(Ok((text, success))) => {
+                    all_succeeded &= success;
+                    results.push(text);
+                }
                 Ok(Err(AgentError::Cancelled)) => return Err(AgentError::Cancelled),
-                Ok(Err(e)) => results.push(format!("[subagent failed] {e}")),
-                Err(_) => results.push("[subagent failed] its thread stopped".to_string()),
+                Ok(Err(e)) => {
+                    all_succeeded = false;
+                    results.push(format!("[subagent failed] {e}"));
+                }
+                Err(_) => {
+                    all_succeeded = false;
+                    results.push("[subagent failed] its thread stopped".to_string());
+                }
             }
         }
         self.check_cancel()?;
+        self.shared.set_tool_state(if all_succeeded {
+            ToolState::Success
+        } else {
+            ToolState::Failed
+        });
         let dur = t1.elapsed().as_secs_f64();
         let shown: Vec<String> = results
             .iter()
@@ -9562,15 +9887,14 @@ impl Agent {
                 .collect::<Vec<_>>()
                 .join("\n\n")
         };
-        self.journal(
-            "tool_result",
-            obj(json!({
-                "tool": "spawn_subagent", "ok": true,
-                "duration_s": (dur * 10.0).round() / 10.0,
-                "chars": result.chars().count(), "subagents": dirs,
-                "output": result.chars().take(20000).collect::<String>()
-            })),
-        );
+        let mut fields = obj(json!({
+            "tool": "spawn_subagent", "ok": true,
+            "duration_s": (dur * 10.0).round() / 10.0,
+            "chars": result.chars().count(), "subagents": dirs,
+            "output": result.chars().take(20000).collect::<String>()
+        }));
+        self.add_tool_trace_fields(&mut fields);
+        self.journal("tool_result", fields);
         self.gate.note_other_tool();
         Ok(result)
     }
@@ -10028,7 +10352,7 @@ impl Agent {
                 }
                 _ => None,
             };
-            let resp = match self.call_model().await {
+            let resp = match self.call_model_inner(true).await {
                 Ok(resp) => resp,
                 Err(CallFailure::Cancelled) => return Err(AgentError::Cancelled),
                 Err(CallFailure::NeedLogin(m)) => return Ok(("error".into(), m)),
@@ -10225,6 +10549,25 @@ impl Agent {
                     return Ok(("error".into(), self.failure_text(&exc)));
                 }
             };
+            // Decide before steered/user and model_call journal records: successful
+            // responses keep the same journal order as before deferred persistence.
+            let keep_reasoning = self
+                .cfg
+                .get("keep_reasoning_items")
+                .map(|v| truthy(Some(v)))
+                .unwrap_or(true);
+            let digested = Self::refusal_details(&resp)
+                .is_none()
+                .then(|| self.provider_digest(&resp, keep_reasoning));
+            let incomplete = resp.get("status").and_then(Value::as_str) == Some("incomplete");
+            let empty_reply = digested.as_ref().is_some_and(|(_, calls, reply)| {
+                calls.is_empty() && reply.trim().is_empty() && !incomplete
+            });
+            if empty_reply {
+                self.discard_thoughts();
+            } else {
+                self.commit_thoughts();
+            }
             self.edited_pending = false; // the API accepted what we sent
             if let Some(Value::Array(steered)) = resp.get("_steered") {
                 let texts: Vec<String> = steered.iter().map(|t| py_str(Some(t))).collect();
@@ -10244,14 +10587,8 @@ impl Agent {
                 self.save_meta();
                 return Ok(("stopped_refusal".into(), refused));
             }
-            let keep_reasoning = self
-                .cfg
-                .get("keep_reasoning_items")
-                .map(|v| truthy(Some(v)))
-                .unwrap_or(true);
-            let (new_items, calls, reply) = self.provider_digest(&resp, keep_reasoning);
-            let incomplete = resp.get("status").and_then(Value::as_str) == Some("incomplete");
-            if calls.is_empty() && reply.trim().is_empty() && !incomplete {
+            let (new_items, calls, reply) = digested.expect("refusal returned above");
+            if empty_reply {
                 empty_replies += 1;
                 self.items.extend(
                     new_items
@@ -10304,6 +10641,7 @@ impl Agent {
             for (index, call) in calls.iter().enumerate() {
                 let k = index + 1;
                 self.check_cancel()?;
+                let trace = self.shared.begin_tool_trace();
                 let name = call.get("name").and_then(Value::as_str).map(str::to_string);
                 let (mut args, mut result) = match call.get("arguments") {
                     Some(Value::String(s)) if !s.is_empty() => {
@@ -10332,18 +10670,24 @@ impl Agent {
                 self.meta_inc("tool_calls", 1);
                 self.journal(
                     "tool_call",
-                    obj(json!({"tool": name,
-                               "args": json_dumps_py(&args, false)})),
+                    obj(json!({"tool": name, "args": json_dumps_py(&args, false),
+                               "call_id": trace.call_id, "started_at_ms": trace.started_at_ms})),
                 );
                 self.observe(
                     "tool_start",
                     json!({"name": name, "args": args,
+                    "call_id": trace.call_id, "started_at_ms": trace.started_at_ms,
                     "output": if name.as_deref() == Some("bash") && result.is_none() {
                         json!(self.out_path(k).to_string_lossy())
                     } else {
                         Value::Null
                     }}),
                 );
+                let mut tool_state = if result.is_some() {
+                    ToolState::Failed
+                } else {
+                    ToolState::Unknown
+                };
                 let result = match result {
                     Some(result) => result,
                     None => {
@@ -10356,9 +10700,21 @@ impl Agent {
                                 self.tool_spawn_subagent(&args_obj).await
                             };
                             match outcome {
-                                Ok(result) => result,
-                                Err(AgentError::Cancelled) => return Err(AgentError::Cancelled),
+                                Ok(result) => {
+                                    tool_state = self.shared.tool_state();
+                                    result
+                                }
+                                Err(AgentError::Cancelled) => {
+                                    self.finish_tool_boundary(
+                                        name.as_deref(),
+                                        &args,
+                                        None,
+                                        ToolState::Cancelled,
+                                    );
+                                    return Err(AgentError::Cancelled);
+                                }
                                 Err(e) => {
+                                    tool_state = ToolState::Failed;
                                     let result =
                                         format!("{tool}: the tool call failed (Error: {e})");
                                     self.journal(
@@ -10370,6 +10726,7 @@ impl Agent {
                                 }
                             }
                         } else {
+                            tool_state = ToolState::Failed;
                             format!("unknown tool {}", name.as_deref().unwrap_or("None"))
                         }
                     }
@@ -10377,10 +10734,7 @@ impl Agent {
                 let call_id = call.get("call_id").cloned().unwrap_or(Value::Null);
                 let item = self.provider_tool_result(&call_id, &result);
                 self.items.push(item);
-                self.observe(
-                    "tool_end",
-                    json!({"name": name, "args": args, "result": result}),
-                );
+                self.finish_tool_boundary(name.as_deref(), &args, Some(&result), tool_state);
             }
             // The next disposable Copilot session imports the new tool output
             // too. Keep this estimate out of billing (upstream 25f2c75).
@@ -10872,6 +11226,16 @@ fn which(program: &str) -> Option<String> {
     None
 }
 
+fn bash_exit_state(status: &std::process::ExitStatus) -> ToolState {
+    if status.success() {
+        ToolState::Success
+    } else if status.code().is_some() || signal_of(status) != 0 {
+        ToolState::Failed
+    } else {
+        ToolState::Unknown
+    }
+}
+
 fn signal_of(status: &std::process::ExitStatus) -> i32 {
     #[cfg(unix)]
     {
@@ -11120,6 +11484,446 @@ mod tests {
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())
             .collect()
+    }
+
+    fn thought_records(h: &Path) -> Vec<Value> {
+        std::fs::read_to_string(h.join("log/journal.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|record| record["kind"] == "reasoning")
+            .collect()
+    }
+
+    #[test]
+    fn thought_snapshot_is_metadata_only_and_listener_can_read_it() {
+        let shared = Arc::new(Shared::new());
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let shared_listener = Arc::clone(&shared);
+        let recorded = Arc::clone(&snapshots);
+        shared.stream.lock().unwrap().listener = Some(Box::new(move |_, _| {
+            recorded
+                .lock()
+                .unwrap()
+                .push(shared_listener.thought_traces());
+        }));
+        on_stream_shared(
+            &shared,
+            "response.reasoning_summary_text.delta",
+            &json!({"delta": "  "}),
+        );
+        let whitespace = shared.thought_traces();
+        assert_eq!(whitespace.len(), 1);
+        assert!(!whitespace[0].has_visible_content);
+        assert!(!whitespace[0].thought_done);
+        assert_eq!(whitespace[0].ended_at_ms, None);
+        on_stream_shared(
+            &shared,
+            "response.reasoning_summary_text.delta",
+            &json!({"delta": "secret body"}),
+        );
+        let active = shared.thought_traces();
+        assert_eq!(active[0].thought_id, whitespace[0].thought_id);
+        assert!(active[0].has_visible_content);
+        on_stream_shared(&shared, "response.reasoning_summary_part.done", &json!({}));
+        on_stream_shared(
+            &shared,
+            "response.reasoning_summary_text.delta",
+            &json!({"delta": "another secret"}),
+        );
+        let traces = shared.thought_traces();
+        assert_eq!(traces.len(), 2);
+        assert_eq!(traces[0].thought_id, active[0].thought_id);
+        assert!(traces[0].thought_done);
+        assert!(traces[0].ended_at_ms.unwrap() >= traces[0].started_at_ms);
+        assert!(!traces[1].thought_done);
+        assert_ne!(traces[0].thought_id, traces[1].thought_id);
+        let encoded = serde_json::to_string(&traces).unwrap();
+        assert!(!encoded.contains("secret"));
+        assert!(!encoded.contains("summary"));
+        assert!(!encoded.contains("text"));
+        assert_eq!(snapshots.lock().unwrap().last().unwrap(), &traces);
+    }
+
+    #[test]
+    fn thought_snapshot_concurrent_readers_and_stream_callbacks_do_not_deadlock() {
+        let shared = Arc::new(Shared::new());
+        let listener_shared = Arc::clone(&shared);
+        shared.stream.lock().unwrap().listener = Some(Box::new(move |_, _| {
+            let _ = listener_shared.thought_traces();
+        }));
+        let observer_shared = Arc::clone(&shared);
+        *shared.observer.lock().unwrap() = Some(Box::new(move |_, _| {
+            let _ = observer_shared.thought_traces();
+        }));
+        let (tx, rx) = std::sync::mpsc::channel();
+        for writer in [true, false, false, false] {
+            let shared = Arc::clone(&shared);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                for _ in 0..300 {
+                    if writer {
+                        on_stream_shared(
+                            &shared,
+                            "response.reasoning_summary_text.delta",
+                            &json!({"delta": "x"}),
+                        );
+                        on_stream_shared(
+                            &shared,
+                            "response.reasoning_summary_part.done",
+                            &json!({}),
+                        );
+                    } else {
+                        for trace in shared.thought_traces() {
+                            assert_eq!(trace.thought_done, trace.ended_at_ms.is_some());
+                        }
+                    }
+                }
+                tx.send(()).unwrap();
+            });
+        }
+        for _ in 0..4 {
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("snapshot reader or callback deadlocked");
+        }
+    }
+
+    #[tokio::test]
+    async fn thought_snapshot_covers_pending_commit_and_clears_failures() {
+        let (h, _) = session("thought-snapshot-pending", json!({}));
+        let mut agent = agent_at(&h);
+        agent.send_override = Some(Arc::new(|agent, _, _| {
+            agent.on_stream(
+                "response.reasoning_summary_text.delta",
+                &json!({"delta": "private pending"}),
+            );
+            agent.on_stream("response.reasoning_summary_part.done", &json!({}));
+            Ok(say("ok"))
+        }));
+        agent.send_once_deferred(None, "test", true).await.unwrap();
+        let pending = agent.shared.thought_traces();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].thought_done && pending[0].has_visible_content);
+        assert!(thought_records(&h).is_empty());
+        agent.commit_thoughts();
+        assert_eq!(agent.shared.thought_traces(), pending);
+        assert_eq!(thought_records(&h)[0]["thought_id"], pending[0].thought_id);
+        agent.send_override = Some(Arc::new(|agent, _, _| {
+            assert!(agent.shared.thought_traces().is_empty());
+            agent.on_stream(
+                "response.reasoning_summary_text.delta",
+                &json!({"delta": "failed private"}),
+            );
+            agent.on_stream("response.reasoning_summary_part.done", &json!({}));
+            agent.on_stream(
+                "response.reasoning_summary_text.delta",
+                &json!({"delta": "unfinished"}),
+            );
+            Err(ProviderError::StreamInterrupted("failed".into()))
+        }));
+        assert!(agent.send_once_deferred(None, "test", true).await.is_err());
+        assert!(agent.shared.thought_traces().is_empty());
+        assert_eq!(thought_records(&h).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn thought_empty_response_retries_never_persist_ghosts() {
+        for success in [true, false] {
+            let (h, _) = session("thought-empty-retry", json!({}));
+            let mut agent = agent_at(&h);
+            let attempts = Arc::new(AtomicU64::new(0));
+            let n = Arc::clone(&attempts);
+            agent.send_override = Some(Arc::new(move |agent, _, _| {
+                let attempt = n.fetch_add(1, Ordering::SeqCst);
+                assert!(agent.shared.thought_traces().is_empty());
+                agent.on_stream(
+                    "response.reasoning_summary_text.delta",
+                    &json!({"delta": format!("attempt {attempt}")}),
+                );
+                agent.on_stream("response.reasoning_summary_part.done", &json!({}));
+                if success && attempt == 1 {
+                    Ok(say("ok"))
+                } else {
+                    Ok(
+                        json!({"status": "completed", "model": "fake", "usage": usage(), "output": []}),
+                    )
+                }
+            }));
+            let retry_snapshots = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&retry_snapshots);
+            let shared = Arc::clone(&agent.shared);
+            agent.set_observer(Some(Box::new(move |kind, data| {
+                if kind == "retry" && data["layer"] == "empty" {
+                    recorded.lock().unwrap().push(shared.thought_traces());
+                }
+            })));
+            agent.start().unwrap();
+            let (status, _) = agent.submit("hi", vec![], true, true).await.unwrap();
+            assert!(retry_snapshots.lock().unwrap().iter().all(Vec::is_empty));
+            let records = thought_records(&h);
+            if success {
+                assert_eq!(status, "replied");
+                assert_eq!(attempts.load(Ordering::SeqCst), 2);
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0]["text"], "attempt 1");
+                assert_eq!(
+                    agent.shared.thought_traces()[0].thought_id,
+                    records[0]["thought_id"]
+                );
+            } else {
+                assert_eq!(status, "error");
+                assert_eq!(attempts.load(Ordering::SeqCst), 3);
+                assert!(records.is_empty());
+                assert!(agent.shared.thought_traces().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn thought_blocks_correlate_stream_and_success_journal() {
+        let (h, _) = session("thought-success", json!({}));
+        let mut agent = agent_at(&h);
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let observer_events = events.clone();
+        agent.set_observer(Some(Box::new(move |kind, data| {
+            if kind == "stream" {
+                observer_events.lock().unwrap().push(data.clone());
+            }
+        })));
+        let raw_events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let listener_events = raw_events.clone();
+        agent.set_stream_listener(Some(Box::new(move |kind, data| {
+            listener_events
+                .lock()
+                .unwrap()
+                .push((kind.to_string(), data.clone()));
+        })));
+        agent.send_override = Some(Arc::new(|agent, _, _| {
+            for (kind, data) in [
+                ("response.reasoning_summary_part.added", json!({})),
+                (
+                    "response.reasoning_summary_text.delta",
+                    json!({"delta": ""}),
+                ),
+                (
+                    "response.reasoning_summary_text.delta",
+                    json!({"delta": "alpha"}),
+                ),
+                ("response.output_item.done", json!({})),
+                (
+                    "response.reasoning_summary_text.delta",
+                    json!({"delta": " beta"}),
+                ),
+                (
+                    "response.reasoning_summary_part.done",
+                    json!({"summary_index": 0}),
+                ),
+                ("response.reasoning_summary_part.added", json!({})),
+                (
+                    "response.reasoning_summary_text.delta",
+                    json!({"delta": "second"}),
+                ),
+                (
+                    "response.reasoning_summary_part.done",
+                    json!({"summary_index": 1}),
+                ),
+                ("response.reasoning_summary_part.done", json!({})),
+            ] {
+                agent.on_stream(kind, &data);
+            }
+            Ok(say("ok"))
+        }));
+        agent.send_once(None, "test").await.unwrap();
+        let events = events.lock().unwrap();
+        let raw_events = raw_events.lock().unwrap();
+        assert_eq!(events.len(), 10);
+        for (event, (kind, data)) in events.iter().zip(raw_events.iter()) {
+            assert_eq!(event["event"], *kind);
+            assert_eq!(event["data"], *data);
+        }
+        assert!(events[1].get("thought_id").is_none());
+        assert!(events[3].get("thought_done").is_none());
+        assert!(events[9].get("thought_done").is_none());
+        let records = thought_records(&h);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["text"], "alpha beta");
+        assert_eq!(records[1]["text"], "second");
+        assert_ne!(records[0]["thought_id"], records[1]["thought_id"]);
+        for (deltas, done, record) in [(&[2, 4][..], 5, &records[0]), (&[7][..], 8, &records[1])] {
+            let id = record["thought_id"].as_str().unwrap();
+            assert!(!id.is_empty());
+            let start = record["started_at_ms"].as_i64().unwrap();
+            let end = record["ended_at_ms"].as_i64().unwrap();
+            assert!(end >= start);
+            for &index in deltas {
+                assert_eq!(events[index]["thought_id"], id);
+                assert_eq!(events[index]["started_at_ms"], start);
+                assert!(events[index].get("ended_at_ms").is_none());
+            }
+            assert_eq!(events[done]["thought_id"], id);
+            assert_eq!(events[done]["started_at_ms"], start);
+            assert_eq!(events[done]["ended_at_ms"], end);
+            assert_eq!(events[done]["thought_done"], true);
+            assert_eq!(record["thought_done"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn thought_blocks_follow_responses_sse_parser() {
+        let (h, _) = session("thought-sse", json!({}));
+        let mut agent = agent_at(&h);
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let observer_events = events.clone();
+        agent.set_observer(Some(Box::new(move |kind, data| {
+            if kind == "stream" {
+                observer_events.lock().unwrap().push(data.clone());
+            }
+        })));
+        agent.send_override = Some(Arc::new(|agent, _, _| {
+            let mut parser = crate::providers::ResponsesStream::new();
+            let mut on_stream = |kind: &str, data: &Value| agent.on_stream(kind, data);
+            let mut output = None;
+            for event in [
+                json!({"type": "response.reasoning_summary_part.added", "summary_index": 0}),
+                json!({"type": "response.reasoning_summary_text.delta", "summary_index": 0, "delta": "visible"}),
+                json!({"type": "response.reasoning_summary_part.done", "summary_index": 0}),
+                json!({"type": "response.completed", "response": {"status": "completed", "output": []}}),
+            ] {
+                let line = format!("data: {event}\n");
+                assert!(parser
+                    .feed_line(line.as_bytes(), Some(&mut on_stream))
+                    .is_none());
+                if let Some(result) = parser.feed_line(b"\n", Some(&mut on_stream)) {
+                    output = Some(result?);
+                }
+            }
+            Ok(output.unwrap())
+        }));
+        let out = agent.send_once(None, "test").await.unwrap();
+        assert_eq!(out["status"], "completed");
+        assert_eq!(out["output"], json!([]));
+        let records = thought_records(&h);
+        let events = events.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["text"], "visible");
+        assert_eq!(events[1]["data"]["delta"], "visible");
+        assert_eq!(events[1]["thought_id"], records[0]["thought_id"]);
+        assert_eq!(events[2]["thought_id"], records[0]["thought_id"]);
+        assert_eq!(events[2]["ended_at_ms"], records[0]["ended_at_ms"]);
+        assert_eq!(events[2]["thought_done"], true);
+    }
+
+    #[tokio::test]
+    async fn thought_blocks_discard_incomplete_and_failed_attempts() {
+        let (h, _) = session("thought-incomplete", json!({}));
+        let mut agent = agent_at(&h);
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let observer_events = events.clone();
+        agent.set_observer(Some(Box::new(move |kind, data| {
+            if kind == "stream" {
+                observer_events.lock().unwrap().push(data.clone());
+            }
+        })));
+        let attempts = Arc::new(AtomicU64::new(0));
+        let attempt_counter = attempts.clone();
+        agent.send_override = Some(Arc::new(move |agent, _, _| {
+            let attempt = attempt_counter.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                agent.on_stream(
+                    "response.reasoning_summary_text.delta",
+                    &json!({"delta": "failed"}),
+                );
+                agent.on_stream("response.reasoning_summary_part.done", &json!({}));
+                agent.on_stream(
+                    "response.reasoning_summary_text.delta",
+                    &json!({"delta": "unfinished failure"}),
+                );
+                Err(ProviderError::StreamInterrupted("test".into()))
+            } else {
+                agent.on_stream(
+                    "response.reasoning_summary_text.delta",
+                    &json!({"delta": "unfinished old"}),
+                );
+                agent.on_stream("response.completed", &json!({}));
+                agent.on_stream("response.reasoning_summary_part.added", &json!({}));
+                agent.on_stream(
+                    "response.reasoning_summary_text.delta",
+                    &json!({"delta": "finished"}),
+                );
+                agent.on_stream("response.reasoning_summary_part.done", &json!({}));
+                agent.on_stream(
+                    "response.reasoning_summary_text.delta",
+                    &json!({"delta": "unfinished end"}),
+                );
+                Ok(say("ok"))
+            }
+        }));
+        assert!(agent.send_once(None, "test").await.is_err());
+        assert!(thought_records(&h).is_empty());
+        {
+            let stream = agent.shared.stream.lock().unwrap();
+            assert!(stream.thought.is_none());
+            assert!(stream.pending_summaries.is_empty());
+        }
+        agent.send_once(None, "test").await.unwrap();
+        let records = thought_records(&h);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["text"], "finished");
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 9);
+        let ids: Vec<_> = [0, 2, 3, 6, 8]
+            .iter()
+            .map(|&i| events[i]["thought_id"].as_str().unwrap())
+            .collect();
+        let unique: std::collections::HashSet<_> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len());
+        assert_eq!(records[0]["thought_id"], events[6]["thought_id"]);
+        assert_eq!(records[0]["ended_at_ms"], events[7]["ended_at_ms"]);
+        assert!(events[4].get("thought_done").is_none());
+        assert!(events[8].get("thought_done").is_none());
+        let stream = agent.shared.stream.lock().unwrap();
+        assert!(stream.thought.is_none());
+        assert!(stream.pending_summaries.is_empty());
+    }
+
+    #[test]
+    fn thought_blocks_ignore_unobservable_and_suppressed_events() {
+        let shared = Shared::new();
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let observer_events = events.clone();
+        *shared.observer.lock().unwrap() = Some(Box::new(move |_, data| {
+            observer_events.lock().unwrap().push(data.clone());
+        }));
+        on_stream_shared(
+            &shared,
+            "response.reasoning_summary_text.delta",
+            &json!({"delta": null}),
+        );
+        on_stream_shared(
+            &shared,
+            "response.reasoning_summary_text.delta",
+            &json!({"delta": ""}),
+        );
+        on_stream_shared(&shared, "response.reasoning_summary_part.done", &json!({}));
+        shared.stream.lock().unwrap().compacting = true;
+        on_stream_shared(
+            &shared,
+            "response.reasoning_summary_text.delta",
+            &json!({"delta": "private"}),
+        );
+        shared.stream.lock().unwrap().compacting = false;
+        shared.token().cancel();
+        on_stream_shared(
+            &shared,
+            "response.reasoning_summary_text.delta",
+            &json!({"delta": "cancelled"}),
+        );
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|event| event.get("thought_id").is_none()));
+        let stream = shared.stream.lock().unwrap();
+        assert!(stream.thought.is_none());
+        assert!(stream.pending_summaries.is_empty());
     }
 
     #[test]
@@ -13237,6 +14041,335 @@ wait"#;
         assert_eq!(output, big);
         assert!(judge_records(&h).is_empty());
         assert!(meta(&h).get("forgotten").is_none());
+    }
+
+    #[test]
+    fn tool_boundary_ids_are_unique_across_shared_instances() {
+        let first = Shared::new();
+        let second = Shared::new();
+        let a = first.begin_tool_trace();
+        let b = second.begin_tool_trace();
+        assert_ne!(a.call_id, b.call_id);
+        assert_eq!(first.tool_trace().unwrap().call_id, a.call_id);
+        assert_eq!(second.tool_trace().unwrap().call_id, b.call_id);
+        assert_eq!(first.finish_tool_trace().unwrap().call_id, a.call_id);
+        assert_ne!(first.begin_tool_trace().call_id, a.call_id);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tool_boundary_does_not_infer_success_from_missing_exit_status() {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            bash_exit_state(&std::process::ExitStatus::from_raw(0)),
+            ToolState::Success
+        );
+        assert_eq!(
+            bash_exit_state(&std::process::ExitStatus::from_raw(7 << 8)),
+            ToolState::Failed
+        );
+        assert_eq!(
+            bash_exit_state(&std::process::ExitStatus::from_raw(libc::SIGTERM)),
+            ToolState::Failed
+        );
+        // A stopped status has neither an exit code nor a terminating signal.
+        assert_eq!(
+            bash_exit_state(&std::process::ExitStatus::from_raw(
+                (libc::SIGSTOP << 8) | 0x7f
+            )),
+            ToolState::Unknown
+        );
+    }
+
+    fn tool_boundary_records(h: &Path) -> Vec<Value> {
+        std::fs::read_to_string(h.join("log/journal.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tool_boundary_correlates_calls_and_structured_outcomes() {
+        let (h, _) = session("tool-boundary-states", json!({"shell": "bash"}));
+        let mut agent = agent_at(&h);
+        let events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let observed = events.clone();
+        agent.set_observer(Some(Box::new(move |kind, data| {
+            if kind == "tool_start" || kind == "tool_end" {
+                observed
+                    .lock()
+                    .unwrap()
+                    .push((kind.to_string(), data.clone()));
+            }
+        })));
+        let calls = [
+            (
+                "bash",
+                json!({"command": "printf '[subagent failed] misleading'; exit 0"}).to_string(),
+            ),
+            ("bash", json!({"command": "exit 7"}).to_string()),
+            (
+                "bash",
+                json!({"command": "sleep 30", "timeout_s": 1}).to_string(),
+            ),
+            ("bash", json!({"timeout_s": 1}).to_string()),
+            ("bash", "not json".to_string()),
+            ("no_such_tool", "{}".to_string()),
+        ];
+        let output: Vec<Value> = calls.iter().enumerate().map(|(i, (name, args))| json!({
+            "type": "function_call", "id": format!("item-{i}"), "call_id": "duplicate-provider-id",
+            "name": name, "arguments": args,
+        })).collect();
+        scripted(
+            &mut agent,
+            vec![
+                Ok(
+                    json!({"status": "completed", "model": "fake", "usage": usage(), "output": output}),
+                ),
+                Ok(say("done")),
+            ],
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(20), agent.run())
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        let events = events.lock().unwrap();
+        let starts: Vec<_> = events
+            .iter()
+            .filter(|(kind, _)| kind == "tool_start")
+            .map(|(_, v)| v)
+            .collect();
+        let ends: Vec<_> = events
+            .iter()
+            .filter(|(kind, _)| kind == "tool_end")
+            .map(|(_, v)| v)
+            .collect();
+        let records = tool_boundary_records(&h);
+        let journal_starts: Vec<_> = records
+            .iter()
+            .filter(|v| v["kind"] == "tool_call")
+            .collect();
+        let journal_ends: Vec<_> = records
+            .iter()
+            .filter(|v| v["kind"] == "trace_tool_end")
+            .collect();
+        let results: Vec<_> = records
+            .iter()
+            .filter(|v| v["kind"] == "tool_result")
+            .collect();
+        assert_eq!(
+            (
+                starts.len(),
+                ends.len(),
+                journal_starts.len(),
+                journal_ends.len(),
+                results.len()
+            ),
+            (6, 6, 6, 6, 3)
+        );
+        let mut ids = HashSet::new();
+        for (i, expected) in [
+            "success",
+            "failed",
+            "timed_out",
+            "failed",
+            "failed",
+            "failed",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let id = starts[i]["call_id"].as_str().unwrap();
+            assert!(ids.insert(id.to_string()));
+            assert_ne!(id, "duplicate-provider-id");
+            assert_eq!(ends[i]["call_id"], id);
+            assert_eq!(journal_starts[i]["call_id"], id);
+            assert_eq!(journal_ends[i]["call_id"], id);
+            assert_eq!(starts[i]["started_at_ms"], ends[i]["started_at_ms"]);
+            assert_eq!(
+                starts[i]["started_at_ms"],
+                journal_starts[i]["started_at_ms"]
+            );
+            assert_eq!(starts[i]["started_at_ms"], journal_ends[i]["started_at_ms"]);
+            assert_eq!(ends[i]["tool_state"], *expected);
+            assert_eq!(journal_ends[i]["tool_state"], *expected);
+            assert_eq!(ends[i]["ended_at_ms"], journal_ends[i]["ended_at_ms"]);
+            assert_eq!(ends[i]["duration_ms"], journal_ends[i]["duration_ms"]);
+            assert!(
+                ends[i]["ended_at_ms"].as_i64().unwrap()
+                    >= ends[i]["started_at_ms"].as_i64().unwrap()
+            );
+            assert!(ends[i]["duration_ms"].as_u64().is_some());
+            assert_eq!(journal_ends[i]["tool"], calls[i].0);
+            if i < 3 {
+                assert_eq!(results[i]["call_id"], id);
+                assert_eq!(results[i]["started_at_ms"], starts[i]["started_at_ms"]);
+            }
+        }
+        let outputs: Vec<_> = agent
+            .items
+            .iter()
+            .filter(|v| v["type"] == "function_call_output")
+            .collect();
+        assert_eq!(outputs.len(), 6);
+        assert!(outputs
+            .iter()
+            .all(|v| v["call_id"] == "duplicate-provider-id"));
+        assert!(outputs[0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("[subagent failed] misleading"));
+        assert!(outputs[1]["output"].as_str().unwrap().contains("[exit 7"));
+        assert!(outputs[2]["output"].as_str().unwrap().contains("timed out"));
+        assert_eq!(outputs[5]["output"], "unknown tool no_such_tool");
+        for (end, output) in journal_ends.iter().zip(outputs.iter()) {
+            assert_eq!(end["output"], output["output"]);
+        }
+        let timeline = crate::export::timeline(&h);
+        for (end, output) in journal_ends.iter().zip(outputs.iter()) {
+            let entry = timeline
+                .iter()
+                .find(|e| e["call_id"] == end["call_id"])
+                .unwrap();
+            assert_eq!(entry["output"], output["output"]);
+        }
+    }
+
+    #[test]
+    fn tool_boundary_journal_output_is_bounded_and_unicode_safe() {
+        let (h, _) = session("tool-boundary-output-clip", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.shared.begin_tool_trace();
+        let output = format!("前{}后", "界".repeat(25000));
+        let model_item = agent.provider_tool_result(&json!("provider-id"), &output);
+        agent.finish_tool_boundary(
+            Some("missing"),
+            &json!({}),
+            Some(&output),
+            ToolState::Failed,
+        );
+        let records = tool_boundary_records(&h);
+        let end = records
+            .iter()
+            .find(|v| v["kind"] == "trace_tool_end")
+            .unwrap();
+        assert_eq!(model_item["output"], output);
+        assert_eq!(end["output"], clip(&output, 20000));
+        let clipped = end["output"].as_str().unwrap();
+        assert!(clipped.starts_with('前') && clipped.ends_with('后'));
+        assert!(clipped.chars().count() < 20100);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tool_boundary_emits_cancelled_before_propagating_cancellation() {
+        let (h, _) = session("tool-boundary-cancel", json!({}));
+        let mut agent = agent_at(&h);
+        let events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let observed = events.clone();
+        let shared = agent.shared.clone();
+        agent.set_observer(Some(Box::new(move |kind, data| {
+            if kind == "tool_start" || kind == "tool_end" {
+                observed
+                    .lock()
+                    .unwrap()
+                    .push((kind.to_string(), data.clone()));
+            }
+            if kind == "tool_start" {
+                shared.cancel();
+            }
+        })));
+        scripted(
+            &mut agent,
+            vec![Ok(call_bash("provider-cancel", "sleep 30"))],
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(15), agent.run())
+            .await
+            .unwrap();
+        assert!(matches!(outcome, Err(AgentError::Cancelled)));
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, "tool_start");
+        assert_eq!(events[1].0, "tool_end");
+        assert_eq!(events[0].1["call_id"], events[1].1["call_id"]);
+        assert_eq!(events[1].1["tool_state"], "cancelled");
+        let records = tool_boundary_records(&h);
+        let end = records
+            .iter()
+            .find(|v| v["kind"] == "trace_tool_end")
+            .unwrap();
+        assert_eq!(end["call_id"], events[0].1["call_id"]);
+        assert_eq!(end["tool_state"], "cancelled");
+        assert!(!agent
+            .items
+            .iter()
+            .any(|v| v["type"] == "function_call_output"));
+    }
+
+    #[tokio::test]
+    async fn tool_boundary_marks_partial_subagent_business_failure() {
+        let (h, _) = session("tool-boundary-subagent", json!({}));
+        let mut agent = agent_at(&h);
+        agent.send_override = Some(Arc::new(move |agent, _token, _kind| {
+            if agent.subagent_depth == 0 {
+                if agent
+                    .items
+                    .iter()
+                    .any(|v| v["type"] == "function_call_output")
+                {
+                    Ok(say("done"))
+                } else {
+                    Ok(call_spawn(
+                        "provider-sub",
+                        json!({"tasks": ["good", "bad"]}),
+                    ))
+                }
+            } else {
+                let task = agent.items[0]["content"][0]["text"].as_str().unwrap_or("");
+                if task == "bad" {
+                    Err(ProviderError::HttpStatus(HttpStatusError {
+                        status: 401,
+                        body: "{\"error\":{\"code\":\"invalid_api_key\"}}".into(),
+                        retry_after: None,
+                    }))
+                } else {
+                    Ok(say("good result"))
+                }
+            }
+        }));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(20), agent.run())
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        let records = tool_boundary_records(&h);
+        let start = records.iter().find(|v| v["kind"] == "tool_call").unwrap();
+        let end = records
+            .iter()
+            .find(|v| v["kind"] == "trace_tool_end")
+            .unwrap();
+        let legacy = records.iter().find(|v| v["kind"] == "tool_result").unwrap();
+        assert_eq!(end["tool_state"], "failed");
+        assert_eq!(start["call_id"], end["call_id"]);
+        assert_eq!(legacy["call_id"], end["call_id"]);
+        assert_eq!(legacy["ok"], true); // compatibility: existing journal semantics unchanged
+        let output = agent
+            .items
+            .iter()
+            .find(|v| v["type"] == "function_call_output")
+            .unwrap()["output"]
+            .as_str()
+            .unwrap();
+        assert!(output.contains("good result"));
+        assert!(output.contains("[subagent stopped:"));
     }
 
     #[tokio::test]

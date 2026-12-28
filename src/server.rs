@@ -4193,6 +4193,7 @@ fn events(controller: &Arc<Controller>, after: Option<i64>, stream: &mut TcpStre
         "type": "hello",
         "resumed": missed.is_some(),
         "seq": hello_seq,
+        "boot": controller.boot(),
     }));
     if after.is_some() && missed.is_none() {
         // The replay window expired: recover from a history snapshot instead
@@ -4900,6 +4901,18 @@ mod tests {
         let sid = fx.create_session();
         let controller = fx.server.hub().controller(&sid).unwrap();
         controller.emit(obj(json!({"type": "text", "delta": "Half of "})));
+        let (_, recent) = fx.get(&format!("/api/sessions/{sid}?history=recent"));
+        let boot = recent["boot"].as_str().unwrap();
+        assert!(!boot.is_empty());
+        let hello = read_events(
+            &fx,
+            &format!("/api/sessions/{sid}/events?after=1"),
+            "\"type\":\"hello\"",
+        );
+        assert!(
+            hello.contains(&format!("\"boot\":\"{boot}\"")),
+            "{hello:.400}"
+        );
         for query in ["", "?history=recent"] {
             let (status, body) = fx.get(&format!("/api/sessions/{sid}{query}"));
             assert_eq!(status, 200, "{body}");

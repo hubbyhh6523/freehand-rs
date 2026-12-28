@@ -1325,9 +1325,19 @@
     }
   },
   "statics": {
-    "count": 39,
+    "count": 41,
     "thread_local_count": 3,
     "entries": [
+      {
+        "file": "agent.rs",
+        "name": "NEXT_CALL",
+        "type": "AtomicU64"
+      },
+      {
+        "file": "agent.rs",
+        "name": "NEXT_THOUGHT",
+        "type": "AtomicU64"
+      },
       {
         "file": "auth.rs",
         "name": "GOOGLE",

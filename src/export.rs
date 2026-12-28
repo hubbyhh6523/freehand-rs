@@ -10,6 +10,7 @@
 //! markdown-it (CommonMark + table + strikethrough, raw HTML off): no Markdown crate is in the
 //! dependency set, so it is hand-written to markdown-it's output shape.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
@@ -332,7 +333,9 @@ pub fn timeline(d: &Path) -> Vec<Value> {
 pub(crate) fn timeline_events(events: Vec<Value>, known: &mut LazyKnown, first: i64) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     for e in timeline_raw(events, known) {
-        if e.get("kind").and_then(Value::as_str) != Some("rewind") {
+        if e.get("kind").and_then(Value::as_str) != Some("rewind")
+            || e.get("tool_source") == Some(&Value::Bool(true))
+        {
             out.push(e);
             continue;
         }
@@ -340,7 +343,9 @@ pub(crate) fn timeline_events(events: Vec<Value>, known: &mut LazyKnown, first: 
             .iter()
             .enumerate()
             .filter(|(_, x)| {
-                x.get("kind").and_then(Value::as_str) == Some("user") && !truthy(x.get("queued"))
+                x.get("kind").and_then(Value::as_str) == Some("user")
+                    && x.get("tool_source") != Some(&Value::Bool(true))
+                    && !truthy(x.get("queued"))
             })
             .map(|(i, _)| i)
             .collect();
@@ -363,17 +368,107 @@ fn entry(pairs: Vec<(&str, Value)>) -> Value {
     Value::Object(map)
 }
 
+// IDs are generated as nonempty strings. Do not treat malformed IDs as old
+// records: doing so could attach a result to a different same-named call.
+fn trace_id(record: &Map<String, Value>) -> Option<&str> {
+    record
+        .get("call_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+}
+
+fn legacy_call(record: &Map<String, Value>) -> bool {
+    matches!(record.get("call_id"), None | Some(Value::Null))
+}
+
+fn copy_trace_fields(from: &Map<String, Value>, to: &mut Map<String, Value>, fields: &[&str]) {
+    for &field in fields {
+        if let Some(value) = from.get(field) {
+            to.insert(field.into(), value.clone());
+        }
+    }
+}
+
+// Tool names share the legacy `kind` namespace with timeline events. Mark
+// colliding names without changing legacy tool shapes or losing the name.
+fn mark_tool_source(tool: &mut Map<String, Value>) {
+    if matches!(
+        tool.get("kind").and_then(Value::as_str),
+        Some(
+            "user"
+                | "shared"
+                | "assistant"
+                | "reasoning"
+                | "rewind"
+                | "finish"
+                | "edit"
+                | "interrupt"
+                | "refusal"
+                | "changes"
+                | "step"
+                | "turn_end"
+                | "compaction"
+                | "compaction_failed"
+        )
+    ) {
+        tool.insert("tool_source".into(), Value::Bool(true));
+    }
+}
+
+fn push_tool(
+    out: &mut Vec<Value>,
+    by_id: &mut HashMap<String, usize>,
+    mut tool: Map<String, Value>,
+) {
+    if tool.contains_key("args") && tool.contains_key("result") {
+        mark_tool_source(&mut tool);
+    }
+    if let Some(id) = trace_id(&tool) {
+        by_id.insert(id.to_owned(), out.len());
+    }
+    out.push(Value::Object(tool));
+}
+
+// A page can begin after a call. Retain the result/end rather than losing the
+// completed tool altogether; the original arguments are outside this page.
+fn page_tool(ev: &Map<String, Value>) -> Map<String, Value> {
+    let mut tool = Map::new();
+    tool.insert(
+        "kind".into(),
+        Value::String(py_str_always(ev.get("tool"), "None")),
+    );
+    tool.insert("args".into(), Value::Object(Map::new()));
+    tool.insert("result".into(), Value::Null);
+    copy_trace_fields(ev, &mut tool, &["call_id", "started_at_ms"]);
+    tool
+}
+
 fn timeline_raw(events: Vec<Value>, known: &mut LazyKnown) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut pending: Option<Map<String, Value>> = None;
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    // A pending call may already have been emitted to keep an orphaned page
+    // fragment after it; it is still eligible for its own result or interrupt.
+    let mut pending_index: Option<usize> = None;
     for ev in events {
         let Value::Object(ev) = ev else { continue };
         let kind = ev.get("kind").and_then(Value::as_str).unwrap_or_default();
-        if matches!(kind, "user" | "interrupt" | "assistant" | "rewind") {
+        let terminal = matches!(kind, "user" | "interrupt" | "assistant" | "rewind")
+            || (kind == "turn_end"
+                && (pending.as_ref().and_then(trace_id).is_some()
+                    || pending_index
+                        .is_some_and(|i| out[i].as_object().and_then(trace_id).is_some())));
+        if terminal {
             if let Some(mut p) = pending.take() {
                 // a tool call that never got a result
                 p.insert("stopped".into(), Value::Bool(kind == "interrupt"));
-                out.push(Value::Object(p));
+                push_tool(&mut out, &mut by_id, p);
+            }
+            if let Some(index) = pending_index.take() {
+                out[index]
+                    .as_object_mut()
+                    .expect("tool is an object")
+                    .insert("stopped".into(), Value::Bool(kind == "interrupt"));
             }
         }
         match kind {
@@ -415,13 +510,14 @@ fn timeline_raw(events: Vec<Value>, known: &mut LazyKnown) -> Vec<Value> {
                 ]));
             }
             "tool_call" => {
+                pending_index = None;
                 if let Some(p) = pending.take() {
-                    out.push(Value::Object(p));
+                    push_tool(&mut out, &mut by_id, p);
                 }
                 let call_args = args_lazy(&py_str_or_empty(ev.get("args")), known);
-                if ev.get("tool").and_then(Value::as_str) == Some("finish") {
+                if ev.get("tool").and_then(Value::as_str) == Some("finish") && legacy_call(&ev) {
                     // sessions recorded while the model ended a task with finish
-                    out.push(entry(vec![
+                    let mut p = entry(vec![
                         ("kind", Value::String("finish".into())),
                         (
                             "summary",
@@ -429,7 +525,12 @@ fn timeline_raw(events: Vec<Value>, known: &mut LazyKnown) -> Vec<Value> {
                         ),
                         ("partial", Value::Bool(truthy(call_args.get("_partial")))),
                         ("ts", ev.get("ts").cloned().unwrap_or(Value::Null)),
-                    ]));
+                    ])
+                    .as_object()
+                    .cloned()
+                    .expect("entry is an object");
+                    copy_trace_fields(&ev, &mut p, &["call_id", "started_at_ms"]);
+                    push_tool(&mut out, &mut by_id, p);
                 } else {
                     let mut p = Map::new();
                     p.insert(
@@ -438,18 +539,82 @@ fn timeline_raw(events: Vec<Value>, known: &mut LazyKnown) -> Vec<Value> {
                     );
                     p.insert("args".into(), Value::Object(call_args));
                     p.insert("result".into(), Value::Null);
+                    copy_trace_fields(&ev, &mut p, &["call_id", "started_at_ms"]);
                     pending = Some(p);
                 }
             }
             "tool_result" => {
-                let matches_pending = pending
-                    .as_ref()
-                    .map(|p| p.get("kind") == ev.get("tool"))
-                    .unwrap_or(false);
-                if matches_pending {
+                let id = trace_id(&ev);
+                let matches = |p: &Map<String, Value>| match id {
+                    Some(id) => trace_id(p) == Some(id),
+                    None => legacy_call(&ev) && legacy_call(p) && p.get("kind") == ev.get("tool"),
+                };
+                if pending.as_ref().is_some_and(matches) {
                     let mut p = pending.take().expect("pending checked");
                     p.insert("result".into(), Value::Object(ev.clone()));
-                    out.push(Value::Object(p));
+                    push_tool(&mut out, &mut by_id, p);
+                } else if let Some(index) = pending_index
+                    .filter(|&i| matches(out[i].as_object().expect("tool is an object")))
+                {
+                    out[index]
+                        .as_object_mut()
+                        .expect("tool is an object")
+                        .insert("result".into(), Value::Object(ev.clone()));
+                    pending_index = None;
+                } else if let Some(id) = id {
+                    if let Some(&index) = by_id.get(id) {
+                        let p = out[index].as_object_mut().expect("tool is an object");
+                        if p.get("result").is_none_or(Value::is_null) {
+                            p.insert("result".into(), Value::Object(ev.clone()));
+                        }
+                    } else {
+                        // Keep the pending call before a fragment whose call
+                        // was outside the page, without losing its pairing.
+                        if let Some(p) = pending.take() {
+                            pending_index = Some(out.len());
+                            push_tool(&mut out, &mut by_id, p);
+                        }
+                        let mut p = page_tool(&ev);
+                        p.insert("result".into(), Value::Object(ev.clone()));
+                        push_tool(&mut out, &mut by_id, p);
+                    }
+                }
+            }
+            "trace_tool_end" => {
+                if let Some(id) = trace_id(&ev) {
+                    if pending.as_ref().and_then(trace_id) == Some(id) {
+                        let p = pending.take().expect("pending checked");
+                        push_tool(&mut out, &mut by_id, p);
+                    }
+                    if pending_index
+                        .is_some_and(|i| out[i].as_object().and_then(trace_id) == Some(id))
+                    {
+                        pending_index = None;
+                    }
+                    let index = if let Some(&index) = by_id.get(id) {
+                        index
+                    } else {
+                        if let Some(p) = pending.take() {
+                            pending_index = Some(out.len());
+                            push_tool(&mut out, &mut by_id, p);
+                        }
+                        let p = page_tool(&ev);
+                        push_tool(&mut out, &mut by_id, p);
+                        out.len() - 1
+                    };
+                    let p = out[index].as_object_mut().expect("tool is an object");
+                    copy_trace_fields(
+                        &ev,
+                        p,
+                        &[
+                            "call_id",
+                            "tool_state",
+                            "output",
+                            "started_at_ms",
+                            "ended_at_ms",
+                            "duration_ms",
+                        ],
+                    );
                 }
             }
             "transcript_edit" => {
@@ -486,11 +651,22 @@ fn timeline_raw(events: Vec<Value>, known: &mut LazyKnown) -> Vec<Value> {
                 ("kind", Value::String("interrupt".into())),
                 ("ts", get_or_null(&ev, "ts")),
             ])),
-            "reasoning" => out.push(entry(vec![
-                ("kind", Value::String("reasoning".into())),
-                ("text", Value::String(py_str_always(ev.get("text"), ""))),
-                ("ts", get_or_null(&ev, "ts")),
-            ])),
+            "reasoning" => {
+                let mut thought = entry(vec![
+                    ("kind", Value::String("reasoning".into())),
+                    ("text", Value::String(py_str_always(ev.get("text"), ""))),
+                    ("ts", get_or_null(&ev, "ts")),
+                ])
+                .as_object()
+                .cloned()
+                .expect("entry is an object");
+                copy_trace_fields(
+                    &ev,
+                    &mut thought,
+                    &["thought_id", "started_at_ms", "ended_at_ms", "thought_done"],
+                );
+                out.push(Value::Object(thought));
+            }
             "changes" => {
                 // the files a turn changed, as the web interface recorded them
                 let files = match ev.get("files") {
@@ -534,7 +710,20 @@ fn timeline_raw(events: Vec<Value>, known: &mut LazyKnown) -> Vec<Value> {
         }
     }
     if let Some(p) = pending.take() {
-        out.push(Value::Object(p));
+        push_tool(&mut out, &mut by_id, p);
+    }
+    // A result alone does not establish the terminal state in the new protocol.
+    // This is a snapshot: the caller, not the journal, knows whether it is busy.
+    for value in &mut out {
+        if let Some(tool) = value.as_object_mut() {
+            if tool.contains_key("args")
+                && tool.contains_key("result")
+                && trace_id(tool).is_some()
+                && !tool.contains_key("tool_state")
+            {
+                tool.insert("tool_state".into(), Value::String("unknown".into()));
+            }
+        }
     }
     out
 }
@@ -895,7 +1084,12 @@ pub fn export_html(d: &Path) -> String {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        match k {
+        match if e.get("tool_source") == Some(&Value::Bool(true)) { "__marked_tool" } else { k } {
+            "__marked_tool" => {
+                let body = e.get("output").and_then(Value::as_str).unwrap_or("");
+                out.push(format!("<div class=\"entry\">{}</div>",
+                    tool("bad", k, "", "", &format!("<pre class=\"out\">{}</pre>", html_escape(body)), false)));
+            }
             "user" => {
                 let count = py_int(e.get("images")).max(0) as usize;
                 let pics: String = (0..count)
@@ -3302,6 +3496,309 @@ mod tests {
         .unwrap();
         assert_eq!(asked_count(&dir), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeline_trace_missing_terminal_is_unknown_without_fabricating_completion() {
+        let dir = tempdir("trace-incomplete");
+        let entries = timeline_events(
+            vec![
+                json!({"kind":"tool_call", "tool":"bash", "args":"{}", "call_id":"result-only"}),
+                json!({"kind":"tool_result", "tool":"bash", "call_id":"result-only", "exit_code":0}),
+                json!({"kind":"tool_call", "tool":"bash", "args":"{}", "call_id":"still-running"}),
+            ],
+            &mut LazyKnown::new(&dir),
+            0,
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["tool_state"], "unknown");
+        assert_eq!(entries[0]["result"]["exit_code"], 0);
+        assert_eq!(entries[1]["tool_state"], "unknown");
+        assert!(entries[1]["result"].is_null());
+        for e in &entries {
+            assert!(e.get("ended_at_ms").is_none());
+            assert!(e.get("duration_ms").is_none());
+        }
+        let legacy = timeline_events(
+            vec![
+                json!({"kind":"tool_call", "tool":"bash", "args":"{}"}),
+                json!({"kind":"tool_result", "tool":"bash", "exit_code":0}),
+            ],
+            &mut LazyKnown::new(&dir),
+            0,
+        );
+        assert!(legacy[0].get("tool_state").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn timeline_trace_collision_tools_do_not_act_as_control_events() {
+        let dir = tempdir("trace-collisions");
+        let mut events = vec![json!({"kind":"user", "text":"keep me"})];
+        for name in [
+            "rewind",
+            "user",
+            "assistant",
+            "reasoning",
+            "interrupt",
+            "turn_end",
+            "finish",
+            "changes",
+            "edit",
+            "step",
+            "refusal",
+            "shared",
+            "compaction",
+            "compaction_failed",
+        ] {
+            events.push(json!({"kind":"tool_call", "tool":name, "args":"{}", "call_id":name}));
+            events.push(json!({"kind":"trace_tool_end", "tool":name, "call_id":name, "tool_state":"failed", "ended_at_ms":1, "output":format!("unknown tool {name}")}));
+        }
+        events.push(json!({"kind":"user", "text":"remove me"}));
+        events.push(json!({"kind":"rewind", "users":1}));
+        let entries = timeline_events(events.clone(), &mut LazyKnown::new(&dir), 0);
+        assert_eq!(entries.len(), 15);
+        assert_eq!(entries[0]["text"], "keep me");
+        for e in &entries[1..] {
+            assert_eq!(e["tool_source"], true);
+            assert_eq!(e["tool_state"], "failed");
+            assert_eq!(
+                e["output"],
+                format!("unknown tool {}", e["kind"].as_str().unwrap())
+            );
+        }
+        write_journal(&dir, &events);
+        let html = export_html(&dir);
+        assert!(html.contains("unknown tool rewind"));
+        assert!(html.contains("unknown tool finish"));
+        assert!(!html.contains("remove me"));
+        let legacy = timeline_events(
+            vec![json!({"kind":"tool_call", "tool":"finish", "args":"{\"summary\":\"old\"}"})],
+            &mut LazyKnown::new(&dir),
+            0,
+        );
+        assert_eq!(legacy[0]["summary"], "old");
+        assert!(legacy[0].get("tool_source").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn timeline_trace_pairs_ids_and_legacy_without_changing_order() {
+        let dir = tempdir("trace-mixed");
+        let events = vec![
+            json!({"kind":"user", "text":"go"}),
+            json!({"kind":"tool_call", "tool":"bash", "args":"{\"command\":\"one\"}", "call_id":"one", "started_at_ms":10}),
+            json!({"kind":"tool_call", "tool":"bash", "args":"{\"command\":\"two\"}", "call_id":"two", "started_at_ms":20}),
+            json!({"kind":"tool_result", "tool":"bash", "call_id":"one", "exit_code":1}),
+            json!({"kind":"tool_result", "tool":"bash", "call_id":"two", "exit_code":0}),
+            json!({"kind":"assistant", "text":"done"}),
+            json!({"kind":"trace_tool_end", "tool":"bash", "call_id":"two", "tool_state":"success", "started_at_ms":20, "ended_at_ms":25, "duration_ms":5}),
+            json!({"kind":"trace_tool_end", "tool":"bash", "call_id":"one", "tool_state":"failed", "started_at_ms":10, "ended_at_ms":30, "duration_ms":20}),
+            json!({"kind":"tool_call", "tool":"bash", "args":"{}"}),
+            json!({"kind":"tool_result", "tool":"bash", "exit_code":7}),
+            json!({"kind":"tool_call", "tool":"bash", "args":"{}", "call_id":"three", "started_at_ms":40}),
+            json!({"kind":"tool_result", "tool":"bash", "exit_code":99}),
+            json!({"kind":"tool_result", "tool":"bash", "call_id":"three", "exit_code":3}),
+            json!({"kind":"trace_tool_end", "tool":"bash", "call_id":"three", "tool_state":"failed", "started_at_ms":40, "ended_at_ms":50, "duration_ms":10}),
+            json!({"kind":"reasoning", "text":"thinking", "ts":2, "thought_id":"thought-1", "started_at_ms":51, "ended_at_ms":55, "thought_done":true}),
+            json!({"kind":"reasoning", "text":"old"}),
+        ];
+        let entries = timeline_events(events, &mut LazyKnown::new(&dir), 0);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| e["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "user",
+                "bash",
+                "bash",
+                "assistant",
+                "bash",
+                "bash",
+                "reasoning",
+                "reasoning"
+            ]
+        );
+        assert_eq!(
+            entries[1],
+            json!({"kind":"bash", "args":{"command":"one"}, "result":{"kind":"tool_result", "tool":"bash", "call_id":"one", "exit_code":1}, "call_id":"one", "tool_state":"failed", "started_at_ms":10, "ended_at_ms":30, "duration_ms":20})
+        );
+        assert_eq!(entries[2]["call_id"], "two");
+        assert_eq!(entries[2]["result"]["exit_code"], 0);
+        assert_eq!(entries[2]["tool_state"], "success");
+        assert_eq!(
+            entries[4],
+            json!({"kind":"bash", "args":{}, "result":{"kind":"tool_result", "tool":"bash", "exit_code":7}})
+        );
+        assert_eq!(entries[5]["result"]["exit_code"], 3);
+        assert_eq!(
+            entries[6],
+            json!({"kind":"reasoning", "text":"thinking", "ts":2, "thought_id":"thought-1", "started_at_ms":51, "ended_at_ms":55, "thought_done":true})
+        );
+        assert_eq!(
+            entries[7],
+            json!({"kind":"reasoning", "text":"old", "ts":null})
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn timeline_trace_handles_terminal_cancel_unknown_and_page_boundaries() {
+        let dir = tempdir("trace-pages");
+        let events = vec![
+            json!({"kind":"user", "text":"one"}),
+            json!({"kind":"tool_call", "tool":"mystery", "args":"{\"x\":1}", "call_id":"unknown", "started_at_ms":1}),
+            json!({"kind":"turn_end", "status":"ok"}),
+            json!({"kind":"trace_tool_end", "tool":"mystery", "call_id":"unknown", "tool_state":"failed", "started_at_ms":1, "ended_at_ms":2, "duration_ms":1}),
+            json!({"kind":"tool_call", "tool":"bash", "args":"{}", "call_id":"cancel", "started_at_ms":3}),
+            json!({"kind":"interrupt"}),
+            json!({"kind":"turn_end", "status":"cancelled"}),
+            json!({"kind":"trace_tool_end", "tool":"bash", "call_id":"cancel", "tool_state":"cancelled", "started_at_ms":3, "ended_at_ms":5, "duration_ms":2}),
+            json!({"kind":"tool_call", "tool":"bash", "args":"{}", "call_id":"page", "started_at_ms":6}),
+            json!({"kind":"user", "text":"two"}),
+            json!({"kind":"tool_result", "tool":"bash", "call_id":"page", "started_at_ms":6, "exit_code":0}),
+            json!({"kind":"trace_tool_end", "tool":"bash", "call_id":"page", "tool_state":"success", "started_at_ms":6, "ended_at_ms":10, "duration_ms":4}),
+        ];
+        let whole = timeline_events(events.clone(), &mut LazyKnown::new(&dir), 0);
+        assert_eq!(
+            whole
+                .iter()
+                .map(|e| e["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "user",
+                "mystery",
+                "turn_end",
+                "bash",
+                "interrupt",
+                "turn_end",
+                "bash",
+                "user"
+            ]
+        );
+        assert_eq!(
+            whole[1],
+            json!({"kind":"mystery", "args":{"x":1}, "result":null, "call_id":"unknown", "stopped":false, "tool_state":"failed", "started_at_ms":1, "ended_at_ms":2, "duration_ms":1})
+        );
+        assert_eq!(whole[3]["stopped"], true);
+        assert_eq!(whole[3]["result"], Value::Null);
+        assert_eq!(whole[3]["tool_state"], "cancelled");
+        assert_eq!(whole[6]["result"]["exit_code"], 0);
+        assert_eq!(whole[6]["tool_state"], "success");
+        let older = timeline_events(events[..9].to_vec(), &mut LazyKnown::new(&dir), 0);
+        assert_eq!(older.last().unwrap()["call_id"], "page");
+        assert_eq!(older.last().unwrap()["result"], Value::Null);
+        let newer = timeline_events(events[9..].to_vec(), &mut LazyKnown::new(&dir), 1);
+        assert_eq!(newer.len(), 2);
+        assert_eq!(
+            newer[1],
+            json!({"kind":"bash", "args":{}, "call_id":"page", "started_at_ms":6, "result":{"kind":"tool_result", "tool":"bash", "call_id":"page", "started_at_ms":6, "exit_code":0}, "tool_state":"success", "ended_at_ms":10, "duration_ms":4})
+        );
+        let end_only = timeline_events(
+            vec![
+                json!({"kind":"trace_tool_end", "tool":"custom", "call_id":"end-only", "tool_state":"cancelled", "started_at_ms":12, "ended_at_ms":13, "duration_ms":1}),
+            ],
+            &mut LazyKnown::new(&dir),
+            2,
+        );
+        assert_eq!(
+            end_only[0],
+            json!({"kind":"custom", "args":{}, "result":null, "call_id":"end-only", "tool_state":"cancelled", "started_at_ms":12, "ended_at_ms":13, "duration_ms":1})
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn timeline_trace_does_not_cross_pair_new_and_old_or_distinct_ids() {
+        let dir = tempdir("trace-no-mispair");
+        let entries = timeline_events(
+            vec![
+                json!({"kind":"tool_call", "tool":"bash", "args":"{}"}),
+                json!({"kind":"tool_result", "tool":"bash", "call_id":"other", "exit_code":1}),
+                json!({"kind":"tool_result", "tool":"bash", "exit_code":2}),
+                json!({"kind":"tool_call", "tool":"bash", "args":"{}", "call_id":"a"}),
+                json!({"kind":"tool_result", "tool":"bash", "call_id":"b", "exit_code":3}),
+                json!({"kind":"tool_result", "tool":"bash", "call_id":"a", "exit_code":4}),
+                json!({"kind":"tool_call", "tool":"bash", "args":"{}", "call_id":""}),
+                json!({"kind":"tool_result", "tool":"bash", "exit_code":5}),
+                json!({"kind":"interrupt"}),
+            ],
+            &mut LazyKnown::new(&dir),
+            0,
+        );
+        assert_eq!(entries[0]["result"]["exit_code"], 2);
+        assert!(entries[0].get("call_id").is_none());
+        assert_eq!(entries[1]["call_id"], "other");
+        assert_eq!(entries[2]["call_id"], "a");
+        assert_eq!(entries[2]["result"]["exit_code"], 4);
+        assert_eq!(entries[3]["call_id"], "b");
+        assert_eq!(entries[3]["result"]["exit_code"], 3);
+        assert_eq!(entries[4]["call_id"], "");
+        assert_eq!(entries[4]["result"], Value::Null);
+        assert_eq!(entries[4]["stopped"], true);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn timeline_trace_fragments_preserve_order_and_active_pairing() {
+        let dir = tempdir("trace-fragment-order");
+        let events = vec![
+            json!({"kind":"tool_call", "tool":"bash", "args":"{}", "call_id":"active"}),
+            json!({"kind":"trace_tool_end", "tool":"outside", "call_id":"outside", "tool_state":"success"}),
+            json!({"kind":"trace_tool_end", "tool":"second", "call_id":"second", "tool_state":"failed"}),
+            json!({"kind":"interrupt"}),
+            json!({"kind":"trace_tool_end", "tool":"bash", "call_id":"active", "tool_state":"cancelled"}),
+        ];
+        let entries = timeline_events(events, &mut LazyKnown::new(&dir), 0);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| e["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["bash", "outside", "second", "interrupt"]
+        );
+        assert_eq!(entries[0]["stopped"], true);
+        assert_eq!(entries[0]["tool_state"], "cancelled");
+        let entries = timeline_events(
+            vec![
+                json!({"kind":"tool_call", "tool":"bash", "args":"{}", "call_id":"one"}),
+                json!({"kind":"trace_tool_end", "tool":"outside", "call_id":"outside", "tool_state":"failed"}),
+                json!({"kind":"tool_result", "tool":"bash", "call_id":"one", "exit_code":0}),
+                json!({"kind":"trace_tool_end", "tool":"bash", "call_id":"one", "tool_state":"success"}),
+            ],
+            &mut LazyKnown::new(&dir),
+            0,
+        );
+        assert_eq!(entries[0]["result"]["exit_code"], 0);
+        assert_eq!(entries[0]["tool_state"], "success");
+        assert!(entries[0].get("stopped").is_none());
+        assert_eq!(entries[1]["call_id"], "outside");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn timeline_trace_rewind_removes_completed_call_even_if_end_is_late() {
+        let dir = tempdir("trace-rewind");
+        let entries = timeline_events(
+            vec![
+                json!({"kind":"user", "text":"one"}),
+                json!({"kind":"tool_call", "tool":"bash", "args":"{}", "call_id":"old"}),
+                json!({"kind":"tool_result", "tool":"bash", "call_id":"old", "exit_code":0}),
+                json!({"kind":"rewind", "users":0}),
+                json!({"kind":"trace_tool_end", "tool":"bash", "call_id":"old", "tool_state":"success"}),
+                json!({"kind":"user", "text":"replacement"}),
+                json!({"kind":"tool_call", "tool":"bash", "args":"{}", "call_id":"new"}),
+                json!({"kind":"trace_tool_end", "tool":"bash", "call_id":"new", "tool_state":"failed"}),
+            ],
+            &mut LazyKnown::new(&dir),
+            0,
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["text"], "replacement");
+        assert_eq!(entries[1]["call_id"], "new");
+        assert_eq!(entries[1]["tool_state"], "failed");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
