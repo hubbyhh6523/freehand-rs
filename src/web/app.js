@@ -86,7 +86,7 @@ const desktop = window.freehandDesktop || null;
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";
 const view = {
   cwd: undefined, overview: null, session: null, state: null, text: null, tool: null,
-  group: null, working: null, pendingRender: false, paced: new Set(), waiting: [], images: [], turnStart: 0,
+  group: null, traceThoughtOpen: false, traceWhitespace: "", working: null, pendingRender: false, paced: new Set(), waiting: [], images: [], turnStart: 0,
   label: "", workDescription: "", filter: "",
   editing: null, popupItems: [], popupAt: 0, popupPick: null, drawer: null,
   userMessages: new Set(), sending: false, diag: [], sent: [], files: [], commands: [], sidebar: null,
@@ -873,10 +873,57 @@ function group() {
   return view.group;
 }
 
+// The stream does not expose stable reasoning block IDs. Count contiguous observed
+// reasoning chunks, never their contents; history supplies one thought per record.
+function traceThought() {
+  if (view.traceThoughtOpen) return;
+  const box = group();
+  const row = el("div", "trace-thought", "Thinking");
+  row.dataset.traceKind = "thought";
+  add(row, box);
+  view.traceThoughtOpen = true;
+  if (!view.replaying) view.callNodes?.add(row);
+  traceUpdate(box);
+}
+
+function traceEndThought() { view.traceThoughtOpen = false; }
+
+function traceTool(tool) {
+  tool.box.dataset.traceKind = "tool";
+  traceUpdate(tool.box.closest(".work"));
+}
+
+function traceUpdate(box) {
+  if (!box) return;
+  const thoughts = box.querySelectorAll(".trace-thought").length;
+  const tools = box.querySelectorAll("[data-trace-kind=tool]").length;
+  let card = box.parentNode?.matches?.(".trace-body") ? box.parentNode.parentNode : null;
+  if (thoughts + tools < 2) {
+    if (card) { card.before(box); card.remove(); }
+    return;
+  }
+  if (!card) {
+    card = el("details", "trace-card");
+    const summary = el("summary");
+    const body = el("div", "trace-body");
+    card.append(summary, body);
+    box.before(card);
+    body.append(box);
+  }
+  // A reasoning count is an observed fragment count, not provider-private reasoning.
+  const failed = box.querySelectorAll('[data-trace-kind=tool].failed').length;
+  const stopped = box.querySelectorAll('[data-trace-kind=tool].stopped').length;
+  card.firstChild.textContent = `Thinking ${thoughts} observed · Tools ${tools}`
+    + (failed ? ` · ${failed} failed` : "") + (stopped ? ` · ${stopped} stopped` : "");
+  card.firstChild.title = "Thinking counts observed fragments; providers may split or omit them.";
+}
+
 function endGroup() {
   const box = view.group;
   view.group = null;
+  traceEndThought();
   if (!box) return;
+  traceUpdate(box);
   box.classList.remove("live");
   const plain = !box.classList.contains("cmds") || box.classList.contains("mine");
   box.classList.toggle("plain", plain);
@@ -909,17 +956,21 @@ function addTool(name, args) {
     run.open = true;
   }
   const summary = el("summary");
+  const kind = name === "bash" ? "terminal" : name === "apply_patch" ? "pencil"
+    : name === "view_image" ? "file" : name === "spawn_subagent" ? "activity" : "gear";
+  const toolIcon = icon(kind);
+  toolIcon.classList.add("trace-icon");
   const description = name === "bash" || name === "spawn_subagent" ? toolDescription(args) : "";
   const cmd = el("span", description ? "cmd description" : "cmd");
   if (description) cmd.textContent = description;
-  else if (name === "bash") cmd.append(icon("prompt"), String(args.command ?? ""));
+  else if (name === "bash") cmd.textContent = String(args.command ?? "");
   else if (name === "spawn_subagent") {
     const tasks = Array.isArray(args.tasks) ? args.tasks : [args.task].filter(Boolean);
     cmd.textContent = `spawn_subagent: ${tasks.join(" · ")}`;
   }
   else cmd.textContent = `${name} ${JSON.stringify(args)}`;
   const status = el("span", "status", "running");
-  summary.append(cmd, status);
+  summary.append(toolIcon, cmd, status, el("span", "trace-view", "View ›"));
   box.append(summary);
   if (description) {
     box.dataset.description = description;
@@ -936,30 +987,24 @@ function addTool(name, args) {
   output.setAttribute("aria-label", "Command output");
   box.append(output);
   box.open = !description;
-  return { box, output, status, args, command: String(args.command ?? name), started: Date.now(), live: "" };
+  return { box, output, status, name, args, command: String(args.command ?? name), started: Date.now(), live: "" };
 }
 
 function endTool(tool, data) {
   tool.box.classList.remove("running");
-  const stopped = data.status === "stopped";
+  const stopped = data.status === "stopped" || String(data.status || "").startsWith("killed");
   tool.box.classList.toggle("stopped", stopped);
-  tool.box.classList.toggle("failed", data.ok === false && !stopped);
+  // No result is unknown, not a failure. Non-bash live results may falsely report success.
+  const failed = data.ok === false && !stopped && data.done !== false
+    && data.status !== "no result" && data.status !== "not run";
+  tool.box.classList.toggle("failed", failed);
   tool.status.textContent = data.status || "";
   tool.output.textContent = data.output || (data.done === false ? "" : "(no output)");
-  tool.box.open = data.ok === false;
+  tool.box.open = failed;
+  traceUpdate(tool.box.closest(".work"));
 }
 
-// A turn that is over keeps its answer in sight. Its commands and context edits fold into one line above the
-// answer, which opens on a click. A message the person sent while
-// the model worked stays in sight too, so the turn folds in a stretch on each side of it.
-const WORK = ".work.cmds:not(.mine), .ctx.own, .ctx.live, .note.viewed, .note.logline";
-
-// *live*: the turn is still going. Its work (commands, context edits) folds into the Working line as it
-// comes; what the model says on the way stays in sight above that line, and what it writes after its last command
-// below it (it may be the answer). Once the turn is over, everything before the answer folds, in the order it came.
-// Notes and questions for the person stay out of the fold.
-const seqOf = (n) => Number(n.dataset.seq || Number.MAX_SAFE_INTEGER);
-
+// The live status is separate from process segments, so it cannot swallow answers or notices.
 function workBody() {
   const body = el("div", "body");
   body.tabIndex = 0;
@@ -969,67 +1014,26 @@ function workBody() {
 }
 
 function foldRun(nodes, took, live = false) {
-  let box = nodes.find((n) => n.matches(".turn.live")) || null;
-  const all = [...(box ? box.lastChild.children : []), ...nodes.filter((n) => n !== box)]
-    .sort((a, b) => seqOf(a) - seqOf(b));
-  const lastOf = (selector) => all.reduce((at, node, i) => (node.matches(selector) ? i : at), -1);
-  const work = lastOf(WORK);
-  const answer = lastOf(".say:not(.think)");
-  const inside = live ? all.filter((n) => n.matches(WORK))
-    : work < 0 ? [] : all.slice(0, answer > work ? answer : work + 1)
-      .filter((n) => !n.matches(".note:not(.viewed):not(.logline)"));
-  if (!live && !inside.length) { box?.remove(); return; }   // a reply and nothing else
-  if (!box) {
-    box = el("details", "turn");
-    box.append(el("summary"), workBody());
-  }
-  // While the model works, its line stays at the foot of the turn, and what the model says goes in above it as it
-  // comes (add). The line used to move below each thing said once a command followed it: a sentence came in under
-  // "Working" and a moment later jumped above it. Once the turn is over the line heads it, over its answer.
-  const first = nodes.find((n) => n !== box);
-  if (live) { if (!box.isConnected || box.nextElementSibling) log.append(box); }
-  else if (first && first !== box) first.before(box);
-  if (inside.some((node, i) => box.lastChild.children[i] !== node)) box.lastChild.append(...inside);
-  // The turn is the only group disclosure; its steps remain individually inspectable.
-  for (const run of box.lastChild.children) if (run.matches(".work.cmds")) run.open = true;
-  box.classList.toggle("live", live);
+  const box = nodes.find((n) => n.matches(".turn.live"));
+  if (!box) return;
+  if (!live) { box.remove(); return; }
   const head = box.firstChild;
-  const label = el("span", live ? "shimmer" : "", live ? liveLabel()
-    : took >= 1 ? `Worked for ${duration(took)}` : "Worked");
-  if (live) {
-    label.dataset.label = liveLabel();
-    label.classList.toggle("model-status", Boolean(liveDescription() && !view.state?.stopping));
-  }
-  head.replaceChildren(label);
-  const failed = box.querySelectorAll('[data-kind="tool"].failed').length;
-  const stopped = box.querySelectorAll('[data-kind="tool"].stopped').length;
-  // Failed checks are steps along the way: keep the aggregate quiet until the turn is over.
-  if (failed && !live) head.append(el("span", "n", `${failed} failed`));
-  if (stopped) head.append(el("span", "n", `${stopped} stopped`));
-  if (live) head.append(el("span", "took", view.turnStart ? duration((Date.now() - view.turnStart) / 1000) : ""));
-  if (live) drawRetry();
+  const label = el("span", "shimmer", liveLabel());
+  label.dataset.label = liveLabel();
+  label.classList.toggle("model-status", Boolean(liveDescription() && !view.state?.stopping));
+  head.replaceChildren(label, el("span", "took", view.turnStart ? duration((Date.now() - view.turnStart) / 1000) : ""));
+  drawRetry();
 }
 
-// While the model works: the stretch since the person's latest message folds as it grows.
+// Status stays separate from trace cards, so replies and earlier segments never move inside it.
 function foldLive() {
   if (view.replaying) return;
-  const nodes = [];
-  for (let n = log.lastElementChild; n && !n.matches(".you"); n = n.previousElementSibling) {
-    if (n.matches(".turn:not(.live)")) return;
-    if (n !== view.working) nodes.unshift(n);
-  }
-  const stick = nearBottom();
-  foldRun(nodes, 0, true);
-  if (stick) toBottom();
+  const box = log.querySelector(".turn.live");
+  if (box) foldRun([box], 0, true);
 }
 
-// The line a turn's work folds into, there from the moment the model starts: it says the model is working and for
-// how long, so nothing else needs to.
 function ensureLive() {
-  if (view.replaying) return;
-  for (let n = log.lastElementChild; n && !n.matches(".you"); n = n.previousElementSibling) {
-    if (n.matches(".turn")) return;                   // there already, or the turn is over
-  }
+  if (view.replaying || log.querySelector(".turn.live")) return;
   const box = el("details", "turn live");
   box.append(el("summary"), workBody());
   log.appendChild(box);
@@ -1074,7 +1078,22 @@ function drawRetry() {
 
 function rollbackCall() {
   // Nodes may already be closed and moved into a folded turn; retain their identities until the call succeeds.
-  for (const node of view.callNodes || []) { clearTimeout(node._renderTimer); node.remove(); }
+  const groups = new Set();
+  for (const node of view.callNodes || []) {
+    clearTimeout(node._renderTimer);
+    const group = node.closest(".work");
+    if (group) groups.add(group);
+    node.remove();
+  }
+  for (const group of groups) {
+    traceUpdate(group);
+    if (!group.querySelector(".trace-thought, [data-trace-kind=tool], .step")) {
+      if (view.group === group) view.group = null;
+      group.remove();
+    }
+  }
+  traceEndThought();
+  view.traceWhitespace = "";
   view.callNodes = new Set();
   if (view.text) view.text.node.remove();
   view.text = null;
@@ -1141,7 +1160,7 @@ function foldTurn(end = view.clock) {
       }
     }
     last = last || nodes;
-    foldRun(nodes, (end - Number(n.dataset.at)) / 1000);
+    for (const node of nodes) if (node.matches(".turn.live")) node.remove();
     if (!n.matches(".queued")) { start = n; break; }
     end = Number(n.dataset.at);
     nodes = [];
@@ -1775,6 +1794,7 @@ function showEvent(ev) {
       if (!view.replaying) log.querySelector(".welcome")?.remove();
       closeBlocks();
       endGroup();
+      view.traceWhitespace = "";
       if (!view.replaying) removeWaiting(ev);
       if (view.sentPics && !ev.queued && !ev.pics) { ev = { ...ev, pics: view.sentPics }; view.sentPics = null; }
       if (!ev.queued) {
@@ -1826,6 +1846,7 @@ function showEvent(ev) {
     case "shared":
       closeBlocks();
       endGroup();
+      view.traceWhitespace = "";
       add(el("div", "note", "Shared with the model: " + (ev.text.split("\n")[1] || ev.text.split("\n")[0])));
       break;
     case "title":                                     // named after its first exchange
@@ -1840,6 +1861,8 @@ function showEvent(ev) {
     case "shell": {
       if (view.shelling) { view.shelling = null; notice(""); }
       closeBlocks();
+      endGroup();
+      view.traceWhitespace = "";
       const tool = addTool("bash", { command: ev.command });
       tool.box.classList.add("shell");
       endTool(tool, { ok: ev.rc === 0, status: ev.rc === 0 ? "you ran this" : `you ran this · exit ${ev.rc}`,
@@ -1853,6 +1876,8 @@ function showEvent(ev) {
       break;
     }
     case "model_call":
+      traceEndThought();
+      view.traceWhitespace = "";
       view.callNodes = new Set();
       view.retry = null;
       drawRetry();
@@ -1861,44 +1886,60 @@ function showEvent(ev) {
       closeBlocks();
       working("thinking");
       break;
-    case "text":
+    case "text": {
+      const delta = String(ev.delta || "");
+      // Whitespace may precede a tool or be part of a Markdown fence. Do not
+      // close the work segment until visible text actually arrives.
+      if (view.group && !view.text && !delta.trim()) {
+        view.traceWhitespace += delta;
+        break;
+      }
       if (!view.text) {
         endGroup();
         const node = add(el("div", "say"));
         view.text = paced(node, (raw) => renderMarkdown(node, raw), () => fillSay(node, node.dataset.raw));
         view.callNodes?.add(node);
-        if (!view.replaying) freshly(node);           // it comes in softly, then grows as it is written
+        if (!view.replaying) freshly(node);
       }
-      feed(view.text, ev.delta);
+      feed(view.text, (view.traceWhitespace || "") + delta);
+      view.traceWhitespace = "";
       working("writing");
       break;
+    }
     case "assistant":
       closeBlocks();
+      if (!String(ev.text || "").trim()) { view.traceWhitespace += ev.text || ""; break; }
       endGroup();
-      add(sayNode(ev.text, ev.cut ? "say cut" : "say"));
+      add(sayNode((view.traceWhitespace || "") + ev.text, ev.cut ? "say cut" : "say"));
+      view.traceWhitespace = "";
       break;
     case "reasoning":
+      if (String(ev.delta || "").trim()) { view.traceWhitespace = ""; if (view.text) closeBlocks(); traceThought(); }
+      break;
     case "thought":
-      // Work is described by tool titles; keep reasoning in session data, not in the conversation UI.
+      if (String(ev.text || "").trim()) {
+        view.traceWhitespace = "";
+        if (view.text) closeBlocks();
+        traceEndThought(); traceThought(); traceEndThought();
+      }
       break;
     case "block_end":
-      // Providers can split one reply across text items, even inside a Markdown fence.
-      // Finish the pacing, but let the next text item resume the same Markdown source and node.
+      // This generic boundary is not a reliable thought boundary. Keep one
+      // Markdown node across provider text items.
       if (view.text) {
         view.text.node.dataset.raw = view.text.raw;
         closePaced(view.text);
       }
       break;
     case "tool_start":
+      traceEndThought();
+      view.traceWhitespace = "";
       view.callNodes = new Set();
       closeBlocks();
-      view.tool = addTool(ev.name, ev.args);
-      // Fast commands finish before the next status tick; keep their purpose through the following model call.
+      view.tool = addTool(ev.name, ev.args || {});
+      traceTool(view.tool);
       view.workDescription = toolDescription(ev.args) || view.workDescription;
       working(toolDescription(ev.args) || "working");
-      // The model edits its context with a command like any other, and the edit is only known once the command
-      // has ended. A command that names the transcript is the best sign of one under way; if it was only a look,
-      // the line goes away again.
       if (/transcript\.json/.test(view.tool.command)) {
         endGroup();
         view.editing = add(contextLine("The model is editing its context", "", "live"));
@@ -1919,24 +1960,33 @@ function showEvent(ev) {
       working("thinking");
       if (!view.replaying) refreshChangedSoon();      // workspace overview follows files changed by commands
       break;
-    case "tool":
+    case "tool": {
+      traceEndThought();
+      view.traceWhitespace = "";
       closeBlocks();
       view.workDescription = toolDescription(ev.args) || view.workDescription;
-      endTool(addTool(ev.name, ev.args), ev);
+      const tool = addTool(ev.name, ev.args || {});
+      traceTool(tool);
+      endTool(tool, ev);
       break;
+    }
     case "compaction_start":
       closeBlocks();
+      endGroup();
+      view.traceWhitespace = "";
       add(el("div", "note", "Compacting context…"));
       break;
     case "compaction":
       closeBlocks();
       endGroup();
+      view.traceWhitespace = "";
       add(el("div", "note", ev.note));
       if (ev.state) setState(ev.state);
       break;
     case "context_edit": {
       closeBlocks();
       endGroup();
+      view.traceWhitespace = "";
       if (ev.viewed) {
         add(el("div", "note viewed", `The model looked at ${ev.note}`));
       } else {
@@ -1955,11 +2005,13 @@ function showEvent(ev) {
     case "finish":
       closeBlocks();
       endGroup();
+      view.traceWhitespace = "";
       if (ev.summary.trim()) add(sayNode(ev.summary, "say finish"));
       break;
     case "changes":
       closeBlocks();
       endGroup();
+      view.traceWhitespace = "";
       add(el("div", "note")).append(filesChip(ev));
       if (!view.replaying) refreshChangedSoon();      // idle normally follows and refreshes immediately
       break;
@@ -1985,6 +2037,7 @@ function showEvent(ev) {
     case "interrupt":
       closeBlocks();
       endGroup();
+      view.traceWhitespace = "";
       add(el("div", "receipt", "Stopped"));
       break;
     case "stopping":
@@ -1999,6 +2052,7 @@ function showEvent(ev) {
       break;
     case "transport_fallback":
       rollbackCall();
+      endGroup();
       transportNotice(ev);
       working("thinking");
       break;
@@ -2015,6 +2069,7 @@ function showEvent(ev) {
       }
       if (view.tool) { endTool(view.tool, { ok: false, status: "stopped", output: view.tool.live }); view.tool = null; }
       endGroup();
+      view.traceWhitespace = "";
       const good = ev.status === "replied" || ev.status === "done";
       if (!view.replaying && !Array.isArray(view.state?.queued_messages)) {
         view.waiting = view.waiting.filter((note) => {
@@ -2102,14 +2157,14 @@ function withLinks(node, text) {
 
 function replay(history, busy, root) {
   Object.assign(view, { replayRoot: root, replaying: true, retry: null, callNodes: new Set(), text: null,
-    tool: null, group: null, editing: null, workDescription: "", paced: new Set(), userMessages: new Set(),
+    tool: null, group: null, traceThoughtOpen: false, traceWhitespace: "", editing: null, workDescription: "", paced: new Set(), userMessages: new Set(),
     sent: [], asked: null, clock: 0 });
   const last = history.at(-1);
   const running = busy && last?.type === "tool" && !last.done;   // opened mid-turn: this command is still going
   try {
     for (const ev of running ? history.slice(0, -1) : history) show(ev);
     closeBlocks();
-    if (running) view.tool = addTool(last.name, last.args);
+    if (running) { view.tool = addTool(last.name, last.args || {}); traceTool(view.tool); }
     if (!busy) { endGroup(); foldTurn(); }
   } finally {
     view.replaying = false;
@@ -3910,7 +3965,7 @@ function clearSession(loading = false) {
   stopListening();
   clearTimeout(view.retryTimer);
   Object.assign(view, { retry: null, callNodes: new Set(), session: null,
-    text: null, tool: null, group: null, waiting: [],
+    text: null, tool: null, group: null, traceThoughtOpen: false, traceWhitespace: "", waiting: [],
                        userMessages: new Set(), sent: [], workDescription: "" });
   bringDraft();
   setWorking(false);
@@ -3932,7 +3987,7 @@ function drawOpening(data) {
   setState(data.state);
   if (data.said) {                                    // the reply being written: what there is of it is simply there
     show({ type: "text", delta: data.said });
-    view.text.shown = view.text.raw.length;
+    if (view.text) view.text.shown = view.text.raw.length;
   }
 }
 

@@ -534,6 +534,51 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 .step.shell::before { border-color: var(--ink); }
 .step .shared { font-size: 12px; color: var(--faint); }
 
+/* A continuous work segment keeps the existing step disclosures inside a dark card. */
+.trace-card {
+  --bg: #18181c; --ink: #ededef; --soft: #c9c9cf; --muted: #b0b0b9; --faint: #90909b;
+  --hair: #3a3a43; --codebg: #111114; --pink: #ff83aa; --red: #f87171; --violet: #b7a4ff;
+  min-width: 0; max-width: 100%; margin: 10px 0; border: 1px solid var(--hair);
+  border-radius: 12px; background: var(--bg); color: var(--ink);
+}
+.trace-card > summary {
+  display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 44px; padding: 10px 14px;
+  list-style: none; cursor: pointer; font-size: 13px; font-weight: 600; overflow-wrap: anywhere;
+  border-radius: 11px;
+}
+.trace-card > summary::-webkit-details-marker { display: none; }
+.trace-card > summary > * { min-width: 0; }
+.trace-card > summary::after {
+  content: "›"; flex: none; margin-left: auto; color: var(--muted); transition: transform .12s;
+}
+.trace-card[open] > summary::after { transform: rotate(90deg); }
+.trace-card > summary:hover { background: rgba(255, 255, 255, .06); }
+.trace-card > summary:focus-visible, .trace-card .step > summary:focus-visible,
+.trace-card .trace-view:focus-visible { outline: 2px solid #b7a4ff; outline-offset: -2px; border-radius: 6px; }
+.trace-body { min-width: 0; max-width: 100%; padding: 4px 14px 12px; border-top: 1px solid var(--hair); }
+.trace-thought { min-width: 0; max-width: 100%; padding: 8px 0; color: var(--soft); overflow-wrap: anywhere; }
+.trace-thought pre { max-width: 100%; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.trace-thought img { max-width: 100%; height: auto; }
+.trace-card .step { min-width: 0; max-width: 100%; padding-left: 18px; }
+.trace-card .step::before { top: 19px; }
+.trace-card .work.cmds > .step:not(:last-child)::after { top: 26px; bottom: -21px; }
+.trace-card .step > summary { min-height: 44px; align-items: center; }
+.trace-card .step .status { max-width: 40%; white-space: normal; overflow-wrap: anywhere; }
+.trace-card .step pre { max-width: 100%; }
+.trace-card .step.failed::before { border-color: var(--red); background: var(--red); }
+.trace-icon { flex: none; width: 18px; height: 18px; color: var(--muted); }
+.trace-view { flex: 0 1 auto; min-width: 0; color: var(--muted); overflow-wrap: anywhere; }
+.trace-view:hover { color: var(--ink); }
+@media (max-width: 480px) {
+  .trace-card > summary { padding-inline: 10px; }
+  .trace-body { padding-inline: 10px; }
+  .trace-card .step > summary { gap: 6px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .trace-card > summary::after, .trace-card .step[data-description] > summary::after { transition: none; }
+  .trace-card .step.running::before { animation: none; }
+}
+
 /* where the model edited its own context: a rule across the conversation, with the logo's colours at its ends.
    What is above it, the model no longer has in full */
 .ctx { display: flex; align-items: center; gap: 12px; margin-top: 16px; margin-bottom: 16px; font-size: 12px;
@@ -1841,3 +1886,15 @@ dialog.settings .connections-panel .connection-model-row .wb-field input { width
     width: 0; flex: 1; min-width: 0;
   }
 }
+
+/* A compact tool row is still the existing keyboard-accessible details control. */
+.step > summary > .trace-icon { width: 16px; height: 16px; align-self: center; }
+.step > summary > .trace-view { font-size: 12px; align-self: center; white-space: nowrap; }
+.step[data-description] > summary::after { display: none; }
+.trace-card .work { margin: 0; }
+.trace-card .step::before, .trace-card .work.cmds > .step::after { display: none; }
+.trace-card .step { padding-left: 0; }
+.trace-card .step.failed .cmd, .trace-card .step.failed .trace-icon { color: var(--red); }
+.trace-card .trace-thought { display: flex; gap: 8px; font-size: 13px; }
+.trace-card .step[open] .cmd { white-space: nowrap; }
+.trace-card .trace-view { white-space: nowrap; }
