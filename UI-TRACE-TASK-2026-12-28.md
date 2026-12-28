@@ -164,3 +164,10 @@ TraceRow {
 
 - 静态追踪了 FreeHand Web、SSE、provider 用量、journal → export → history 链路及相关测试位置；另按用户安全约束只读 OpenMinis 源码文本，未运行其代码或在其目录使用 git。没有启动服务、构建或运行 Rust 测试，也没有实施 UI。
 - 当前工作区运行 `python3 scripts/check_boundaries.py` 通过（SSE 35 types / 54 fields）；`python3 -m unittest discover -s scripts -p 'test_*.py'` 通过（7 tests）。这是当前基线，不代表未来修改后的验收通过。
+
+## 阶段 3 实施口径（2026-12-28）
+
+- 一行对应一次 `submit` 用户轮次，落在该轮最终可见内容之后；多个普通对话请求的**实际报告**相加，steer 延续仍归该轮。UI 不使用上下文窗口估值或计费用的缺省零。失败、取消或未知用量的重试使该轮标记 `partial`；各字段只有全部已获报告的请求都提供该字段时才汇总，无法确定的字段省略。压缩、评审、单次辅助请求和 Bash 缓存 keepalive 不归入该行；它们的既有计费行为不变。
+- `↑` 是新输入：Anthropic 的原始 `input_tokens`；包含缓存的接口在总输入、缓存读、缓存写均实际报告且减法非负时，按总输入减去读写计算。`↓` 为报告的输出（包含可能报告的 reasoning），`Reasoning` 为 provider 单独报告的计数，正文仍隐藏。缓存率为 `读 / (新输入 + 读 + 写)`，三项均已知、分母大于零且读写至少一项非零时显示，整数向下取整。未报告不假设为零，故某些 provider 的 `↑` 或缓存率可能缺省。
+- 标题胶囊耗时采用 **可恢复的已完成用户轮次单调耗时之和**：从该轮用户消息写入起到 submit 的成功、失败或取消收尾完成；包含模型等待、工具、轮内压缩和重试，排除轮次之间的空闲时间，不是墙钟会话年龄，也不是 OpenMinis 截图中 `496s` 的已证实来源。历史旧轮、服务重启中断的未收尾轮或损坏记录无法计时，已有部分累计标为 `partial`；全无记录则省略。会话回滚后按保留的轮次重算。
+- `turn_summary` 和 `session_elapsed` 是加到既有 SSE `turn_end` 的可选字段；历史页面在既有条目上附加同一 `turn_summary`，打开及过期重连快照可选携带 `session_elapsed`。不新增事件类型、不删除旧字段。手工扩展 `scripts/sse-contract.snapshot.json` 两个字段；运行时行为另由 HTTP/SSE、分页及浏览器测试覆盖。

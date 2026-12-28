@@ -389,6 +389,50 @@ function duration(s) {
     : s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`;
 }
 
+// These totals are reported values, not the context-window estimate or cost ledger.
+function usageParts(summary) {
+  if (!summary || typeof summary !== "object" || !summary.usage || typeof summary.usage !== "object") return [];
+  const u = summary.usage;
+  const valid = n => Number.isSafeInteger(n) && n >= 0;
+  const parts = [];
+  if (valid(u.fresh_input)) parts.push(`↑ ${u.fresh_input.toLocaleString()}`);
+  if (valid(u.output)) parts.push(`↓ ${u.output.toLocaleString()}`);
+  if ([u.fresh_input, u.cache_read, u.cache_write].every(valid)) {
+    const total = u.fresh_input + u.cache_read + u.cache_write;
+    if (Number.isSafeInteger(total) && total > 0 && (u.cache_read > 0 || u.cache_write > 0)) {
+      parts.push(`Cache ${Math.floor(100 * u.cache_read / total)}%`);
+    }
+  }
+  if (valid(u.reasoning)) parts.push(`Reasoning ${u.reasoning.toLocaleString()}`);
+  if (parts.length && summary.usage_complete !== true) parts.push("partial");
+  return parts;
+}
+
+function drawUsage(summary) {
+  const parts = usageParts(summary);
+  if (!parts.length) return;
+  const id = traceId(summary.turn_id);
+  view.usageIds ||= new Set();
+  if (id && view.usageIds.has(id)) return;
+  if (id) view.usageIds.add(id);
+  const row = el("div", "turn-usage");
+  row.setAttribute("aria-label", "Reported turn token usage");
+  row.title = "Fresh input excludes reported cache reads and writes; output includes any reasoning tokens. Partial means some request usage was not reported.";
+  for (const part of parts) row.append(el("span", "", part));
+  add(row);
+}
+
+function drawSessionElapsed(elapsed) {
+  view.sessionElapsed = elapsed || null;
+  const node = $("session-elapsed");
+  if (!node) return;
+  const valid = elapsed && Number.isSafeInteger(elapsed.duration_ms) && elapsed.duration_ms >= 0;
+  node.hidden = !valid;
+  if (!valid) { node.textContent = ""; return; }
+  node.textContent = `${duration(elapsed.duration_ms / 1000)}${elapsed.complete === true ? "" : " partial"}`;
+  node.title = "Sum of recorded completed user-turn durations, measured by the server monotonic clock; excludes unrecorded turns and idle time.";
+}
+
 const when = (ts) => {
   const s = Math.max(Date.now() / 1000 - ts, 0);
   return s < 90 ? "now" : s < 3600 ? `${Math.round(s / 60)}m` : s < 86400 ? `${Math.round(s / 3600)}h`
@@ -1821,6 +1865,10 @@ function show(ev) {
   }
   if (view.retry && CALL_THROUGH.has(ev.type)) { view.retry = null; drawRetry(); }
   showEvent(ev);
+  if (ev.turn_summary) {
+    if (ev.type === "assistant") { closeBlocks(); endGroup(); }
+    drawUsage(ev.turn_summary);
+  }
   const busy = atWork(view.state);
   if ((ev.type === "user" || ev.type === "model_call") && (busy || ev.type === "model_call")) ensureLive();
   if (FOLDS_LIVE.has(ev.type) && busy) foldLive();
@@ -1862,6 +1910,9 @@ function showEvent(ev) {
       if (view.sentPics && !ev.queued && !ev.pics) { ev = { ...ev, pics: view.sentPics }; view.sentPics = null; }
       if (!ev.queued) {
         foldTurn(before);
+        if (!view.replaying && view.sessionElapsed) {
+          drawSessionElapsed({ ...view.sessionElapsed, complete: false });
+        }
         view.workDescription = "";
       }
       if (!ev.queued && !view.replaying && view.state && !view.state.busy) {   // sent from another tab
@@ -2190,6 +2241,7 @@ function showEvent(ev) {
       if (!view.replaying) syncOutbox();
       settle(foldTurn);
       view.workDescription = "";
+      if (ev.session_elapsed) drawSessionElapsed(ev.session_elapsed);
       const text = good ? "" : ev.summary || ENDINGS[ev.status] || "The turn failed.";
       if (text) {
         const receipt = add(withLinks(el("div", "receipt " + (ev.status === "interrupted" ? "" : "err")), text));
@@ -2267,7 +2319,7 @@ function withLinks(node, text) {
 function replay(history, busy, root) {
   Object.assign(view, { replayRoot: root, replaying: true, replayBusy: busy, retry: null, callNodes: new Set(), text: null,
     tool: null, group: null, traceThoughtOpen: false, traceThoughtRow: null, traceThoughtIds: new Map(), traceToolIds: new Map(), traceActiveTools: new Set(), traceOutputSeqs: new Set(), traceWhitespace: "", editing: null, workDescription: "", paced: new Set(), userMessages: new Set(),
-    sent: [], asked: null, clock: 0 });
+    sent: [], asked: null, clock: 0, usageIds: new Set() });
   try {
     for (const ev of history) show(ev);
     closeBlocks();
@@ -4070,6 +4122,7 @@ function clearSession(loading = false) {
   if (!loading) keepDraft();
   keep("freehand.lastSession", "");
   stopListening();
+  drawSessionElapsed(null);
   clearTimeout(view.retryTimer);
   Object.assign(view, { retry: null, callNodes: new Set(), session: null,
     text: null, tool: null, group: null, traceThoughtOpen: false, traceThoughtRow: null, traceThoughtIds: new Map(), traceToolIds: new Map(), traceActiveTools: new Set(), traceOutputSeqs: new Set(), traceWhitespace: "", waiting: [],
@@ -4090,6 +4143,7 @@ function clearSession(loading = false) {
 
 function drawOpening(data) {
   setState(null);
+  drawSessionElapsed(data.session_elapsed);
   drawHistory(data.history, atWork(data.state), data.older, data.previews);
   setState(data.state);
   // The optional snapshot contains only IDs already observed with non-empty text, never the text itself.

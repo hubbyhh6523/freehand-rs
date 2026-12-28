@@ -39,6 +39,80 @@ pub const RESPONSES: &str = "openai-responses";
 pub const ANTHROPIC: &str = "anthropic";
 pub const CHAT: &str = "openai-chat";
 
+// Preserve only provider-reported counters for UI accounting. The legacy normalized
+// usage below is deliberately unchanged because it also drives billing and limits.
+pub(crate) fn reported_usage(usage: &Value, format: &str) -> Value {
+    let number = |v: Option<&Value>| v.and_then(Value::as_i64).filter(|n| *n >= 0);
+    let mut out = Map::new();
+    let mut put = |key: &str, n: Option<i64>| {
+        if let Some(n) = n {
+            out.insert(key.into(), json!(n));
+        }
+    };
+    match format {
+        "chat" => {
+            let details = usage.get("prompt_tokens_details");
+            put("input_total", number(usage.get("prompt_tokens")));
+            put(
+                "cache_read",
+                number(details.and_then(|d| d.get("cached_tokens")))
+                    .or_else(|| number(usage.get("prompt_cache_hit_tokens"))),
+            );
+            put(
+                "cache_write",
+                number(details.and_then(|d| d.get("cache_write_tokens"))),
+            );
+            put("output", number(usage.get("completion_tokens")));
+            put(
+                "reasoning",
+                number(
+                    usage
+                        .get("completion_tokens_details")
+                        .and_then(|d| d.get("reasoning_tokens")),
+                ),
+            );
+        }
+        "anthropic" => {
+            put("fresh_input", number(usage.get("input_tokens")));
+            put("cache_read", number(usage.get("cache_read_input_tokens")));
+            put(
+                "cache_write",
+                number(usage.get("cache_creation_input_tokens")),
+            );
+            put("output", number(usage.get("output_tokens")));
+        }
+        _ => {
+            put("input_total", number(usage.get("input_tokens")));
+            put(
+                "cache_read",
+                number(
+                    usage
+                        .get("input_tokens_details")
+                        .and_then(|d| d.get("cached_tokens")),
+                ),
+            );
+            put(
+                "cache_write",
+                number(
+                    usage
+                        .get("input_tokens_details")
+                        .and_then(|d| d.get("cache_write_tokens")),
+                ),
+            );
+            put("output", number(usage.get("output_tokens")));
+            put(
+                "reasoning",
+                number(
+                    usage
+                        .get("output_tokens_details")
+                        .and_then(|d| d.get("reasoning_tokens")),
+                ),
+            );
+        }
+    }
+    Value::Object(out)
+}
+
 pub const IMAGE_REMOVED: &str =
     "[harness] an attached image was removed because the API rejected it as invalid image data]";
 
@@ -1953,6 +2027,7 @@ impl Chat {
         json!({
             "output": Value::Object(out),
             "usage": Self::usage(get(data, "usage").unwrap_or(&Value::Null)),
+            "_reported_usage": reported_usage(get(data, "usage").unwrap_or(&Value::Null), "chat"),
             "model": get(data, "model").cloned().unwrap_or(Value::Null),
             "status": if finish == Some("length") { "incomplete" } else { "completed" },
             "refusal": if truthy(get(&msg, "refusal")) || finish == Some("content_filter") {
@@ -2807,6 +2882,7 @@ impl Anthropic {
                 .cloned()
                 .unwrap_or(Value::Null),
             "usage": Self::usage(data),
+            "_reported_usage": reported_usage(get(data, "usage").unwrap_or(&Value::Null), "anthropic"),
         }))
     }
 
@@ -3974,6 +4050,7 @@ impl ChatStream {
         Ok(json!({
             "output": Value::Object(msg),
             "usage": Chat::usage(&self.usage),
+            "_reported_usage": reported_usage(&self.usage, "chat"),
             "model": self.model,
             "status": if finish == Some("length") { "incomplete" } else { "completed" },
             "refusal": if self.refused || finish == Some("content_filter") {
@@ -6308,6 +6385,10 @@ mod tests {
         );
         assert_eq!(out["usage"]["cost_usd"], json!(0.00125));
         assert_eq!(
+            out["_reported_usage"],
+            json!({"input_total":100,"cache_read":40,"output":20})
+        );
+        assert_eq!(
             kinds.first().map(String::as_str),
             Some("response.reasoning_summary_part.added")
         );
@@ -6383,6 +6464,41 @@ mod tests {
         assert_eq!(
             chat_sends_reasoning(Some(&json!("auto")), "gateway.example", "qwen3-max", &[]),
             (true, false)
+        );
+    }
+
+    #[test]
+    fn stage3_reported_usage_preserves_presence_and_provider_semantics() {
+        assert_eq!(
+            reported_usage(
+                &json!({"prompt_tokens": 100, "completion_tokens": 8,
+            "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 20},
+            "completion_tokens_details": {"reasoning_tokens": 0}}),
+                "chat"
+            ),
+            json!({"input_total": 100, "cache_read": 0, "cache_write": 20, "output": 8, "reasoning": 0})
+        );
+        assert_eq!(
+            reported_usage(
+                &json!({"input_tokens": 7, "cache_read_input_tokens": 5,
+            "cache_creation_input_tokens": 3, "output_tokens": 2}),
+                "anthropic"
+            ),
+            json!({"fresh_input": 7, "cache_read": 5, "cache_write": 3, "output": 2})
+        );
+        assert_eq!(
+            reported_usage(
+                &json!({"input_tokens": 12, "output_tokens": 0}),
+                "responses"
+            ),
+            json!({"input_total": 12, "output": 0})
+        );
+        assert_eq!(
+            reported_usage(
+                &json!({"input_tokens": -2, "output_tokens": "9"}),
+                "responses"
+            ),
+            json!({})
         );
     }
 
@@ -8098,6 +8214,10 @@ mod tests {
         assert_eq!(out["output"][1]["input"], json!({"command": "echo hi"}));
         assert_eq!(out["usage"]["input_tokens"], json!(1000));
         assert_eq!(out["usage"]["output_tokens"], json!(40));
+        assert_eq!(
+            out["_reported_usage"],
+            json!({"fresh_input":100,"cache_read":850,"cache_write":50,"output":40})
+        );
         assert_eq!(agent.request_ends, vec![1, 3]);
         assert!(kinds
             .lock()

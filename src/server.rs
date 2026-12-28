@@ -2864,12 +2864,14 @@ impl Hub {
             // (the buffer is truncated and rewritten), so said never repeats
             // what the history already shows.
             let mut body = vec![b'{'];
+            let mut elapsed = None;
             let opening = controller.opening_streamed(&mut |dir| {
                 body.truncate(1);
                 body.extend_from_slice(b"\"state\":");
                 let _ = serde_json::to_writer(&mut body, &controller.state());
                 body.extend_from_slice(b",\"history\":");
                 history_json(dir, &mut body);
+                elapsed = crate::control::session_elapsed(dir);
             });
             let Some((said, seq)) = opening else {
                 return Err(ApiError::code(
@@ -2883,6 +2885,10 @@ impl Hub {
             let _ = serde_json::to_writer(&mut body, &said);
             body.extend_from_slice(b",\"seq\":");
             let _ = serde_json::to_writer(&mut body, &seq);
+            if let Some(elapsed) = elapsed {
+                body.extend_from_slice(b",\"session_elapsed\":");
+                let _ = serde_json::to_writer(&mut body, &elapsed);
+            }
             body.extend_from_slice(b",\"asset_ticket\":");
             let ticket = self.issue_ticket(&format!("/api/sessions/{}/", parts[2]), "");
             let _ = serde_json::to_writer(&mut body, &ticket);
@@ -4892,6 +4898,53 @@ mod tests {
         let (status, full) = fx.get(&format!("/api/sessions/{sid}"));
         assert_eq!(status, 200);
         assert_eq!(full["history"].as_array().unwrap().len(), 80);
+    }
+
+    #[test]
+    fn stage3_http_snapshots_and_sse_replay_carry_optional_usage() {
+        use std::io::Write;
+        let fx = fixture("stage3-http");
+        let sid = fx.create_session();
+        let controller = fx.server.hub().controller(&sid).unwrap();
+        let dir = controller.dir().to_path_buf();
+        std::fs::create_dir_all(dir.join("log")).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("log/journal.jsonl"))
+            .unwrap();
+        let summary = json!({"turn_id":"http-t1","duration_ms":1200,"usage_complete":true,
+            "usage":{"fresh_input":10,"output":5,"cache_read":2,"cache_write":1}});
+        for record in [
+            json!({"kind":"user","text":"hi","turn_id":"http-t1"}),
+            json!({"kind":"assistant","text":"hi back"}),
+            json!({"kind":"turn_summary","turn_summary":summary}),
+        ] {
+            writeln!(file, "{record}").unwrap();
+        }
+        drop(file);
+        for query in ["", "?history=recent"] {
+            let (status, body) = fx.get(&format!("/api/sessions/{sid}{query}"));
+            assert_eq!(status, 200);
+            assert_eq!(
+                body["session_elapsed"],
+                json!({"duration_ms":1200,"complete":true})
+            );
+            assert!(body["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["turn_summary"] == summary));
+        }
+        controller.emit(obj(json!({"type":"turn_end","status":"replied",
+            "turn_summary":summary,"session_elapsed":{"duration_ms":1200,"complete":true}})));
+        let text = read_events(
+            &fx,
+            &format!("/api/sessions/{sid}/events?after=0"),
+            "\"turn_summary\"",
+        );
+        assert!(text.contains("\"turn_summary\""));
+        assert!(text.contains("\"session_elapsed\""));
     }
 
     #[test]

@@ -20,13 +20,14 @@ function extract(name) {
   return match[0];
 }
 const names = ["add", "closeBlocks", "group", "traceId", "traceTime", "traceMetadata", "traceThought", "traceEndThought", "traceTool", "traceUpdate",
-  "endGroup", "step", "toolDescription", "addTool", "endTool", "activeTool", "rollbackCall", "show", "showEvent", "replay", "olderFragment", "drawOpening", "streamBootChanged"];
+  "endGroup", "step", "toolDescription", "addTool", "endTool", "activeTool", "rollbackCall", "show", "showEvent", "replay", "olderFragment", "drawOpening", "streamBootChanged", "usageParts", "drawUsage", "drawSessionElapsed"];
 const app = names.map(extract).join("\n\n");
 
 // All UI not under test is stubbed; the DOM, events, fragment, selectors, disclosure
 // behavior, and layout are Chromium's. Text pacing/Markdown are synchronous stubs.
 const harness = String.raw`
 const log = document.getElementById("log");
+const $ = id => document.getElementById(id);
 let view;
 const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
 const duration = s => Math.round(s) + "s";
@@ -44,6 +45,8 @@ const feed = (p, text) => { p.raw += text; p.node.dataset.raw = p.raw; p.draw(p.
 const closePaced = p => { p.node.dataset.raw = p.raw; p.end(); };
 const retryState = ev => { view.retry = ev; };
 const setState = state => { view.state = state; };
+const removeWaiting = () => {}, setChanges = () => {}, syncOutbox = () => {}, announce = () => {}, ended = () => {};
+const settle = f => f(), userNode = ev => el("div", "you", ev.text), clipTitle = text => text;
 function drawHistory(history, busy) {
   const fragment = document.createDocumentFragment();
   replay(history, busy, fragment);
@@ -53,7 +56,7 @@ function reset() {
   log.replaceChildren();
   view = { replaying: false, replayRoot: null, group: null, text: null, tool: null,
     traceThoughtOpen: false, traceWhitespace: "", callNodes: new Set(), paced: new Set(),
-    lastSeq: null, userMessages: new Set(), sent: [], state: null, retry: null, clock: 0 };
+    lastSeq: null, userMessages: new Set(), sent: [], waiting: [], state: null, retry: null, clock: 0 };
 }
 function check(value, message) { if (!value) throw new Error(message); }
 function eq(actual, expected, message) { if (actual !== expected) throw new Error(message + ': expected ' + JSON.stringify(expected) + ', got ' + JSON.stringify(actual)); }
@@ -69,6 +72,52 @@ function test(name, fn) {
 }
 `;
 const tests = String.raw`
+test('usage reports fresh input, output, truncating cache and optional reasoning', () => {
+  const s = {turn_id:'a', usage_complete:true, usage:{fresh_input:55, output:13, cache_read:40, cache_write:20, reasoning:3}};
+  eq(usageParts(s).join(' · '), '↑ 55 · ↓ 13 · Cache 34% · Reasoning 3', 'reported fields');
+  eq(usageParts({usage:{fresh_input:0,output:0,cache_read:0,cache_write:0},usage_complete:true}).join(' · '), '↑ 0 · ↓ 0', 'reported zero preserved, empty cache hidden');
+  eq(usageParts({usage:{output:4},usage_complete:false}).join(' · '), '↓ 4 · partial', 'missing input stays missing');
+  eq(usageParts({usage:{fresh_input:1,cache_read:1},usage_complete:true}).join(' · '), '↑ 1', 'missing write omits rate');
+  eq(usageParts({usage:{},usage_complete:false}).length, 0, 'no invented usage');
+});
+
+test('historical, snapshot and duplicate live usage share one row', () => {
+  const s = {turn_id:'same',usage_complete:true,usage:{fresh_input:8,output:4,cache_read:2,cache_write:0,reasoning:1}};
+  drawOpening({history:[{type:'assistant',text:'Answer',turn_summary:s}],
+    state:{busy:false},session_elapsed:{duration_ms:61000,complete:true}});
+  count(log,'.turn-usage',1);
+  eq(log.querySelector('.turn-usage').previousElementSibling.textContent,'Answer','usage follows answer');
+  show({type:'assistant',text:'duplicate event',turn_summary:s});
+  count(log,'.turn-usage',1);
+  eq(document.getElementById('session-elapsed').textContent,'61s','snapshot duration');
+  drawOpening({history:[{type:'assistant',text:'Old'}],state:{busy:false}});
+  count(log,'.turn-usage',0);
+  check(document.getElementById('session-elapsed').hidden,'old history does not invent duration');
+});
+
+test('a new live turn marks recorded elapsed time partial until its summary', () => {
+  drawOpening({history:[],state:{busy:false},session_elapsed:{duration_ms:3000,complete:true}});
+  show({type:'user',text:'next',n:1});
+  eq(document.getElementById('session-elapsed').textContent,'3s partial','active turn is not yet recorded');
+  show({type:'turn_end',status:'replied',session_elapsed:{duration_ms:5000,complete:true}});
+  eq(document.getElementById('session-elapsed').textContent,'5s','completion restores full sum');
+});
+
+test('title capsule and large usage wrap within a 320px viewport', () => {
+  const title = document.getElementById('title');
+  title.textContent = 'A very long unbroken title '.repeat(40);
+  drawSessionElapsed({duration_ms:12345678,complete:false});
+  drawUsage({turn_id:'big',usage_complete:false,usage:{fresh_input:999999999999,output:999999999999,
+    cache_read:999999999999,cache_write:1,reasoning:999999999999}});
+  const frame=document.documentElement.getBoundingClientRect();
+  for (const selector of ['#head','.title-capsule','#title','#session-elapsed','.turn-usage']) {
+    const node=document.querySelector(selector), r=node.getBoundingClientRect();
+    check(r.left >= frame.left-1 && r.right <= frame.right+1, selector+' fits '+r.left+'..'+r.right);
+  }
+  check(document.documentElement.scrollWidth <= 321,'no horizontal overflow');
+  check(document.getElementById('session-elapsed').textContent.includes('partial'),'partial caption');
+});
+
 test('restart detection distinguishes matching cursors from different controller boots', () => {
   check(streamBootChanged('old-boot', 'new-boot'), 'colliding numeric cursors cannot hide a restart');
   check(!streamBootChanged('same', 'same'), 'same controller keeps its replay');
@@ -482,7 +531,7 @@ document.getElementById('results').textContent = encoded;
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "freehand-trace-browser-"));
 try {
   const fixture = path.join(dir, "trace.html");
-  const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css.replace(/<\/style/gi, "<\\/style")}</style></head><body><main><div id="log"></div></main><pre id="results">NOT_RUN</pre><script>${(harness + "\n" + app + "\n" + tests).replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
+  const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css.replace(/<\/style/gi, "<\\/style")}</style></head><body><header id="head"><button id="menu"></button><div class="head-context"><span id="crumb"></span><div class="title-capsule"><h1 id="title" tabindex="0">Conversation</h1><span id="session-elapsed" hidden></span></div></div><div class="head-tools"><button id="more"></button></div></header><main><div id="log"></div></main><pre id="results">NOT_RUN</pre><script>${(harness + "\n" + app + "\n" + tests).replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
   // Headless Chrome enforces a 500px minimum outer window width. A same-origin
   // srcdoc iframe provides an actual 320px layout viewport, without a server.
   const escaped = html.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");

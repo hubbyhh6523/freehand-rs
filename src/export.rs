@@ -407,6 +407,7 @@ fn mark_tool_source(tool: &mut Map<String, Value>) {
                 | "changes"
                 | "step"
                 | "turn_end"
+                | "turn_summary"
                 | "compaction"
                 | "compaction_failed"
         )
@@ -472,6 +473,11 @@ fn timeline_raw(events: Vec<Value>, known: &mut LazyKnown) -> Vec<Value> {
             }
         }
         match kind {
+            "turn_summary" => out.push(entry(vec![
+                ("kind", Value::String("turn_summary".into())),
+                ("turn_summary", get_or_null(&ev, "turn_summary")),
+                ("ts", get_or_null(&ev, "ts")),
+            ])),
             "user" => {
                 let text = py_str_always(ev.get("text"), "");
                 if truthy(ev.get("context_only")) {
@@ -480,13 +486,19 @@ fn timeline_raw(events: Vec<Value>, known: &mut LazyKnown) -> Vec<Value> {
                         ("text", Value::String(text)),
                     ]));
                 } else {
-                    out.push(entry(vec![
+                    let mut item = entry(vec![
                         ("kind", Value::String("user".into())),
                         ("text", Value::String(user_text(&text))),
                         ("queued", Value::Bool(truthy(ev.get("queued")))),
                         ("images", Value::from(py_int(ev.get("images")))),
                         ("ts", ev.get("ts").cloned().unwrap_or(Value::Null)),
-                    ]));
+                    ]);
+                    if let Some(id) = ev.get("turn_id") {
+                        item.as_object_mut()
+                            .expect("entry object")
+                            .insert("turn_id".into(), id.clone());
+                    }
+                    out.push(item);
                 }
             }
             "assistant" => {

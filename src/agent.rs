@@ -2104,6 +2104,52 @@ pub type PostBashHook = Box<dyn FnMut(&str, i32, f64) + Send + Sync>;
 pub type SendOverride =
     Arc<dyn Fn(&mut Agent, Option<&str>, &str) -> Result<Value, ProviderError> + Send + Sync>;
 
+// A UI turn is distinct from a model-loop turn. Only actual provider reports are
+// counted; a missing report or failed attempt keeps totals explicitly partial.
+pub(crate) struct UiTurnTrace {
+    id: String,
+    started: Instant,
+    attempts: u64,
+    failed: bool,
+    samples: Vec<Value>,
+}
+
+impl UiTurnTrace {
+    fn summary(&self) -> Value {
+        self.summary_with_duration(self.started.elapsed().as_millis().min(u64::MAX as u128) as u64)
+    }
+
+    fn summary_with_duration(&self, duration_ms: u64) -> Value {
+        let mut fields = Map::new();
+        let complete = !self.failed
+            && self.attempts > 0
+            && self.samples.len() as u64 == self.attempts
+            && self
+                .samples
+                .iter()
+                .all(|sample| sample.as_object().is_some_and(|fields| !fields.is_empty()));
+        for key in [
+            "fresh_input",
+            "output",
+            "cache_read",
+            "cache_write",
+            "reasoning",
+        ] {
+            let values: Option<Vec<u64>> =
+                self.samples.iter().map(|s| s.get(key)?.as_u64()).collect();
+            if let Some(values) = values {
+                if !values.is_empty() {
+                    if let Some(total) = values.into_iter().try_fold(0u64, u64::checked_add) {
+                        fields.insert(key.into(), json!(total));
+                    }
+                }
+            }
+        }
+        json!({"turn_id": self.id, "duration_ms": duration_ms,
+               "usage": fields, "usage_complete": complete})
+    }
+}
+
 pub struct Agent {
     pub h: PathBuf,
     pub log_dir: PathBuf,
@@ -2185,6 +2231,8 @@ pub struct Agent {
     pub retry_delay_scale: f64,
     pub(crate) retry_waited: f64,
     pub(crate) compacting: bool,
+    pub(crate) ui_turn: Option<UiTurnTrace>,
+    pub(crate) ui_request_id: Option<String>,
     /// P1 handoff binding; `None` while the session is unmigrated.
     pub handoff: Option<Box<HandoffState>>,
     /// A handoff load/commit failure blocking saves and the next turn.
@@ -2271,6 +2319,8 @@ impl Agent {
             retry_delay_scale: 1.0,
             retry_waited: 0.0,
             compacting: false,
+            ui_turn: None,
+            ui_request_id: None,
             handoff: None,
             handoff_error: None,
             purpose: handoff::RequestPurpose::Conversation,
@@ -2364,19 +2414,22 @@ impl Agent {
     }
 
     pub fn journal(&self, kind: &str, fields: Map<String, Value>) {
+        let _ = self.try_journal(kind, fields);
+    }
+
+    fn try_journal(&self, kind: &str, fields: Map<String, Value>) -> bool {
         let mut rec = Map::new();
         rec.insert("ts".into(), json!((now() * 1000.0).round() / 1000.0));
         rec.insert("turn".into(), json!(self.meta_i64("turn")));
         self.stamp_envelope(&mut rec);
         rec.insert("kind".into(), json!(kind));
         rec.extend(fields);
-        if let Ok(mut f) = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.log_dir.join("journal.jsonl"))
-        {
-            let _ = writeln!(f, "{}", json_dumps_py(&Value::Object(rec), false));
-        }
+            .and_then(|mut f| writeln!(f, "{}", json_dumps_py(&Value::Object(rec), false)))
+            .is_ok()
     }
 
     /// Append a judge decision to `<session>/log/judge.jsonl` (freehand addition).
@@ -6364,6 +6417,13 @@ impl Agent {
         defer_thought_commit: bool,
     ) -> Result<Value, ProviderError> {
         let t1 = now();
+        let ui_conversation = self.ui_turn.is_some()
+            && !self.compacting
+            && self.purpose == handoff::RequestPurpose::Conversation;
+        let request_id =
+            ui_conversation.then(|| format!("{}-r{}", self.shared.boot(), self.shared.next_eseq()));
+        self.ui_request_id = request_id.clone();
+        let wire_attempts = Arc::new(AtomicU64::new(0));
         *self.shared.req.lock().unwrap() = None;
         {
             let mut stream = self.shared.stream.lock().unwrap();
@@ -6396,7 +6456,9 @@ impl Agent {
             };
             let mut sending = {
                 let shared = shared.clone();
+                let wire_attempts = wire_attempts.clone();
                 move |body: &Value, key: &str, points: Option<&[usize]>| {
+                    wire_attempts.fetch_add(1, Ordering::Relaxed);
                     shared.current_turn.store(turn, Ordering::SeqCst);
                     if let Some(trace) = shared.trace.lock().unwrap().as_mut() {
                         let n = trace.request(body, key, turn, points);
@@ -6441,10 +6503,35 @@ impl Agent {
                 Provider::Copilot => Copilot::send(self, &mut ctx, token, kind).await,
             }
         };
-        // Earlier responses of a steered chain, counted as Python's account() counted them.
         let accounted: Vec<Value> = self.shared.accounted.lock().unwrap().drain(..).collect();
-        for resp in &accounted {
+        if ui_conversation {
+            if let Some(trace) = self.ui_turn.as_mut() {
+                // A WebSocket steer can yield multiple completed provider responses
+                // from one wire request. Each carries its own report.
+                let expected = wire_attempts
+                    .load(Ordering::Relaxed)
+                    .max(1)
+                    .saturating_add(accounted.len() as u64);
+                trace.attempts = trace.attempts.saturating_add(expected);
+                if result.is_err() {
+                    trace.failed = true;
+                }
+            }
+            if result.is_err() {
+                self.journal(
+                    "usage_request",
+                    obj(json!({"turn_id": self.ui_turn.as_ref().map(|t| &t.id),
+                    "request_id": request_id, "request_state": "unknown"})),
+                );
+            }
+        }
+        // Earlier responses of a steered chain, counted as Python's account() counted them.
+        for (index, resp) in accounted.iter().enumerate() {
+            self.ui_request_id = request_id.as_ref().map(|id| format!("{id}-steer{index}"));
             self.account(resp);
+        }
+        if !accounted.is_empty() {
+            self.ui_request_id = request_id.as_ref().map(|id| format!("{id}-final"));
         }
         match result {
             Ok(mut out) => {
@@ -7195,6 +7282,39 @@ impl Agent {
             fields = with_purpose;
         }
         self.journal("model_call", fields);
+        if !keepalive
+            && self.ui_turn.is_some()
+            && self.ui_request_id.is_some()
+            && !self.compacting
+            && self.purpose == handoff::RequestPurpose::Conversation
+        {
+            let reported = resp.get("_reported_usage").cloned().unwrap_or_else(|| {
+                providers::reported_usage(resp.get("usage").unwrap_or(&Value::Null), "responses")
+            });
+            let mut sample = reported.as_object().cloned().unwrap_or_default();
+            if let (Some(total), Some(read), Some(write)) = (
+                sample.get("input_total").and_then(Value::as_u64),
+                sample.get("cache_read").and_then(Value::as_u64),
+                sample.get("cache_write").and_then(Value::as_u64),
+            ) {
+                if let Some(fresh) = total.checked_sub(read).and_then(|n| n.checked_sub(write)) {
+                    sample.insert("fresh_input".into(), json!(fresh));
+                }
+            }
+            let turn_id = self.ui_turn.as_ref().map(|t| t.id.clone());
+            let sample_id = format!("{}-s{}", self.shared.boot(), self.shared.next_eseq());
+            let persisted = self.try_journal(
+                "usage_request",
+                obj(json!({"turn_id": turn_id, "request_id": self.ui_request_id,
+                "sample_id": sample_id, "reported_usage": sample})),
+            );
+            if let Some(trace) = self.ui_turn.as_mut() {
+                trace.samples.push(Value::Object(sample));
+                if !persisted {
+                    trace.failed = true;
+                }
+            }
+        }
     }
 
     /// Why the session budget stops the next model request, if it does.
@@ -10150,6 +10270,11 @@ impl Agent {
         let outcome = self
             .submit_locked(text, images, clear_cancel, interactive)
             .await;
+        if !matches!(&outcome, Ok((status, _)) if status == "replied" || status == "done") {
+            if let Some(trace) = self.ui_turn.as_mut() {
+                trace.failed = true;
+            }
+        }
         match outcome {
             Ok((status, summary)) => {
                 let idle = matches!(status.as_str(), "replied" | "done");
@@ -10169,6 +10294,7 @@ impl Agent {
                     );
                 }
                 self.save_meta();
+                self.finish_ui_turn();
                 Ok((status, summary))
             }
             Err(e) => {
@@ -10185,9 +10311,20 @@ impl Agent {
                         None => self.interrupted(),
                     }
                 }
+                self.finish_ui_turn();
                 Err(e)
             }
         }
+    }
+
+    fn finish_ui_turn(&mut self) {
+        if let Some(trace) = self.ui_turn.take() {
+            let summary = trace.summary();
+            if self.try_journal("turn_summary", obj(json!({"turn_summary": summary}))) {
+                self.observe("turn_summary", json!({"turn_summary": summary}));
+            }
+        }
+        self.ui_request_id = None;
     }
 
     async fn submit_locked(
@@ -10214,7 +10351,22 @@ impl Agent {
         parts.extend(images);
         let item = self.provider_user(parts);
         self.items.push(item);
-        self.journal("user", obj(json!({"text": text, "images": image_count})));
+        let turn_id = format!("{}-t{}", self.shared.boot(), self.shared.next_eseq());
+        self.ui_turn = Some(UiTurnTrace {
+            id: turn_id.clone(),
+            started: Instant::now(),
+            attempts: 0,
+            failed: false,
+            samples: Vec::new(),
+        });
+        if !self.try_journal(
+            "user",
+            obj(json!({"text": text, "images": image_count, "turn_id": turn_id})),
+        ) {
+            if let Some(trace) = self.ui_turn.as_mut() {
+                trace.failed = true;
+            }
+        }
         self.meta.insert("status".into(), json!("running"));
         self.gate.start_user(text.to_string());
         self.save_transcript(true);
@@ -12320,6 +12472,162 @@ mod tests {
                 .unwrap()
                 .contains("Required: a clear, concise description")
         );
+    }
+
+    #[test]
+    fn stage3_usage_aggregates_only_reported_fields_and_marks_incomplete() {
+        let mut turn = UiTurnTrace {
+            id: "t".into(),
+            started: Instant::now(),
+            attempts: 2,
+            failed: false,
+            samples: vec![
+                json!({"fresh_input": 50, "output": 7, "cache_read": 30, "cache_write": 20, "reasoning": 2}),
+                json!({"fresh_input": 10, "output": 3, "cache_read": 5, "cache_write": 0}),
+            ],
+        };
+        let summary = turn.summary_with_duration(61_234);
+        assert_eq!(summary["duration_ms"], 61_234);
+        assert_eq!(summary["usage_complete"], true);
+        assert_eq!(
+            summary["usage"],
+            json!({"fresh_input": 60, "output": 10, "cache_read": 35, "cache_write": 20})
+        );
+        turn.attempts = 3;
+        assert_eq!(turn.summary_with_duration(0)["usage_complete"], false);
+        turn.attempts = 2;
+        turn.failed = true;
+        assert_eq!(
+            turn.summary_with_duration(3_600_000)["usage_complete"],
+            false
+        );
+        turn.samples.clear();
+        assert_eq!(turn.summary_with_duration(0)["usage"], json!({}));
+        turn.failed = false;
+        turn.attempts = 1;
+        turn.samples.push(json!({}));
+        assert_eq!(turn.summary_with_duration(0)["usage_complete"], false);
+    }
+
+    #[tokio::test]
+    async fn stage3_fake_provider_persists_per_turn_usage_and_excludes_keepalive() {
+        let (h, _) = session("stage3-fake", json!({}));
+        let mut agent = agent_at(&h);
+        let mut first = call_bash("u1", "printf x");
+        first["usage"] = json!({"input_tokens": 100, "input_tokens_details": {"cached_tokens": 30, "cache_write_tokens": 20},
+            "output_tokens": 8, "output_tokens_details": {"reasoning_tokens": 2}});
+        let mut second = say("answer");
+        second["usage"] = json!({"input_tokens": 60, "input_tokens_details": {"cached_tokens": 10, "cache_write_tokens": 0},
+            "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 1}});
+        scripted(&mut agent, vec![Ok(first), Ok(second)]);
+        agent.start().unwrap();
+        assert_eq!(
+            agent.submit("go", vec![], true, true).await.unwrap().0,
+            "replied"
+        );
+        let records = crate::export::journal(&h);
+        let requests: Vec<_> = records
+            .iter()
+            .filter(|v| v["kind"] == "usage_request")
+            .collect();
+        assert_eq!(requests.len(), 2);
+        assert_ne!(requests[0]["request_id"], requests[1]["request_id"]);
+        let summary = records
+            .iter()
+            .find(|v| v["kind"] == "turn_summary")
+            .unwrap();
+        assert_eq!(summary["turn_summary"]["usage_complete"], true);
+        assert_eq!(
+            summary["turn_summary"]["usage"],
+            json!({"fresh_input": 100, "output": 13,
+            "cache_read": 40, "cache_write": 20, "reasoning": 3})
+        );
+        assert_eq!(requests[0]["turn_id"], summary["turn_summary"]["turn_id"]);
+        agent.ui_turn = Some(UiTurnTrace {
+            id: "test".into(),
+            started: Instant::now(),
+            attempts: 0,
+            failed: false,
+            samples: vec![],
+        });
+        agent.ui_request_id = Some("prior".into());
+        agent.account_keepalive(&json!({"input_tokens": 100, "output_tokens": 0}));
+        assert!(agent.ui_turn.as_ref().unwrap().samples.is_empty());
+        let _ = std::fs::remove_dir_all(h.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn stage3_steer_counts_each_report_and_journal_failure_is_not_published() {
+        let (h, _) = session("stage3-steer", json!({}));
+        let mut agent = agent_at(&h);
+        let mut prior = say("one");
+        prior["usage"] = json!({"input_tokens":100,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens":2});
+        let mut final_reply = say("two");
+        final_reply["usage"] = json!({"input_tokens":50,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens":3});
+        agent.send_override = Some(Arc::new(move |agent, _, _| {
+            agent.shared.accounted.lock().unwrap().push(prior.clone());
+            Ok(final_reply.clone())
+        }));
+        agent.start().unwrap();
+        agent.submit("go", vec![], true, true).await.unwrap();
+        let records = crate::export::journal(&h);
+        let requests: Vec<_> = records
+            .iter()
+            .filter(|r| r["kind"] == "usage_request")
+            .collect();
+        assert_eq!(requests.len(), 2);
+        assert_ne!(requests[0]["request_id"], requests[1]["request_id"]);
+        let summary = &records
+            .iter()
+            .find(|r| r["kind"] == "turn_summary")
+            .unwrap()["turn_summary"];
+        assert_eq!(summary["usage_complete"], true);
+        assert_eq!(summary["usage"]["fresh_input"], 150);
+        assert_eq!(summary["usage"]["output"], 5);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let captured = calls.clone();
+        agent.set_observer(Some(Box::new(move |kind, _| {
+            if kind == "turn_summary" {
+                captured.fetch_add(1, Ordering::SeqCst);
+            }
+        })));
+        agent.log_dir = h.join("nonexistent").join("child");
+        agent.ui_turn = Some(UiTurnTrace {
+            id: "bad".into(),
+            started: Instant::now(),
+            attempts: 0,
+            failed: false,
+            samples: vec![],
+        });
+        agent.finish_ui_turn();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(h.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn stage3_failed_retry_and_missing_usage_never_become_complete_totals() {
+        let (h, _) = session("stage3-retry", json!({}));
+        let mut agent = agent_at(&h);
+        let mut success = say("ok");
+        success["usage"] = json!({"input_tokens": 100, "output_tokens": 7});
+        scripted(
+            &mut agent,
+            vec![Err(ProviderError::Connection("lost".into())), Ok(success)],
+        );
+        agent.start().unwrap();
+        agent.submit("retry", vec![], true, true).await.unwrap();
+        let records = crate::export::journal(&h);
+        let summary = &records
+            .iter()
+            .find(|r| r["kind"] == "turn_summary")
+            .unwrap()["turn_summary"];
+        assert_eq!(summary["usage_complete"], false);
+        assert!(summary["usage"].get("fresh_input").is_none());
+        assert_eq!(summary["usage"]["output"], 7);
+        assert!(records
+            .iter()
+            .any(|r| r["kind"] == "usage_request" && r["request_state"] == "unknown"));
+        let _ = std::fs::remove_dir_all(h.parent().unwrap());
     }
 
     #[test]

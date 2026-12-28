@@ -279,7 +279,14 @@ main { position: relative; display: flex; flex-direction: column; min-width: 0; 
        background: var(--bg); }
 #head { display: flex; align-items: center; gap: 12px; padding: 10px 24px; min-height: 62px; flex: none;
         container-type: inline-size; }
-.head-context { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.head-context { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 0 1 auto; max-width: 100%; }
+.title-capsule { display: flex; align-items: center; min-width: 0; max-width: 100%; width: fit-content; gap: 6px;
+                 border: 1px solid var(--hair); border-radius: 999px; padding: 2px 8px; }
+.title-capsule #title { margin-left: 0; }
+#session-elapsed { flex: none; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.turn-usage { color: var(--muted); font-size: 11px; line-height: 1.5; margin: 4px 0 10px;
+              display: flex; flex-wrap: wrap; gap: 3px 10px; overflow-wrap: anywhere; }
+
 #crumb { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden;
          text-overflow: ellipsis; }
 #crumb:empty { display: none; }

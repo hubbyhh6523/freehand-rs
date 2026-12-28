@@ -227,6 +227,83 @@ pub(crate) fn history_each(d: &Path, emit: &mut dyn FnMut(Map<String, Value>)) {
     history_each_records(d, None, 0, 0, emit);
 }
 
+// The caption is a sum of completed monotonic turn durations, never wall-clock age.
+pub(crate) fn session_elapsed(d: &Path) -> Option<Value> {
+    let path = d.join("log").join("journal.jsonl");
+    let file = std::fs::File::open(&path).ok()?;
+    use std::io::BufRead;
+    let mut relevant = Vec::new();
+    let mut valid = true;
+    for line in std::io::BufReader::new(file).split(b'\n') {
+        match line {
+            Ok(raw) if raw.iter().all(u8::is_ascii_whitespace) => {}
+            Ok(raw) => match serde_json::from_slice::<Value>(&raw) {
+                Ok(event)
+                    if matches!(
+                        event.get("kind").and_then(Value::as_str),
+                        Some("user" | "rewind" | "turn_summary")
+                    ) =>
+                {
+                    relevant.push(event)
+                }
+                Ok(_) => {}
+                Err(_) => valid = false,
+            },
+            Err(_) => {
+                valid = false;
+                break;
+            }
+        }
+    }
+    let timeline = export::timeline_events(relevant, &mut export::LazyKnown::new(d), 0);
+    let mut turns = 0u64;
+    let mut covered = 0u64;
+    let mut sum = 0u64;
+    let mut seen = std::collections::HashSet::new();
+    let mut current_id: Option<String> = None;
+    let mut matched = false;
+    for entry in timeline {
+        if entry.get("tool_source") == Some(&Value::Bool(true)) {
+            continue;
+        }
+        match entry.get("kind").and_then(Value::as_str) {
+            Some("user") if !truthy(entry.get("queued")) => {
+                turns += 1;
+                current_id = entry
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
+                matched = false;
+            }
+            Some("turn_summary") => {
+                let Some(summary) = entry.get("turn_summary") else {
+                    continue;
+                };
+                let Some(id) = summary
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                else {
+                    continue;
+                };
+                let Some(ms) = summary.get("duration_ms").and_then(Value::as_u64) else {
+                    continue;
+                };
+                if current_id.as_deref() == Some(id) && !matched && seen.insert(id.to_string()) {
+                    covered += 1;
+                    sum = sum.saturating_add(ms);
+                    matched = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    // Malformed or torn JSONL records can hide turns, so a sum cannot be
+    // advertised as complete merely because the surviving counts match.
+    (covered > 0).then(|| json!({"duration_ms": sum, "complete": covered == turns && valid}))
+}
+
 /// `history_each` over one page of journal records (upstream 3a712af): `first`
 /// is the turn number the page starts at and `image_offset` how many stored
 /// images earlier messages already claimed. With no records, the whole journal.
@@ -248,6 +325,7 @@ fn history_each_records(
         };
     }
     let mut asked = first;
+    let mut current_turn_id: Option<String> = None;
     // the images sent with each message, stored in order: matched to the messages by when
     // they were sent (a rewound message keeps its images in the folder, so counting the
     // messages shown would go wrong after a rewind)
@@ -317,10 +395,25 @@ fn history_each_records(
                         .unwrap_or_else(|| json!([])),
                 }));
                 if !queued {
+                    current_turn_id = e.get("turn_id").and_then(Value::as_str).map(str::to_string);
                     entry.insert("n".into(), json!(asked)); // which of the person's messages this is: what a rewind names
                     asked += 1;
                 }
                 push!(entry);
+            }
+            "turn_summary" => {
+                // Attach only fields to an existing event: older clients must not
+                // see a synthetic terminal status as a failed extra turn.
+                if let (Some(previous), Some(summary)) = (
+                    pending.as_mut(),
+                    e.get("turn_summary").filter(|v| v.is_object()),
+                ) {
+                    if summary.get("turn_id").and_then(Value::as_str) == current_turn_id.as_deref()
+                        && current_turn_id.is_some()
+                    {
+                        previous.insert("turn_summary".into(), summary.clone());
+                    }
+                }
             }
             "shared" => push!(obj(json!({
                 "type": "shared",
@@ -1114,6 +1207,7 @@ struct State {
     /// Current attempt's visible thought metadata, captured with the SSE seq.
     /// Thought content is never copied into this snapshot.
     thought_traces: Vec<Map<String, Value>>,
+    pending_turn_summary: Option<Value>,
     transport_notice: Option<Map<String, Value>>,
     seq: i64,
     /// Event envelope: the last model-call turn seen, stamped onto events
@@ -1186,6 +1280,15 @@ impl Inner {
 
     fn emit(&self, mut event: Map<String, Value>) {
         if event.get("type").and_then(Value::as_str) == Some("turn_end") {
+            let summary = { self.state().pending_turn_summary.take() };
+            if let Some(summary) = summary {
+                event.insert("turn_summary".into(), summary);
+            }
+            // Even a rejected submit has a terminal event; restore the previous
+            // completed-turn sum instead of leaving a live partial caption behind.
+            if let Some(elapsed) = session_elapsed(&self.dir) {
+                event.insert("session_elapsed".into(), elapsed);
+            }
             let status = event
                 .get("status")
                 .and_then(Value::as_str)
@@ -1215,6 +1318,9 @@ impl Inner {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
+            if kind == "user" {
+                state.pending_turn_summary = None;
+            }
             if kind == "retry" {
                 state.retry = Some(event.clone());
             } else if matches!(
@@ -1481,6 +1587,9 @@ impl Inner {
     fn observe(&self, kind: &str, data: &Value) {
         let data = data.as_object().cloned().unwrap_or_default();
         match kind {
+            "turn_summary" => {
+                self.state().pending_turn_summary = data.get("turn_summary").cloned();
+            }
             "model_call" => {
                 let start = self.journal_size();
                 {
@@ -1976,6 +2085,7 @@ impl Controller {
                 doing: None,
                 tool_output: HashMap::new(),
                 thought_traces: Vec::new(),
+                pending_turn_summary: None,
                 transport_notice: None,
                 seq: 0,
                 last_turn: None,
@@ -3105,10 +3215,14 @@ impl Controller {
             } else {
                 obj(json!({"history": history(&self.inner.dir)}))
             };
+            let elapsed = session_elapsed(&self.inner.dir);
             if let Some(snapshot) = self.inner.opening_said(size) {
                 page.insert("said".into(), json!(snapshot.said));
                 page.insert("seq".into(), json!(snapshot.seq));
                 page.insert("boot".into(), json!(self.inner.shared.boot()));
+                if let Some(elapsed) = elapsed {
+                    page.insert("session_elapsed".into(), elapsed);
+                }
                 page.insert("thought_traces".into(), json!(snapshot.thoughts));
                 return Some(page);
             }
@@ -5624,6 +5738,161 @@ mod tests {
         ));
         assert_eq!(ctl.opening_history(true).unwrap()["said"], json!(""));
         ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage3_history_snapshot_and_elapsed_survive_rewind_and_torn_records() {
+        let root = temp_root("stage3-history");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+        let dir = ctl.inner.dir.clone();
+        let summary = json!({"turn_id":"t1", "duration_ms":1234, "usage_complete":true,
+            "usage":{"fresh_input":10, "output":5, "cache_read":3, "cache_write":2}});
+        append_journal(
+            &dir,
+            &[
+                json!({"kind":"user", "text":"first", "turn_id":"t1"}),
+                json!({"kind":"assistant", "text":"hello"}),
+                json!({"kind":"turn_summary", "turn_summary":summary}),
+                json!({"kind":"user", "text":"old"}),
+            ],
+        );
+        let snap = ctl.opening_history(true).unwrap();
+        assert_eq!(
+            snap["session_elapsed"],
+            json!({"duration_ms":1234, "complete":false})
+        );
+        assert!(snap["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["turn_summary"] == summary));
+        append_journal(&dir, &[json!({"kind":"rewind", "users":1})]);
+        assert_eq!(
+            session_elapsed(&dir),
+            Some(json!({"duration_ms":1234, "complete":true}))
+        );
+        use std::io::Write;
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("log/journal.jsonl"))
+                .unwrap(),
+            "{{torn"
+        )
+        .unwrap();
+        assert_eq!(
+            session_elapsed(&dir),
+            Some(json!({"duration_ms":1234, "complete":false}))
+        );
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage3_elapsed_ignores_mismatched_and_orphan_summaries() {
+        let root = temp_root("stage3-orphan");
+        append_journal(
+            &root,
+            &[
+                json!({"kind":"user","text":"a","turn_id":"a"}),
+                json!({"kind":"turn_summary","turn_summary":{"turn_id":"not-a","duration_ms":999}}),
+                json!({"kind":"user","text":"b","turn_id":"b"}),
+                json!({"kind":"turn_summary","turn_summary":{"turn_id":"b","duration_ms":10}}),
+                json!({"kind":"turn_summary","turn_summary":{"turn_id":"b","duration_ms":10}}),
+            ],
+        );
+        assert_eq!(
+            session_elapsed(&root),
+            Some(json!({"duration_ms":10,"complete":false}))
+        );
+        let rows = history(&root);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.contains_key("turn_summary"))
+                .count(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stage3_terminal_event_contains_same_summary_as_history() {
+        let root = temp_root("stage3-live");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+        let dir = ctl.inner.dir.clone();
+        let summary = json!({"turn_id":"live", "duration_ms":900, "usage_complete":false,
+            "usage":{"output":5}});
+        append_journal(
+            &dir,
+            &[
+                json!({"kind":"user", "text":"go", "turn_id":"live"}),
+                json!({"kind":"assistant", "text":"ok"}),
+                json!({"kind":"turn_summary", "turn_summary":summary}),
+            ],
+        );
+        ctl.inner
+            .observe("turn_summary", &json!({"turn_summary":summary}));
+        ctl.emit(obj(json!({"type":"turn_end", "status":"replied"})));
+        let replay = ctl.replay_after(0).unwrap();
+        assert_eq!(replay.last().unwrap()["turn_summary"], summary);
+        assert_eq!(
+            replay.last().unwrap()["session_elapsed"],
+            json!({"duration_ms":900, "complete":true})
+        );
+        ctl.emit(obj(
+            json!({"type":"turn_end", "status":"error", "summary":"not sent"}),
+        ));
+        let replay = ctl.replay_after(0).unwrap();
+        assert_eq!(
+            replay.last().unwrap()["session_elapsed"],
+            json!({"duration_ms":900, "complete":true})
+        );
+        assert!(replay.last().unwrap().get("turn_summary").is_none());
+        assert!(ctl.opening_history(true).unwrap()["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["turn_summary"] == summary));
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage3_paged_history_keeps_each_turn_summary() {
+        let root = temp_root("stage3-pages");
+        for n in 0..55 {
+            append_journal(
+                &root,
+                &[
+                    json!({"kind":"user", "text":format!("q{n}"), "turn_id":format!("t{n}")}),
+                    json!({"kind":"assistant", "text":format!("a{n}")}),
+                    json!({"kind":"turn_summary", "turn_summary":{"turn_id":format!("t{n}"), "duration_ms":n}}),
+                ],
+            );
+        }
+        let index = HistoryIndex::new();
+        let mut page = index.page(&root, "", false).unwrap();
+        let mut count = 0;
+        loop {
+            count += page["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e.get("turn_summary").is_some())
+                .count();
+            let Some(cursor) = page["older"].as_str().map(str::to_string) else {
+                break;
+            };
+            page = index.page(&root, &cursor, false).unwrap();
+        }
+        assert_eq!(count, 55);
+        assert_eq!(
+            session_elapsed(&root),
+            Some(json!({"duration_ms":1485, "complete":true}))
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
