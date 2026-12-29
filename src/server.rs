@@ -4489,11 +4489,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    struct SavedEnvVar {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl SavedEnvVar {
+        fn cleared(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, previous }
+        }
+
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for SavedEnvVar {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
     struct Fixture {
         root: PathBuf,
         home: PathBuf,
         project: PathBuf,
         server: Arc<Server>,
+        // Declared before `_guard` so these restore while the test environment lock is held.
+        _env_guards: Vec<SavedEnvVar>,
         _guard: session::TestEnvGuard,
     }
 
@@ -4516,6 +4546,10 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&project).unwrap();
         let guard = session::test_env_guard(&home);
+        let env_guards = vec![
+            SavedEnvVar::cleared("FREEHAND_WEB_TOKEN"),
+            SavedEnvVar::cleared("FREEHAND_PUBLIC_ORIGIN"),
+        ];
         let server = make_server(&project, 0).unwrap();
         {
             let server = Arc::clone(&server);
@@ -4526,6 +4560,7 @@ mod tests {
             home,
             project,
             server,
+            _env_guards: env_guards,
             _guard: guard,
         }
     }
@@ -4742,8 +4777,8 @@ mod tests {
     fn fixed_token_and_public_origin_for_container_deployment() {
         // The fixture holds the env lock, so setting these cannot race other tests.
         let fx = fixture("container");
-        std::env::set_var("FREEHAND_WEB_TOKEN", "fixed-test-token");
-        std::env::set_var(
+        let _fixed_token = SavedEnvVar::set("FREEHAND_WEB_TOKEN", "fixed-test-token");
+        let _fixed_origin = SavedEnvVar::set(
             "FREEHAND_PUBLIC_ORIGIN",
             "https://freehand-rs.example.test/",
         );
@@ -4778,8 +4813,8 @@ mod tests {
         );
         assert!(reply.starts_with("HTTP/1.1 403"), "{reply:.160}");
         // Without the env, behavior is upstream's: random token, public host refused.
-        std::env::remove_var("FREEHAND_WEB_TOKEN");
-        std::env::remove_var("FREEHAND_PUBLIC_ORIGIN");
+        drop(_fixed_origin);
+        drop(_fixed_token);
         let plain = make_server(&fx.project, 0).unwrap();
         assert_ne!(plain.hub().token(), "fixed-test-token");
         assert!(!plain.hub().token().is_empty());
