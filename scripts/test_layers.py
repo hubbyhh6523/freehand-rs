@@ -140,6 +140,13 @@ class LayerTests(unittest.TestCase):
             3,
         )
 
+    def test_p3_cycles_stay_broken(self):
+        for source, target in [("daemon", "server"), ("present", "session")]:
+            with self.subTest(source=source, target=target):
+                self.assertEqual(
+                    len(compare_layers({"edges": [[source, target]]})), 1
+                )
+
     def test_repo_ops_and_host_port_stay_independent(self):
         for target in ["server", "workbench", "control", "gitflow", "connections"]:
             with self.subTest(source="repo_ops", target=target):

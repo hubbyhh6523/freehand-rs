@@ -3724,6 +3724,14 @@ impl crate::daemon::BackgroundServer for Server {
         Server::shutdown(self);
     }
 
+    fn set_build(&self, build: String) {
+        self.hub.set_build(build);
+    }
+
+    fn set_on_shutdown(&self, on_shutdown: Arc<dyn Fn() + Send + Sync>) {
+        self.hub.set_on_shutdown(on_shutdown);
+    }
+
     fn interrupt_all(&self) {
         Server::interrupt_all(self);
     }

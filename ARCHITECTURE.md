@@ -24,7 +24,7 @@
 - `app.js` 的全局 `view` 仍同时保存页面数据、请求状态与 DOM 引用；
   加载代次、流句柄和首事件等待已交给 `session-lifecycle.js`，但未拆出全局 store。
 
-当前静态基线为 **60 个模块、244 条模块依赖边、9 对双向依赖**。在 `30e3841` 抽出 `config_rules` 后，
+当前静态基线为 **60 个模块、242 条模块依赖边、7 对双向依赖**。P3-1 通过入口注入服务工厂移除 `daemon → server`，并将服务目录与计划识别实现迁入 `present`、保留 `session` 同签名门面，移除 `present → session`；反向边保留，独立的 daemon/server 两模块强连通分量消失。在 `30e3841` 抽出 `config_rules` 后，
 `0cbb16e` 将 provider 标识常量和 `compaction`/`judge`/`memory` 的纯 JSON 校验实现下沉到规则层，保留三个旧模块的
 同签名兼容门面。依赖边从 `config_rules → compaction/judge/memory/providers` 改为
 `compaction/judge/memory/providers → config_rules`，并保留 `config_rules → repo_ops`；总边数仍为 244，
@@ -155,7 +155,7 @@ cargo test --test pty
   `connections/present/session`；禁止重新引入 `control → workbench`、
   `gitflow → workbench`、`workbench → server`；`repo_ops` 不得依赖
   `server/workbench/control/gitflow`；`workbench_host` 不得依赖 `server/workbench`；禁止重新引入 `connections → workbench`、`repo_ops → connections`，`config_rules` 只允许依赖 `repo_ops`；`compaction/judge/memory/providers` 只能通过兼容门面或重导出反向指向 `config_rules`。
-  这些规则不因修改基线而豁免。
+  此外禁止重新引入 `daemon → server` 和 `present → session`。这些规则不因修改基线而豁免。
 - 草稿测试检查固定导出面、无 I/O 依赖、脚本顺序、输入不变性、合并/删除/裁剪、
   附件原地变化、多标签合并及适配层存储失败行为。
 - CI 的 Boundaries 工作流运行 Python 分层测试、边界检查、格式检查和上述三份 Node 契约测试。

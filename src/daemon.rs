@@ -499,6 +499,10 @@ pub trait BackgroundServer: Send + Sync {
     fn serve_forever(&self);
     /// `httpd.shutdown()`: make `serve_forever` return; safe to call from another thread, more than once.
     fn shutdown(&self);
+    /// Configure the build identity before serving. Concrete servers may override this.
+    fn set_build(&self, _build: String) {}
+    /// Install the callback used by the HTTP server's shutdown endpoint. Concrete servers may override this.
+    fn set_on_shutdown(&self, _on_shutdown: Arc<dyn Fn() + Send + Sync>) {}
     /// Interrupt every controller so every transcript is left closed.
     fn interrupt_all(&self) {}
     /// Join controller workers, each up to `timeout_s`.
@@ -508,12 +512,15 @@ pub trait BackgroundServer: Send + Sync {
 }
 
 /// Run as the background server: say where in web.json (readable by this account only), end when idle.
-pub fn serve(cwd: &Path) -> Result<i32, DaemonError> {
-    let server = crate::server::make_server(cwd, 0)
+pub fn serve<F>(cwd: &Path, make_server: F) -> Result<i32, DaemonError>
+where
+    F: FnOnce(&Path, u16) -> Result<Arc<dyn BackgroundServer>, String>,
+{
+    let server = make_server(cwd, 0)
         .map_err(|exc| invalid(format!("could not listen on 127.0.0.1:0 ({exc})")))?;
-    server.hub().set_build(build_id());
+    server.set_build(build_id());
     let stopping = Arc::clone(&server);
-    server.hub().set_on_shutdown(Arc::new(move || {
+    server.set_on_shutdown(Arc::new(move || {
         // httpd.shutdown() from its own thread: it waits for serve_forever's loop.
         let stopping = Arc::clone(&stopping);
         let _ = std::thread::spawn(move || stopping.shutdown());

@@ -1140,6 +1140,8 @@ def compare_layers(rust):
     config_rules_dependencies = {"repo_ops"}
     forbidden = {
         ("connections", "workbench"),
+        ("daemon", "server"),
+        ("present", "session"),
         ("control", "workbench"),
         ("gitflow", "workbench"),
         ("workbench", "server"),

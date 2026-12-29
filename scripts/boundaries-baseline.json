@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/check_boundaries.py --update",
-  "head_at_generation": "c698142",
+  "head_at_generation": "2bf0d56",
   "modules": {
     "count": 60,
     "names": [
@@ -68,7 +68,7 @@
     ]
   },
   "edges": {
-    "count": 244,
+    "count": 242,
     "pairs": [
       [
         "acp",
@@ -419,10 +419,6 @@
         "osutil"
       ],
       [
-        "daemon",
-        "server"
-      ],
-      [
         "export",
         "agent"
       ],
@@ -597,10 +593,6 @@
       [
         "present",
         "providers"
-      ],
-      [
-        "present",
-        "session"
       ],
       [
         "providers",
@@ -1069,15 +1061,7 @@
         "session"
       ],
       [
-        "daemon",
-        "server"
-      ],
-      [
         "export",
-        "session"
-      ],
-      [
-        "present",
         "session"
       ],
       [
@@ -1089,7 +1073,7 @@
   "pub": {
     "item_count": 1726,
     "field_count": 558,
-    "crate_count": 88,
+    "crate_count": 90,
     "by_file": {
       "acp.rs": {
         "item": 13,

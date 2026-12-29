@@ -4085,7 +4085,12 @@ fn cmd_acp(ns: &Namespace) -> i32 {
 fn cmd_web(ns: &Namespace) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     if ns_bool(ns, "daemon") {
-        return match crate::daemon::serve(&cwd) {
+        let make_server = |path: &Path, port: u16| {
+            crate::server::make_server(path, port)
+                .map(|server| server as std::sync::Arc<dyn crate::daemon::BackgroundServer>)
+                .map_err(|error| error.to_string())
+        };
+        return match crate::daemon::serve(&cwd, make_server) {
             Ok(code) => code,
             Err(exc) => {
                 eprintln!("{exc}");

@@ -7,7 +7,7 @@
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::{auth, providers, session};
+use crate::{auth, providers};
 
 /// Python `str(value or "")`: a missing or null value is empty, as the original's
 /// `str(cfg.get("api_base") or "")` reads it.
@@ -43,6 +43,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 /// Offered for a model whose levels are not known.
+const DEFAULT_MODEL: &str = "gpt-6.1-sol";
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// Subscriptions: paid by the month, not by the token.
 pub const PLAN_SERVICES: [&str; 2] = ["ChatGPT plan", "GitHub Copilot"];
@@ -92,6 +93,411 @@ pub fn compaction_note(data: &Map<String, Value>) -> String {
         thousands(py_float(data.get("tokens_before"))),
         thousands(py_float(data.get("estimated_tokens_after"))),
     )
+}
+
+fn plan_py_str(v: Option<&Value>) -> String {
+    if !truthy(v) {
+        return String::new();
+    }
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Bool(b)) => if *b { "True" } else { "False" }.to_string(),
+        Some(Value::Number(n)) => plan_py_number(n),
+        Some(other) => plan_py_repr(other),
+        None => String::new(),
+    }
+}
+
+fn plan_py_repr(v: &Value) -> String {
+    match v {
+        Value::Null => "None".to_string(),
+        Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+        Value::Number(n) => plan_py_number(n),
+        Value::String(s) => plan_py_repr_str(s),
+        Value::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(plan_py_repr)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::Object(map) => format!(
+            "{{{}}}",
+            map.iter()
+                .map(|(k, item)| format!("{}: {}", plan_py_repr_str(k), plan_py_repr(item)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn plan_py_repr_str(s: &str) -> String {
+    let quote = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::new();
+    out.push(quote);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+fn plan_py_number(n: &serde_json::Number) -> String {
+    if let Some(i) = n.as_i64() {
+        return i.to_string();
+    }
+    if let Some(u) = n.as_u64() {
+        return u.to_string();
+    }
+    let f = n.as_f64().unwrap_or(0.0);
+    if f == f.trunc() && f.abs() < 1e16 {
+        format!("{f:.1}") // Python writes 2.0, not 2
+    } else {
+        format!("{f}")
+    }
+}
+
+/// Whether the ChatGPT sign-in signs this config's calls (agent.py `plan_signs`).
+pub(crate) fn plan_signs(cfg: &Map<String, Value>) -> bool {
+    let provider = cfg
+        .get("provider")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(providers::RESPONSES);
+    if provider != providers::RESPONSES {
+        return false;
+    }
+    let mode = cfg
+        .get("auth")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto");
+    if mode != "auto" {
+        return mode == "chatgpt";
+    }
+    let api_base = cfg
+        .get("api_base")
+        .filter(|v| truthy(Some(v)))
+        .map(|v| plan_py_str(Some(v)))
+        .unwrap_or_else(|| providers::Provider::Responses.api_base().to_string());
+    if api_base.trim_end_matches('/')
+        != providers::Provider::Responses
+            .api_base()
+            .trim_end_matches('/')
+    {
+        return false;
+    }
+    if let Some(env) = cfg.get("api_key_env").filter(|v| truthy(Some(v))) {
+        let env = plan_py_str(Some(env));
+        if env != providers::Provider::Responses.api_key_env()
+            && providers::api_key(Some(&env)).is_some()
+        {
+            return false;
+        }
+    }
+    auth::Store::new(None).has_login()
+}
+
+pub(crate) fn services() -> Map<String, Value> {
+    let spec = |pairs: &[(&str, Value)]| -> Value {
+        Value::Object(
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        )
+    };
+    let s = |v: &str| Value::String(v.to_string());
+    let entries: Vec<(&str, Value)> = vec![
+        (
+            "openai",
+            spec(&[
+                ("label", s("OpenAI")),
+                ("provider", s(providers::RESPONSES)),
+                ("api_key_env", s("OPENAI_API_KEY")),
+            ]),
+        ),
+        (
+            "anthropic",
+            spec(&[
+                ("label", s("Anthropic")),
+                ("provider", s(providers::ANTHROPIC)),
+                ("api_key_env", s("ANTHROPIC_API_KEY")),
+            ]),
+        ),
+        (
+            "openrouter",
+            spec(&[
+                ("label", s("OpenRouter")),
+                ("provider", s(providers::CHAT)),
+                ("api_key_env", s("OPENROUTER_API_KEY")),
+                ("api_base", s("https://openrouter.ai/api/v1")),
+                ("model", s("anthropic/claude-opus-5.5")),
+            ]),
+        ),
+        (
+            "aimlapi",
+            spec(&[
+                ("label", s("AI/ML API")),
+                ("provider", s(providers::CHAT)),
+                ("api_key_env", s("AIMLAPI_API_KEY")),
+                ("api_base", s("https://api.aimlapi.com/v1")),
+                ("model", s("anthropic/claude-opus-5.5")),
+            ]),
+        ),
+        (
+            "gemini",
+            spec(&[
+                ("label", s("Google Gemini")),
+                ("provider", s(providers::CHAT)),
+                ("api_key_env", s("GEMINI_API_KEY")),
+                (
+                    "api_base",
+                    s("https://generativelanguage.googleapis.com/v1beta/openai"),
+                ),
+                ("model", s("gemini-4-neon")),
+            ]),
+        ),
+        (
+            "deepseek",
+            spec(&[
+                ("label", s("DeepSeek")),
+                ("provider", s(providers::CHAT)),
+                ("api_key_env", s("DEEPSEEK_API_KEY")),
+                ("api_base", s("https://api.deepseek.com/v1")),
+                ("model", s("deepseek-v4-pro")),
+            ]),
+        ),
+        (
+            "kimi",
+            spec(&[
+                ("label", s("Moonshot Kimi")),
+                ("provider", s(providers::CHAT)),
+                ("api_key_env", s("MOONSHOT_API_KEY")),
+                ("api_base", s("https://api.moonshot.ai/v1")),
+                ("model", s("kimi-k3.1-pro")),
+            ]),
+        ),
+        (
+            "kimi-cn",
+            spec(&[
+                ("label", s("Moonshot Kimi (CN)")),
+                ("provider", s(providers::CHAT)),
+                ("api_key_env", s("MOONSHOT_API_KEY")),
+                ("api_base", s("https://api.moonshot.cn/v1")),
+                ("model", s("kimi-k3.1-pro")),
+            ]),
+        ),
+        (
+            "qwen",
+            spec(&[
+                ("label", s("Alibaba Qwen")),
+                ("provider", s(providers::CHAT)),
+                ("api_key_env", s("DASHSCOPE_API_KEY")),
+                (
+                    "api_base",
+                    s("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
+                ),
+                ("model", s("qwen3.8-max")),
+            ]),
+        ),
+        (
+            "qwen-cn",
+            spec(&[
+                ("label", s("Alibaba Qwen (CN)")),
+                ("provider", s(providers::CHAT)),
+                ("api_key_env", s("DASHSCOPE_API_KEY")),
+                (
+                    "api_base",
+                    s("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+                ),
+                ("model", s("qwen3.8-max")),
+            ]),
+        ),
+        (
+            "zai",
+            spec(&[
+                ("label", s("Z.ai GLM")),
+                ("provider", s(providers::CHAT)),
+                ("api_key_env", s("ZAI_API_KEY")),
+                ("api_base", s("https://api.z.ai/api/paas/v4")),
+                ("model", s("glm-5.3")),
+            ]),
+        ),
+        (
+            "zhipu",
+            spec(&[
+                ("label", s("Zhipu GLM (CN)")),
+                ("provider", s(providers::CHAT)),
+                ("api_key_env", s("ZHIPU_API_KEY")),
+                ("api_base", s("https://open.bigmodel.cn/api/paas/v4")),
+                ("model", s("glm-5.3")),
+            ]),
+        ),
+        (
+            "minimax",
+            spec(&[
+                ("label", s("MiniMax")),
+                ("provider", s(providers::CHAT)),
+                ("api_key_env", s("MINIMAX_API_KEY")),
+                ("api_base", s("https://api.minimax.io/v1")),
+                ("model", s("MiniMax-M3")),
+            ]),
+        ),
+        (
+            "minimax-cn",
+            spec(&[
+                ("label", s("MiniMax (CN)")),
+                ("provider", s(providers::CHAT)),
+                ("api_key_env", s("MINIMAX_API_KEY")),
+                ("api_base", s("https://api.minimax.cn/v1")),
+                ("model", s("MiniMax-M3")),
+            ]),
+        ),
+        (
+            "xai",
+            spec(&[
+                ("label", s("xAI")),
+                ("provider", s(providers::CHAT)),
+                ("api_key_env", s("XAI_API_KEY")),
+                ("api_base", s("https://api.x.ai/v1")),
+                ("model", s("grok-4.7")),
+            ]),
+        ),
+        (
+            "groq",
+            spec(&[
+                ("label", s("Groq")),
+                ("provider", s(providers::CHAT)),
+                ("api_key_env", s("GROQ_API_KEY")),
+                ("api_base", s("https://api.groq.com/openai/v1")),
+                ("model", s("openai/gpt-oss-120b")),
+            ]),
+        ),
+        (
+            "mistral",
+            spec(&[
+                ("label", s("Mistral")),
+                ("provider", s(providers::CHAT)),
+                ("api_key_env", s("MISTRAL_API_KEY")),
+                ("api_base", s("https://api.mistral.ai/v1")),
+                ("model", s("mistral-large-4")),
+            ]),
+        ),
+        // A Bedrock API key is sent as the Anthropic SDK's key or a bearer token; both routes
+        // have no GET /models, and which models an account may call depends on the account and
+        // its region, so the model is only a starting point.
+        (
+            "bedrock",
+            spec(&[
+                ("label", s("Amazon Bedrock")),
+                ("provider", s(providers::ANTHROPIC)),
+                ("api_key_env", s("AWS_BEARER_TOKEN_BEDROCK")),
+                (
+                    "api_base",
+                    s("https://bedrock-runtime.{region}.amazonaws.com/anthropic"),
+                ),
+                ("region", s("us-east-1")),
+                ("model", s("global.anthropic.claude-opus-5-5")),
+            ]),
+        ),
+        (
+            "bedrock-openai",
+            spec(&[
+                ("label", s("Bedrock (OpenAI API)")),
+                ("provider", s(providers::CHAT)),
+                ("api_key_env", s("AWS_BEARER_TOKEN_BEDROCK")),
+                (
+                    "api_base",
+                    s("https://bedrock-runtime.{region}.amazonaws.com/openai/v1"),
+                ),
+                ("region", s("us-east-1")),
+                ("model", s("openai.gpt-oss-120b-1:0")),
+            ]),
+        ),
+        // Azure names a model by the deployment the person made of it, so the model is asked for
+        // ("deployment") and the preset's is only the name offered first. Each key variable is
+        // the one its vendor's own SDK reads.
+        (
+            "azure",
+            spec(&[
+                ("label", s("Azure OpenAI")),
+                ("provider", s(providers::RESPONSES)),
+                ("api_key_env", s("AZURE_OPENAI_API_KEY")),
+                (
+                    "api_base",
+                    s("https://{resource}.openai.azure.com/openai/v1"),
+                ),
+                ("model", s(DEFAULT_MODEL)),
+                ("deployment", json!(true)),
+            ]),
+        ),
+        (
+            "azure-claude",
+            spec(&[
+                ("label", s("Azure Foundry Claude")),
+                ("provider", s(providers::ANTHROPIC)),
+                ("api_key_env", s("ANTHROPIC_FOUNDRY_API_KEY")),
+                (
+                    "api_base",
+                    s("https://{resource}.services.ai.azure.com/anthropic"),
+                ),
+                ("model", s("claude-opus-5-5")),
+                ("deployment", json!(true)),
+            ]),
+        ),
+        // Vertex AI signs requests with the person's Google Cloud sign-in instead of a key
+        // (auth "google"), in their project; the global location, which Google recommends for
+        // its newest models, so the project is all that is asked.
+        (
+            "vertex",
+            spec(&[
+                ("label", s("Google Vertex AI")),
+                ("provider", s(providers::CHAT)),
+                ("auth", s("google")),
+                (
+                    "api_base",
+                    s("https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/endpoints/openapi"),
+                ),
+                ("model", s("google/gemini-4-neon")),
+            ]),
+        ),
+        (
+            "vertex-claude",
+            spec(&[
+                ("label", s("Vertex AI Claude")),
+                ("provider", s(providers::ANTHROPIC)),
+                ("auth", s("google")),
+                (
+                    "api_base",
+                    s("https://aiplatform.googleapis.com/v1/projects/{project}/locations/global"),
+                ),
+                ("model", s("claude-opus-5-5")),
+            ]),
+        ),
+    ];
+    entries
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect()
 }
 
 /// What a context edit did, in tokens: "48.2K → ≈9.6K tokens (-80%)"; in items when no
@@ -230,7 +636,7 @@ pub fn service_text(cfg: &Map<String, Value>, kind: &str) -> String {
         return "Anthropic API".to_string();
     }
     if provider == providers::CHAT {
-        for (_, spec) in session::services() {
+        for (_, spec) in services() {
             let Some(spec) = spec.as_object() else {
                 continue;
             };
@@ -246,7 +652,7 @@ pub fn service_text(cfg: &Map<String, Value>, kind: &str) -> String {
             urlparse_host(&base)
         };
     }
-    if kind == "chatgpt" || (kind.is_empty() && session::plan_signs(cfg)) {
+    if kind == "chatgpt" || (kind.is_empty() && plan_signs(cfg)) {
         return "ChatGPT plan".to_string();
     }
     "OpenAI API".to_string()
@@ -309,7 +715,7 @@ pub fn plan_text(cfg: &Map<String, Value>, meta: &Map<String, Value>) -> String 
         );
     }
     let kind = py_str(meta.get("auth"));
-    if kind == "chatgpt" || (kind.is_empty() && session::plan_signs(cfg)) {
+    if kind == "chatgpt" || (kind.is_empty() && plan_signs(cfg)) {
         return format!("Using ChatGPT plan · Manage usage: {}", auth::USAGE_URL);
     }
     let key = key_text(&env);
@@ -461,4 +867,22 @@ pub fn models_scope(cfg: &Map<String, Value>) -> String {
     let text = identity.to_string().replace(',', ", ").replace(':', ": ");
     let digest = Sha256::digest(text.as_bytes());
     hex_lower(&digest)
+}
+
+#[cfg(test)]
+mod plan_value_tests {
+    use super::plan_py_str;
+    use serde_json::json;
+
+    #[test]
+    fn plan_values_keep_session_python_string_semantics() {
+        for (value, expected) in [
+            (json!(["X"]), "['X']"),
+            (json!({"x": true}), "{'x': True}"),
+            (json!(2.0), "2.0"),
+            (json!([]), ""),
+        ] {
+            assert_eq!(plan_py_str(Some(&value)), expected);
+        }
+    }
 }
