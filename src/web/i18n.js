@@ -553,7 +553,7 @@
   };
   const statusLabels = { running: "运行中", success: "成功", failed: "失败", cancelled: "已取消",
     timed_out: "超时", unknown: "未知" };
-  const chromeTranslate = (source, element) => {
+  const chromeTranslate = (source, element, attribute = null) => {
     if (source == null) return null;
     const text = source.trim();
     if (element.closest("#log .step > summary > .status")) {
@@ -562,14 +562,34 @@
         "Duration estimated from server wall-clock timestamps; clock changes can affect it.":
           "耗时根据服务器墙钟时间戳估算；时钟变化可能影响结果。",
       };
-      if (titles[text]) return titles[text];
+      if (attribute === "title") return titles[text] || null;
+      if (attribute) return null;
+      if (element.dataset.traceStateLabel !== "true") return null;
       const match = text.match(/^(running|success|failed|cancelled|timed_out|unknown)( · [\s\S]+)?$/);
       return match ? statusLabels[match[1]] + (match[2] || "") : null;
     }
     if (element.closest("#log .step > summary > .trace-view")) {
       return ({ "Details": "详情", "Hide": "隐藏", "View ›": "查看 ›" })[text] || null;
     }
-    if (element.matches("#log .trace-card > summary")) {
+    if (element.closest("#log .trace-card > summary")) {
+      if (element.matches(".trace-live-label") && attribute === "aria-label")
+        return text === "Running" ? "运行中" : null;
+      if (element.matches(".trace-counts")) {
+        const counts = text.match(/^Thinking (\d+)( observed)? · Tools (\d+)$/);
+        if (counts) return `思考 ${counts[1]}${counts[2] ? " 已观察" : ""} · 工具 ${counts[3]}`;
+      }
+      if (element.matches(".trace-failed")) {
+        const failed = text.match(/^· (\d+) failed$/);
+        if (failed) return ` · ${failed[1]} 条失败`;
+      }
+      if (element.matches(".trace-stopped")) {
+        const stopped = text.match(/^· (\d+) stopped$/);
+        if (stopped) return ` · ${stopped[1]} 条已停止`;
+      }
+      if (element.matches(".trace-elapsed")) {
+        const elapsed = text.match(/^· (.+) elapsed$/);
+        if (elapsed) return ` · 耗时 ${elapsed[1]}`;
+      }
       const match = text.match(/^Thinking (\d+)( observed)? · Tools (\d+)( · (\d+) failed)?( · (\d+) stopped)?( · (.+) elapsed)?$/);
       if (match) return `思考 ${match[1]}${match[2] ? " 已观察" : ""} · 工具 ${match[3]}`
         + (match[5] ? ` · ${match[5]} 条失败` : "") + (match[7] ? ` · ${match[7]} 条已停止` : "")
@@ -578,7 +598,16 @@
       if (text === titles.join(" ")) return titles.map(title => traceTitles[title]).join(" ");
       return traceTitles[text] || null;
     }
-    if (element.matches("#log .trace-thought")) return text === "Thinking" ? "思考" : null;
+    if (element.closest("#log .trace-thought")) {
+      if (element.matches(".trace-thought-label") || element.matches("#log .trace-thought"))
+        return text === "Thinking" ? "思考" : null;
+      if (element.matches(".trace-thought-state"))
+        return text === "· running" ? " · 运行中" : text === "· completed" ? " · 已完成" : null;
+      if (element.matches(".trace-thought-duration")
+        && text === "Duration estimated from server wall-clock timestamps; clock changes can affect it.")
+        return "耗时根据服务器墙钟时间戳估算；时钟变化可能影响结果。";
+      return null;
+    }
     if (element.closest("#log .turn-usage")) {
       if (text === "partial") return "部分";
       const cache = text.match(/^Cache (\d+)%$/);
@@ -631,8 +660,8 @@
           if (now === null) { if (node.hasAttribute(originalKey)) node.removeAttribute(originalKey); continue; }
           let original = node.getAttribute(originalKey) || now;
           // A page update may replace a translated tooltip with a new English value.
-          if (now !== original && now !== chromeTranslate(original, node)) original = now;
-          const to = chromeTranslate(original, node);
+          if (now !== original && now !== chromeTranslate(original, node, key)) original = now;
+          const to = chromeTranslate(original, node, key);
           if (!to) { if (node.hasAttribute(originalKey)) node.removeAttribute(originalKey); continue; }
           if (node.getAttribute(originalKey) !== original) node.setAttribute(originalKey, original);
           const value = language === "zh" ? to : original;

@@ -148,6 +148,118 @@ test('title capsule and large usage wrap within a 320px viewport', () => {
   title.blur();
 });
 
+
+test('older usage pages merge actual results and deduplicate all page boundaries', () => {
+  const event = (id, amount) => ({type:'assistant', text:'answer '+id, turn_summary:{
+    turn_id:id, usage_complete:true, usage:{fresh_input:amount, output:amount+1}}});
+  drawOpening({history:[event('new',30)], state:{busy:false}});
+  const first = olderFragment([event('old',20), event('old',20), event('new',30)]);
+  count(first, '.turn-usage', 1);
+  eq(first.querySelector('.turn-usage').textContent, '↑ 20↓ 21', 'overlap with current page omitted');
+  log.prepend(first);
+  const second = olderFragment([event('earliest',10), event('old',20), event('earliest',10)]);
+  count(second, '.turn-usage', 1);
+  log.prepend(second);
+  show(event('earliest',10));
+  show(event('old',20));
+  show(event('new',30));
+  const rows = [...log.querySelectorAll('.turn-usage')];
+  eq(rows.length, 3, 'duplicates from both old pages and live stream omitted');
+  eq(rows.map(row => row.textContent).join('|'), '↑ 10↓ 11|↑ 20↓ 21|↑ 30↓ 31', 'actual rows preserve all unique usage in page order');
+  check(['earliest','old','new'].every(id => view.usageIds.has(id)), 'merged IDs survive offscreen replay');
+});
+
+test('older usage works without an initial ID set and does not deduplicate missing IDs', () => {
+  check(!view.usageIds, 'fresh view starts without usage IDs');
+  const event = (id, amount) => ({type:'assistant',text:'answer',turn_summary:{
+    ...(id ? {turn_id:id} : {}), usage_complete:true, usage:{fresh_input:amount}}});
+  log.prepend(olderFragment([event('first',1), event(null,2), event(null,3)]));
+  log.prepend(olderFragment([event('first',1), event('second',4)]));
+  show(event('first',1));
+  const rows=[...log.querySelectorAll('.turn-usage')];
+  eq(rows.length,4,'ID-less rows are preserved but repeated identified usage is not');
+  eq(rows.map(row=>row.textContent).join('|'),'↑ 4|↑ 1|↑ 2|↑ 3','actual merged page content');
+  check(view.usageIds.has('first') && view.usageIds.has('second'),'new ID set merged across pages');
+});
+
+test('summary exposes live dot and semantic colors in both themes', () => {
+  show({type:'reasoning', thought_id:'s', delta:'PRIVATE_COLORS', started_at_ms:0, ended_at_ms:1000, thought_done:true});
+  start('false'); end({tool_state:'failed',status:'exit 1',started_at_ms:1000,ended_at_ms:2000});
+  start('sleep'); end({tool_state:'timed_out',status:'exit 124',started_at_ms:2000,ended_at_ms:3000});
+  const card=log.querySelector('.trace-card'), head=card.querySelector(':scope > summary');
+  count(head, '.trace-live-dot', 1); count(head, '.trace-counts', 1);
+  eq(head.querySelector('.trace-failed').textContent, ' · 1 failed', 'failed count');
+  eq(head.querySelector('.trace-stopped').textContent, ' · 1 stopped', 'stopped count');
+  for (const theme of ['light','dark']) {
+    applyTheme(theme);
+    const probe=document.createElement('span'); head.append(probe);
+    probe.style.color='var(--red)'; eq(getComputedStyle(head.querySelector('.trace-failed')).color,getComputedStyle(probe).color, theme+' failure red');
+    probe.style.color='var(--amber)'; eq(getComputedStyle(head.querySelector('.trace-stopped')).color,getComputedStyle(probe).color, theme+' stopped amber');
+    probe.remove();
+  }
+  const dot=head.querySelector('.trace-live-dot');
+  const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
+  eq(reduced, parent.location.search === '?motion=reduce', 'requested motion preference is active');
+  eq(getComputedStyle(dot).animationName === 'none', reduced, 'live animation respects reduced motion');
+  eq(getComputedStyle(head, '::after').transitionDuration === '0s', reduced, 'chevron transition respects reduced motion');
+  endGroup();
+  count(head, '.trace-live-dot', 0);
+  check(head.querySelector('.trace-elapsed').textContent.includes('3s'), 'completed elapsed span');
+  check(!log.outerHTML.includes('PRIVATE_COLORS'), 'thought body absent from DOM');
+});
+
+test('empty title capsule, partial badge and rename focus remain usable at 320px', () => {
+  const title=$('title'), capsule=document.querySelector('.title-capsule'), elapsed=$('session-elapsed');
+  title.textContent=''; drawSessionElapsed(null);
+  eq(getComputedStyle(capsule).borderTopColor, 'rgba(0, 0, 0, 0)', 'empty session has no visible capsule border');
+  title.textContent='Readable title'; drawSessionElapsed({duration_ms:123456789,complete:false});
+  drawUsage({turn_id:'narrow-p1',usage_complete:false,usage:{fresh_input:999999999999,output:999999999999,cache_read:999999999999,cache_write:1,reasoning:999999999999}});
+  const usage=log.querySelector('.turn-usage'), badge=usage.querySelector('.usage-partial');
+  eq(badge.textContent,'partial','partial remains readable');
+  check(usage.getAttribute('aria-label'), 'usage has accessible label');
+  check(getComputedStyle(usage).fontVariantNumeric.includes('tabular-nums'), 'usage uses tabular numbers');
+  check(getComputedStyle(elapsed).fontVariantNumeric.includes('tabular-nums'), 'elapsed uses tabular numbers');
+  check(title.getBoundingClientRect().width >= 45, 'title retains readable width');
+  check(getComputedStyle(capsule).borderTopColor !== 'rgba(0, 0, 0, 0)', 'elapsed strengthens capsule border');
+  title.contentEditable='true'; title.focus();
+  eq(document.activeElement,title,'rename keeps focus');
+  check(getComputedStyle(capsule).outlineStyle !== 'none', 'single capsule focus ring');
+  eq(getComputedStyle(title).outlineStyle,'none','no second title outline');
+  check(document.documentElement.scrollWidth <= 320,'no horizontal overflow when editing');
+  title.contentEditable='false'; title.blur();
+});
+
+test('dynamic thought and semantic badges translate both ways without translating output', async () => {
+  show({type:'reasoning', thought_id:'i18n-p1', delta:'PRIVATE_I18N', started_at_ms:1000});
+  const row=log.querySelector('.trace-thought');
+  freehandLanguage('zh'); await translationSettled();
+  eq(row.querySelector('.trace-thought-label').textContent,'思考','thought label translated');
+  eq(row.querySelector('.trace-thought-state').textContent,' · 运行中','running translated');
+  start('Thinking'); end({tool_state:'failed',status:'exit 17',output:'Thinking'});
+  start('stop'); end({tool_state:'cancelled',status:'exit 130',output:'running'});
+  drawUsage({turn_id:'i18n-p1',usage_complete:false,usage:{fresh_input:3,output:1}});
+  const header=log.querySelector('.trace-card > summary');
+  await translationSettled();
+  eq(row.querySelector('.trace-thought-state').textContent,' · 已完成','tool boundary completion translated');
+  eq(header.querySelector('.trace-failed').textContent,' · 1 条失败','failure translated');
+  eq(header.querySelector('.trace-stopped').textContent,' · 1 条已停止','stopped translated');
+  eq(log.querySelector('.usage-partial').textContent,'部分','partial translated');
+  show({type:'reasoning',thought_id:'i18n-p1',thought_done:true,ended_at_ms:3000});
+  await translationSettled();
+  eq(row.querySelector('.trace-thought-state').textContent,' · 已完成','dynamic completion translated');
+  check(row.querySelector('.trace-thought-duration').textContent.includes('2s'),'thought duration present');
+  eq(row.querySelector('.trace-thought-duration').title,'耗时根据服务器墙钟时间戳估算；时钟变化可能影响结果。','thought duration tooltip translated');
+  eq(log.querySelectorAll('.tool-output')[0].textContent,'Thinking','command output not translated');
+  eq(log.querySelectorAll('.tool-output')[1].textContent,'running','other command output not translated');
+  check(!log.outerHTML.includes('PRIVATE_I18N'),'thought content not leaked');
+  freehandLanguage('en');
+  eq(row.querySelector('.trace-thought-state').textContent,' · completed','English completion restored');
+  eq(header.querySelector('.trace-failed').textContent,' · 1 failed','English failure restored');
+  eq(header.querySelector('.trace-stopped').textContent,' · 1 stopped','English stopped restored');
+  eq(log.querySelector('.usage-partial').textContent,'partial','English partial restored');
+  eq(log.querySelectorAll('.tool-output')[0].textContent,'Thinking','output still unchanged');
+});
+
 test('restart detection distinguishes matching cursors from different controller boots', () => {
   check(streamBootChanged('old-boot', 'new-boot'), 'colliding numeric cursors cannot hide a restart');
   check(!streamBootChanged('same', 'same'), 'same controller keeps its replay');
@@ -555,6 +667,99 @@ test('320px standalone long tool stays within viewport', () => {
 });
 
 
+test('legacy thoughts and unfinished reasoning close at real event boundaries', () => {
+  show({type:'thought', text:'PRIVATE_OLD_THOUGHT'});
+  const old = log.querySelector('.trace-thought');
+  eq(old.dataset.traceState, 'completed', 'old thought completes immediately');
+  check(!old.textContent.includes('running'), 'old thought is not running');
+  show({type:'reasoning', thought_id:'one', delta:'PRIVATE_REASONING_ONE'});
+  show({type:'reasoning', thought_id:'two', delta:'PRIVATE_REASONING_TWO'});
+  const rows = [...log.querySelectorAll('.trace-thought')];
+  eq(rows.length, 3, 'all observed thoughts retained');
+  eq(rows[1].dataset.traceState, 'running', 'first reasoning initially running');
+  eq(rows[2].dataset.traceState, 'running', 'second reasoning initially running');
+  show({type:'tool_start', name:'bash', args:{command:'true'}});
+  for (const row of rows) {
+    eq(row.dataset.traceState, 'completed', 'tool boundary completes reasoning without thought_done');
+    check(!row.textContent.includes('running'), 'completed thought is not running');
+  }
+  check(!log.textContent.includes('PRIVATE_'), 'thought bodies remain private');
+  reset();
+  const fragment = document.createDocumentFragment();
+  replay([{type:'thought', text:'PRIVATE_HISTORY'},
+    {type:'reasoning', thought_id:'history', delta:'PRIVATE_HISTORY_REASONING'}], false, fragment);
+  const historyRows = [...fragment.querySelectorAll('.trace-thought')];
+  eq(historyRows.length, 2, 'both historical thoughts rendered');
+  for (const row of historyRows) {
+    eq(row.dataset.traceState, 'completed', 'closed history thought completed');
+    check(!row.textContent.includes('running'), 'closed history is not running');
+  }
+});
+
+test('legacy tool results only infer success from a bash exit zero', () => {
+  const fragment = document.createDocumentFragment();
+  replay([
+    {type:'tool', name:'read_file', args:{path:'file.txt'}, ok:true, status:'done'},
+    {type:'tool', name:'read_file', args:{path:'file.txt'}, ok:true, status:'exit 0'},
+    {type:'tool', name:'bash', args:{command:'true'}, ok:true, status:'done'},
+    {type:'tool', name:'bash', args:{command:'true'}, ok:true, status:'exit 0'}
+  ], false, fragment);
+  const rows = [...fragment.querySelectorAll('.step')];
+  eq(rows.length, 4, 'all legacy tools rendered');
+  for (const row of rows.slice(0, 3)) {
+    eq(row.dataset.traceState, 'unknown', 'ambiguous legacy result is unknown');
+    check(!row.querySelector('.status').textContent.includes('success'), 'ambiguous result not labelled success');
+  }
+  eq(rows[3].dataset.traceState, 'success', 'bash exit zero is success');
+  check(rows[3].querySelector('.status').textContent.startsWith('success'), 'confirmed success is displayed');
+  reset();
+  show({type:'tool_start', name:'read_file', args:{path:'live.txt'}});
+  show({type:'tool_end', ok:true, status:'done'});
+  const live = log.querySelector('.step');
+  eq(live.dataset.traceState, 'unknown', 'ambiguous live non-bash result is unknown');
+  check(!live.querySelector('.status').textContent.includes('success'), 'live non-bash result not labelled success');
+});
+
+test('live summary exposes and removes localized accessible running state', async () => {
+  show({type:'reasoning', delta:'PRIVATE_LIVE'});
+  show({type:'tool_start', name:'bash', args:{command:'true'}});
+  const title = log.querySelector('.trace-card > summary');
+  const label = () => title.querySelector('.trace-live-label');
+  check(label(), 'live summary has accessible running state');
+  eq(label().getAttribute('aria-label'), 'Running', 'English running accessible label');
+  const dot = title.querySelector('.trace-live-dot');
+  check(dot && dot.getAttribute('aria-hidden') === 'true', 'decorative dot hidden from accessibility tree');
+  freehandLanguage('zh');
+  eq(label().getAttribute('aria-label'), '运行中', 'Chinese running accessible label');
+  freehandLanguage('en');
+  eq(label().getAttribute('aria-label'), 'Running', 'English accessible label restored');
+  freehandLanguage('zh');
+  show({type:'text', delta:'answer'});
+  await translationSettled();
+  eq(label(), null, 'ended summary removes running accessible label');
+  eq(title.querySelector('.trace-live-dot'), null, 'ended summary removes running dot');
+  freehandLanguage('en');
+  eq(label(), null, 'language switch does not restore ended running state');
+});
+
+test('raw English tool status equal to a tooltip is never translated as chrome', async () => {
+  const raw = 'Duration supplied by the server.';
+  show({type:'tool_start', name:'read_file', args:{path:'file.txt'}});
+  show({type:'tool_end', ok:false, status:raw});
+  const status = log.querySelector('.step .status');
+  eq(status.textContent, raw, 'raw English status');
+  // Set the same generated tooltip independently, so the attribute should translate
+  // while the identical tool-provided text node must not.
+  status.title = raw;
+  freehandLanguage('zh');
+  await translationSettled();
+  eq(status.textContent, raw, 'Chinese mode preserves raw status text');
+  eq(status.title, '耗时由服务器提供。', 'generated tooltip translates');
+  freehandLanguage('en');
+  eq(status.textContent, raw, 'English mode preserves raw status text');
+  eq(status.title, raw, 'English tooltip restored');
+});
+
 test('real i18n switches live trace chrome and restores protected content', async () => {
   show({type:'reasoning', delta:'secret', started_at_ms:1000});
   show({type:'tool_start', call_id:'i18n', name:'bash', args:{command:'Thinking', description:'Working'}, started_at_ms:2000});
@@ -743,7 +948,7 @@ test('showMatch opens every closed ancestor of a command output match', () => {
 
 // Use Chrome's debugging pipe, not a listening port or application service. It
 // lets real animation frames and trusted keyboard input run before collecting results.
-async function runBrowser(chrome, fixture, profile) {
+async function runBrowser(chrome, fixture, profile, reducedMotion) {
   const proc = spawn(chrome, ["--headless", "--no-sandbox", "--disable-gpu", "--disable-background-networking",
     "--disable-component-update", "--disable-default-apps", "--disable-extensions", "--disable-sync", "--no-first-run",
     "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND", "--hide-scrollbars", "--window-size=320,800",
@@ -779,9 +984,11 @@ async function runBrowser(chrome, fixture, profile) {
   }
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   try {
-    const target = await send("Target.createTarget", {url: `file://${fixture}`});
+    const target = await send("Target.createTarget", {url: "about:blank"});
     const {sessionId} = await send("Target.attachToTarget", {targetId: target.targetId, flatten: true});
     await send("Target.activateTarget", {targetId: target.targetId});
+    await send("Emulation.setEmulatedMedia", {features: [{name: "prefers-reduced-motion", value: reducedMotion ? "reduce" : "no-preference"}]}, sessionId);
+    await send("Page.navigate", {url: `file://${fixture}?motion=${reducedMotion ? "reduce" : "normal"}`}, sessionId);
     const deadline = Date.now() + 20000;
     let current = "NOT_RUN";
     while (Date.now() < deadline) {
@@ -821,19 +1028,27 @@ async function main() {
       "/usr/bin/chromium-browser", "/usr/bin/google-chrome",
       path.resolve(root, "../.tools/chromium/chrome-linux64/chrome"), "/opt/meta-chromium/chrome"])
       .filter((p, i, all) => p && all.indexOf(p) === i && fs.existsSync(p));
-    let report, chrome, lastDiagnostic = "No Chromium binary found; set CHROME to its path.";
+    let report, reducedReport, chrome, lastDiagnostic = "No Chromium binary found; set CHROME to its path.";
     for (const [index, candidate] of candidates.entries()) {
-      try { chrome = candidate; report = await runBrowser(chrome, fixture, path.join(dir, `profile-${index}`)); break; }
+      try {
+        const normal = await runBrowser(candidate, fixture, path.join(dir, `profile-${index}`), false);
+        const reduced = await runBrowser(candidate, fixture, path.join(dir, `profile-reduced-${index}`), true);
+        chrome = candidate; report = normal; reducedReport = reduced; break;
+      }
       catch (error) { lastDiagnostic = `${candidate}: ${error.message}`; }
     }
-    if (!report) throw new Error(`Browser fixture did not finish.\n${lastDiagnostic}`);
+    if (!report || !reducedReport) throw new Error(`Browser fixture did not finish.\n${lastDiagnostic}`);
     console.log(`Browser: ${chrome}`);
     for (const result of report.results) {
       console.log(`${result.ok ? "PASS" : "FAIL"} ${result.name}`);
       if (!result.ok) console.log(result.error);
     }
-    const failures = report.results.filter(r => !r.ok).length;
-    console.log(`\n${report.results.length - failures}/${report.results.length} passed (Chromium viewport ${report.viewport}px)`);
+    for (const result of reducedReport.results.filter(r => !r.ok)) {
+      console.log(`FAIL [reduced motion] ${result.name}`);
+      console.log(result.error);
+    }
+    const failures = report.results.filter(r => !r.ok).length + reducedReport.results.filter(r => !r.ok).length;
+    console.log(`\n${report.results.length + reducedReport.results.length - failures}/${report.results.length + reducedReport.results.length} passed (Chromium viewport ${report.viewport}px; normal and reduced motion)`);
     if (failures) process.exitCode = 1;
   } finally { fs.rmSync(dir, {recursive: true, force: true}); }
 }

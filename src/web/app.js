@@ -418,7 +418,7 @@ function drawUsage(summary) {
   const row = el("div", "turn-usage");
   row.setAttribute("aria-label", "Reported turn token usage");
   row.title = "Fresh input excludes reported cache reads and writes; output includes any reasoning tokens. Partial means some request usage was not reported.";
-  for (const part of parts) row.append(el("span", "", part));
+  for (const part of parts) row.append(el("span", part === "partial" ? "usage-partial" : "", part));
   add(row);
 }
 
@@ -937,7 +937,7 @@ function traceThought(data = {}) {
   if (!row && data.thought_done && !data.snapshot && !String(data.delta || data.text || "").trim()) return;
   if (!row) {
     const box = group();
-    row = el("div", "trace-thought", "Thinking");
+    row = el("div", "trace-thought");
     row.dataset.traceKind = "thought";
     if (id) { row.dataset.traceIdentified = "true"; view.traceThoughtIds.set(id, row); }
     add(row, box);
@@ -946,12 +946,43 @@ function traceThought(data = {}) {
   if (data.snapshot && !view.replaying) view.callNodes?.add(row);
   traceMetadata(row, data);
   row.traceDone ||= Boolean(data.thought_done);
-  view.traceThoughtOpen = !row.traceDone;
-  view.traceThoughtRow = view.traceThoughtOpen ? row : null;
+  row.dataset.traceState = row.traceDone ? "completed" : "running";
+  // Rebuild only the public chrome: thought text must never be placed in the DOM.
+  row.textContent = "";
+  const thoughtIcon = icon("activity");
+  thoughtIcon.classList.add("trace-thought-icon");
+  thoughtIcon.setAttribute("aria-hidden", "true");
+  row.append(thoughtIcon, el("span", "trace-thought-label", "Thinking"),
+    el("span", "trace-thought-state", row.traceDone ? " · completed" : " · running"));
+  if (traceTime(row.started_at_ms) !== null && traceTime(row.ended_at_ms) !== null
+    && row.ended_at_ms >= row.started_at_ms) {
+    const took = el("span", "trace-thought-duration", ` · ${duration((row.ended_at_ms - row.started_at_ms) / 1000)}`);
+    took.title = "Duration estimated from server wall-clock timestamps; clock changes can affect it.";
+    row.append(took);
+  }
+  if (!row.traceDone) {
+    view.traceThoughtOpen = true;
+    view.traceThoughtRow = row;
+  } else if (view.traceThoughtRow === row) {
+    view.traceThoughtOpen = false;
+    view.traceThoughtRow = null;
+  }
   traceUpdate(row.closest(".work"));
 }
 
-function traceEndThought() { view.traceThoughtOpen = false; view.traceThoughtRow = null; }
+function traceEndThought() {
+  // Identified thoughts can interleave, so a boundary closes every unfinished
+  // thought in this group, not just the most recently observed one.
+  for (const row of view.group?.querySelectorAll(".trace-thought") || []) {
+    if (row.traceDone) continue;
+    row.traceDone = true;
+    row.dataset.traceState = "completed";
+    const state = row.querySelector(".trace-thought-state");
+    if (state) state.textContent = " · completed";
+  }
+  view.traceThoughtOpen = false;
+  view.traceThoughtRow = null;
+}
 
 function traceTool(tool) {
   tool.box.dataset.traceKind = "tool";
@@ -986,16 +1017,31 @@ function traceUpdate(box) {
     const end = Math.max(...rows.map((row) => row.ended_at_ms));
     elapsed = ` · ${duration((end - start) / 1000)} elapsed`;
   }
-  card.firstChild.textContent = `Thinking ${thoughts}${observed ? " observed" : ""} · Tools ${tools}`
-    + (failed ? ` · ${failed} failed` : "") + (stopped ? ` · ${stopped} stopped` : "") + elapsed;
-  card.firstChild.title = [observed ? "Thinking counts observed fragments; providers may split or omit them." : "",
+  const summary = card.firstChild;
+  summary.textContent = "";
+  if (box.classList.contains("live")) {
+    const dot = el("span", "trace-live-dot");
+    dot.setAttribute("aria-hidden", "true");
+    summary.append(dot);
+    // An accessible name keeps the running state out of summary.textContent.
+    const label = el("span", "trace-live-label");
+    label.setAttribute("role", "img");
+    label.setAttribute("aria-label", "Running");
+    label.setAttribute("style", "position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0");
+    summary.append(label);
+  }
+  summary.append(el("span", "trace-counts", `Thinking ${thoughts}${observed ? " observed" : ""} · Tools ${tools}`));
+  if (failed) summary.append(el("span", "trace-failed", ` · ${failed} failed`));
+  if (stopped) summary.append(el("span", "trace-stopped", ` · ${stopped} stopped`));
+  if (elapsed) summary.append(el("span", "trace-elapsed", elapsed));
+  summary.title = [observed ? "Thinking counts observed fragments; providers may split or omit them." : "",
     elapsed ? "Elapsed is the span of recorded server wall-clock timestamps; clock changes can affect it." : ""].filter(Boolean).join(" ");
 }
 
 function endGroup() {
   const box = view.group;
-  view.group = null;
   traceEndThought();
+  view.group = null;
   if (!box) return;
   box.classList.remove("live");
   traceUpdate(box);
@@ -1024,6 +1070,7 @@ function liveLabel() {
 
 function addTool(name, args) {
   const box = step("tool", "running");
+  box.dataset.traceState = "running";
   const run = box.parentNode;
   if (!run.classList.contains("cmds")) {
     run.classList.add("cmds");
@@ -1044,6 +1091,7 @@ function addTool(name, args) {
   }
   else cmd.textContent = `${name} ${JSON.stringify(args)}`;
   const status = el("span", "status", "running");
+  status.dataset.traceStateLabel = "true";
   const traceView = el("span", "trace-view");
   traceView.append(el("span", "trace-view-collapsed", "Details"), el("span", "trace-view-expanded", "Hide"));
   summary.append(toolIcon, cmd, status, traceView);
@@ -1086,8 +1134,18 @@ function endTool(tool, data) {
   const failed = state ? state === "failed" : data.ok === false && !stopped && data.done !== false
     && data.status !== "no result" && data.status !== "not run";
   tool.box.classList.toggle("failed", failed);
-  const detail = state && state !== "running" && data.status === "not run" ? "" : String(data.status || "");
-  const label = state && detail && detail !== state ? `${state} · ${detail}` : state || detail;
+  const legacySuccess = !state && !stopped && !failed && data.done !== false
+    && tool.name === "bash" && data.ok !== false && data.status === "exit 0";
+  tool.box.dataset.traceState = state || (stopped ? "cancelled" : failed ? "failed"
+    : data.done === false ? "running" : legacySuccess ? "success" : "unknown");
+  const displayState = state || (data.done === false ? "running" : legacySuccess ? "success"
+    : !stopped && !failed ? "unknown" : null);
+  const detail = (state && state !== "running" && data.status === "not run")
+    || (!state && data.done === false && (data.status === "no result" || data.status === "not run"))
+    || (displayState === "success" && data.status === "exit 0") ? "" : String(data.status || "");
+  const label = displayState && detail && detail !== displayState ? `${displayState} · ${detail}` : displayState || detail;
+  // Only a generated state prefix is UI chrome; other legacy status strings are tool-provided data.
+  tool.status.dataset.traceStateLabel = displayState ? "true" : "false";
   tool.status.textContent = label + (tool.durationMs != null ? ` · ${duration(tool.durationMs / 1000)}` : "");
   if (data.output != null && String(data.output)) {
     // A history snapshot becomes the base for any subsequent live deltas.
@@ -1196,7 +1254,9 @@ function rollbackCall() {
       group.remove();
     }
   }
-  traceEndThought();
+  // Removed call nodes must not cause retained rows to be completed on rollback.
+  view.traceThoughtOpen = false;
+  view.traceThoughtRow = null;
   view.traceWhitespace = "";
   view.callNodes = new Set();
   if (view.text) view.text.node.remove();
@@ -2318,10 +2378,10 @@ function withLinks(node, text) {
   return node;
 }
 
-function replay(history, busy, root) {
+function replay(history, busy, root, usageIds = []) {
   Object.assign(view, { replayRoot: root, replaying: true, replayBusy: busy, retry: null, callNodes: new Set(), text: null,
     tool: null, group: null, traceThoughtOpen: false, traceThoughtRow: null, traceThoughtIds: new Map(), traceToolIds: new Map(), traceActiveTools: new Set(), traceOutputSeqs: new Set(), traceWhitespace: "", editing: null, workDescription: "", paced: new Set(), userMessages: new Set(),
-    sent: [], asked: null, clock: 0, usageIds: new Set() });
+    sent: [], asked: null, clock: 0, usageIds: new Set(usageIds) });
   try {
     for (const ev of history) show(ev);
     closeBlocks();
@@ -2378,10 +2438,13 @@ function olderFragment(history) {
   const fragment = document.createDocumentFragment(), live = { ...view };
   try {
     view.state = view.sentPics = null;
-    replay(history, false, fragment);
+    // Seed a separate set before replay so an overlapping page cannot duplicate live usage rows.
+    replay(history, false, fragment, live.usageIds || []);
     fragment.querySelectorAll(".again").forEach((b) => b.remove());
     live.sent = view.sent.concat(live.sent);
     for (const key of view.userMessages) live.userMessages.add(key);
+    live.usageIds ||= new Set();
+    for (const id of view.usageIds) live.usageIds.add(id);
   } finally {
     Object.assign(view, live);
   }
@@ -4161,6 +4224,8 @@ function drawOpening(data) {
       traceThought({ thought_id: thought.thought_id, started_at_ms: thought.started_at_ms,
         ended_at_ms: thought.ended_at_ms, thought_done: thought.thought_done, snapshot: true });
     }
+    // An idle snapshot cannot leave newly restored thoughts or their group live.
+    if (!atWork(data.state)) endGroup();
   }
   if (data.said) {                                    // the reply being written: what there is of it is simply there
     show({ type: "text", delta: data.said });

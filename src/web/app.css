@@ -284,11 +284,18 @@ main { position: relative; display: flex; flex-direction: column; min-width: 0; 
         container-type: inline-size; }
 .head-context { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 0 1 auto; max-width: 100%; }
 .title-capsule { display: flex; align-items: center; min-width: 0; max-width: 100%; width: fit-content; gap: 6px;
-                 border: 1px solid var(--hair); border-radius: 999px; padding: 2px 8px; }
-.title-capsule #title { margin-left: 0; }
-#session-elapsed { flex: none; color: var(--muted); font-size: 11px; white-space: nowrap; }
-.turn-usage { color: var(--muted); font-size: 11px; line-height: 1.5; margin: 4px 0 10px;
-              display: flex; flex-wrap: wrap; gap: 3px 10px; overflow-wrap: anywhere; }
+                 border: 1px solid transparent; border-radius: 999px; padding: 2px 8px; }
+.title-capsule:has(#session-elapsed:not([hidden]):not(:empty)) { border-color: var(--hair); }
+.title-capsule:has(#title[contenteditable="true"]):focus-within {
+  border-color: transparent; outline: 2px solid var(--muted); outline-offset: 1px;
+}
+.title-capsule #title { margin-left: 0; flex: 1 1 auto; }
+#session-elapsed { flex: 0 1 auto; min-width: 0; max-width: 38%; overflow: hidden; text-overflow: ellipsis;
+                   color: var(--muted); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.turn-usage { color: var(--muted); font-size: 11px; line-height: 1.5; margin: 2px 0 10px;
+              display: flex; flex-wrap: wrap; gap: 3px 10px; overflow-wrap: anywhere;
+              font-variant-numeric: tabular-nums; }
+.usage-partial { align-self: center; padding: 0 5px; border-radius: 4px; background: var(--fill); color: var(--muted); }
 
 #crumb { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden;
          text-overflow: ellipsis; }
@@ -296,7 +303,7 @@ main { position: relative; display: flex; flex-direction: column; min-width: 0; 
 #head h1 { font-size: 14px; font-weight: 500; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
            cursor: text; border-radius: 6px; padding: 2px 6px; margin-left: -6px; min-width: 0; flex: 0 1 auto; }
 #head h1:hover { background: var(--hover); }
-#head h1[contenteditable="true"] { outline: 1.5px solid var(--muted); background: var(--raised); text-overflow: clip; }
+#head h1[contenteditable="true"] { outline: none; background: var(--raised); text-overflow: clip; }
 #head h1.archived::after { content: "archived"; margin-left: 8px; font-size: 11.5px; font-weight: 400;
                            color: var(--faint); border: 1px solid var(--hair); border-radius: 5px; padding: 0 5px; }
 .head-tools { margin-left: auto; display: flex; align-items: center; gap: 4px; flex: none; }
@@ -559,6 +566,12 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 }
 .trace-card > summary::-webkit-details-marker { display: none; }
 .trace-card > summary > * { min-width: 0; }
+.trace-live-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--violet);
+                  animation: pulse 1.2s ease-in-out infinite; }
+.trace-counts { color: var(--ink); }
+.trace-failed { color: var(--red); }
+.trace-stopped { color: var(--amber); }
+.trace-elapsed { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
 .trace-card > summary::after {
   content: "›"; flex: none; margin-left: auto; color: var(--muted); transition: transform .12s;
 }
@@ -567,17 +580,31 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 .trace-card > summary:focus-visible, .trace-card .step > summary:focus-visible,
 .trace-card .trace-view:focus-visible { outline: 2px solid var(--violet); outline-offset: -2px; border-radius: 6px; }
 .trace-body { min-width: 0; max-width: 100%; padding: 4px 14px 12px; border-top: 1px solid var(--trace-border); }
-.trace-thought { display: flex; gap: 8px; min-width: 0; max-width: 100%; padding: 8px 0; color: var(--soft);
-                 font-size: 13px; overflow-wrap: anywhere; }
+.trace-thought { display: flex; align-items: center; flex-wrap: wrap; gap: 0 4px; min-width: 0; max-width: 100%;
+                 padding: 8px 0; color: var(--soft); font-size: 13px; overflow-wrap: anywhere; }
+.trace-thought-icon { flex: none; width: 16px; height: 16px; margin-right: 4px; color: var(--violet); }
+.trace-thought-label { font-weight: 500; }
+.trace-thought-state, .trace-thought-duration { color: var(--muted); font-size: 12px; }
+.trace-thought-duration { font-variant-numeric: tabular-nums; }
+.trace-thought:is([data-trace-done="true"], [data-trace-state="completed"]) .trace-thought-icon { color: var(--muted); }
 .trace-thought pre { max-width: 100%; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .trace-thought img { max-width: 100%; height: auto; }
 .trace-card .work { margin: 0; }
 .trace-card .step { min-width: 0; max-width: 100%; padding-left: 0; }
 .trace-card .step::before, .trace-card .work.cmds > .step::after { display: none; }
 .trace-card .step > summary { min-height: 44px; align-items: center; }
-.trace-card .step .status { max-width: 40%; white-space: normal; overflow-wrap: anywhere; color: var(--soft); }
-.trace-card .step.failed .status { color: var(--red); }
-.trace-card .step.running .status { color: var(--pink); }
+.trace-card .step .status { min-width: 0; max-width: 40%; white-space: normal; overflow-wrap: anywhere; color: var(--soft); }
+.trace-card .step.failed:not([data-trace-state]) .status { color: var(--red); }
+.trace-card .step.running:not([data-trace-state]) .status { color: var(--pink); }
+/* Only generated tool states receive semantic colors; retain legacy styling for other steps. */
+.step[data-trace-state] > summary > .status { min-width: 0; max-width: 40%; white-space: normal; overflow-wrap: anywhere; }
+.step[data-trace-state] > summary > .status::before { content: ""; display: inline-block; width: 6px; height: 6px;
+  margin-right: 5px; border-radius: 50%; background: currentColor; vertical-align: 1px; }
+.step[data-trace-state="running"] > summary > .status { color: var(--violet); }
+.step[data-trace-state="success"] > summary > .status { color: var(--ok); }
+.step[data-trace-state="failed"] > summary > .status { color: var(--red); }
+.step:is([data-trace-state="cancelled"], [data-trace-state="timed_out"]) > summary > .status { color: var(--amber); }
+.step[data-trace-state="unknown"] > summary > .status { color: var(--muted); }
 .trace-card .step pre { max-width: 100%; background: var(--trace-codebg); border-color: var(--trace-border); }
 .trace-card .step.failed::before { border-color: var(--red); background: var(--red); }
 .trace-card .step.failed .cmd, .trace-card .step.failed .trace-icon { color: var(--red); }
@@ -591,13 +618,13 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 .step[open] .trace-view::before { content: "⌄ "; }
 .step:not([open]) .trace-view::before { content: "› "; }
 @media (max-width: 480px) {
-  .trace-card > summary { padding-inline: 10px; }
+  .trace-card > summary { flex-wrap: wrap; gap: 4px 6px; padding-inline: 10px; }
   .trace-body { padding-inline: 10px; }
   .trace-card .step > summary { gap: 6px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .trace-card > summary::after { transition: none; }
-  .trace-card .step.running::before { animation: none; }
+  .trace-live-dot, .trace-card .step.running::before { animation: none; }
 }
 
 /* where the model edited its own context: a rule across the conversation, with the logo's colours at its ends.

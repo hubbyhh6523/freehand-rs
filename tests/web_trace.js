@@ -358,3 +358,123 @@ test("empty cancellation preserves output and suppresses misleading not-run deta
   assert.equal(running.status.textContent, "running · not run");
   assert.equal(running.output.textContent, "");
 });
+
+test("structured summary tracks live, semantic counts, elapsed and repeated updates", () => {
+  const app = setup();
+  app.traceThought({ thought_id: "one", delta: "PRIVATE_SUMMARY", started_at_ms: 1000, ended_at_ms: 2000, thought_done: true });
+  const failed = addTracedTool(app, "exit 17");
+  app.endTool(failed, { tool_state: "failed", status: "exit 17", started_at_ms: 2000, ended_at_ms: 3000 });
+  const stopped = addTracedTool(app, "sleep 1");
+  app.endTool(stopped, { tool_state: "timed_out", status: "exit 124", started_at_ms: 3000, ended_at_ms: 5000 });
+  const work = app.view.group, card = cards(app.log)[0], header = card.firstChild;
+  assert.equal(header.querySelectorAll(".trace-live-dot").length, 1);
+  const liveLabel = header.querySelector(".trace-live-label");
+  assert.ok(liveLabel, "live summary has an accessible running state");
+  assert.equal(liveLabel.getAttribute("aria-label"), "Running");
+  assert.match(header.querySelector(".trace-counts").textContent, /Thinking 1.*Tools 2/);
+  assert.match(header.querySelector(".trace-failed").textContent, /1 failed/);
+  assert.match(header.querySelector(".trace-stopped").textContent, /1 stopped/);
+  assert.equal(header.querySelector(".trace-elapsed"), null);
+  for (let i = 0; i < 3; i++) app.traceUpdate(work);
+  assert.equal(cards(app.log)[0], card);
+  assert.equal(header.querySelectorAll(".trace-counts").length, 1);
+  assert.equal(header.querySelectorAll(".trace-failed").length, 1);
+  assert.equal(header.querySelectorAll(".trace-stopped").length, 1);
+  app.endGroup();
+  assert.equal(header.querySelector(".trace-live-dot"), null);
+  assert.equal(header.querySelector(".trace-live-label"), null, "ended summary has no running state");
+  assert.match(header.querySelector(".trace-elapsed").textContent, /4s/);
+  assert.doesNotMatch(snapshot(app.log), /PRIVATE_SUMMARY/);
+});
+
+test("thought chrome handles dynamic completion, zero and invalid durations without leaking bodies", () => {
+  const app = setup();
+  app.traceThought({ thought_id: "dynamic", delta: "SECRET_FIRST", started_at_ms: 1000 });
+  const row = thoughts(app.log)[0];
+  assert.ok(row.querySelector(".trace-thought-icon"));
+  assert.equal(row.querySelector(".trace-thought-label").textContent, "Thinking");
+  assert.match(row.querySelector(".trace-thought-state").textContent, /running/);
+  assert.equal(row.querySelector(".trace-thought-duration"), null);
+  app.traceThought({ thought_id: "dynamic", delta: "SECRET_SECOND", ended_at_ms: 3500, thought_done: true });
+  assert.equal(thoughts(app.log)[0], row);
+  assert.match(row.querySelector(".trace-thought-state").textContent, /completed/);
+  assert.match(row.querySelector(".trace-thought-duration").textContent, /3s/);
+  assert.match(row.querySelector(".trace-thought-duration").title, /wall-clock/);
+  app.traceThought({ thought_id: "dynamic", delta: "SECRET_THIRD", ended_at_ms: 4000, thought_done: true });
+  assert.equal(row.querySelectorAll(".trace-thought-duration").length, 1);
+  assert.match(row.querySelector(".trace-thought-duration").textContent, /3s/);
+  app.traceThought({ thought_id: "zero", delta: "SECRET_ZERO", started_at_ms: 0, ended_at_ms: 0, thought_done: true });
+  assert.match(thoughts(app.log)[1].querySelector(".trace-thought-duration").textContent, /0s/);
+  for (const [id, start, end] of [["reverse", 20, 10], ["negative", -1, 10], ["nan", NaN, 10], ["string", "0", 10], ["missing", 0, undefined]]) {
+    app.traceThought({ thought_id: id, delta: "SECRET_INVALID", started_at_ms: start, ended_at_ms: end, thought_done: true });
+    assert.equal(thoughts(app.log).at(-1).querySelector(".trace-thought-duration"), null, id);
+  }
+  assert.doesNotMatch(snapshot(app.log), /SECRET_/);
+});
+
+test("tool trace states expose status and retain meaningful exit detail", () => {
+  const app = setup();
+  for (const [state, status, expected] of [
+    ["running", "", /running/], ["success", "exit 0", /^success · 1s$/],
+    ["success", "exit 2", /success · exit 2/], ["failed", "exit 17", /failed · exit 17/],
+    ["cancelled", "exit 130", /cancelled · exit 130/], ["timed_out", "exit 124", /timed_out · exit 124/],
+    ["unknown", "no result", /unknown · no result/],
+  ]) {
+    const tool = addTracedTool(app);
+    assert.equal(tool.box.dataset.traceState, "running");
+    app.endTool(tool, { tool_state: state, status, duration_ms: 1000 });
+    assert.equal(tool.box.dataset.traceState, state);
+    assert.match(tool.status.textContent, expected, state);
+  }
+});
+
+test("closing a reasoning segment completes every unfinished identified and legacy thought", () => {
+  const app = setup();
+  app.traceThought({ delta: "private legacy" });
+  app.traceThought({ thought_id: "first", delta: "private first" });
+  app.traceThought({ thought_id: "second", delta: "private second" });
+  const rows = thoughts(app.log);
+  assert.equal(rows.length, 3);
+  for (const row of rows) assert.equal(row.dataset.traceState, "running");
+  app.traceEndThought();
+  for (const row of rows) {
+    assert.equal(row.dataset.traceState, "completed");
+    assert.match(row.querySelector(".trace-thought-state").textContent, /completed/);
+    assert.doesNotMatch(row.textContent, /running|private/);
+  }
+  app.traceThought({ thought_id: "last", delta: "private last" });
+  const last = thoughts(app.log).at(-1);
+  assert.equal(last.dataset.traceState, "running");
+  app.endGroup();
+  assert.equal(last.dataset.traceState, "completed");
+  assert.doesNotMatch(last.textContent, /running|private/);
+});
+
+test("legacy success is inferred only for a confirmed bash exit zero", () => {
+  const app = setup();
+  for (const [name, status, expected] of [
+    ["read_file", "done", "unknown"],
+    ["read_file", "exit 0", "unknown"],
+    ["bash", "done", "unknown"],
+    ["bash", "exit 0", "success"],
+  ]) {
+    const tool = app.addTool(name, name === "bash" ? { command: "true" } : { path: "file.txt" });
+    app.traceTool(tool);
+    app.endTool(tool, { ok: true, status });
+    assert.equal(tool.box.dataset.traceState, expected, `${name}: ${status}`);
+    assert.equal(tool.box.classList.contains("failed"), false);
+    if (expected === "unknown") assert.doesNotMatch(tool.status.textContent, /success/);
+    else assert.match(tool.status.textContent, /^success/);
+  }
+});
+
+test("unfinished legacy history reports running without a misleading no-result status", () => {
+  const app = setup();
+  for (const status of ["no result", "not run", "fetching"]) {
+    const tool = app.addTool("read_file", { path: "file.txt" });
+    app.endTool(tool, { done: false, status });
+    assert.equal(tool.box.dataset.traceState, "running");
+    assert.equal(tool.status.textContent, status === "fetching" ? "running · fetching" : "running");
+    assert.equal(tool.status.dataset.traceStateLabel, "true");
+  }
+});
