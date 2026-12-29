@@ -1137,7 +1137,7 @@ def compare_layers(rust):
     """Hard boundaries for extracted services; baselines cannot waive these rules."""
     fails = []
     catalog_dependencies = {"connections", "present", "session"}
-    config_rules_dependencies = {"compaction", "judge", "memory", "providers", "repo_ops"}
+    config_rules_dependencies = {"repo_ops"}
     forbidden = {
         ("connections", "workbench"),
         ("control", "workbench"),
@@ -1169,7 +1169,7 @@ def compare_layers(rust):
         if source == "config_rules" and target not in config_rules_dependencies:
             fails.append(
                 f"FAIL layers: config_rules -> {target} crosses its rule boundary; "
-                "only compaction, judge, memory, providers and repo_ops are allowed"
+                "only repo_ops is allowed"
             )
         if source in GUARDED_MODULES and target == "wildcard_root_import":
             fails.append(

@@ -36,72 +36,10 @@ pub fn defaults() -> Map<String, Value> {
     map
 }
 
-const BUDGET_KEYS: [&str; 3] = ["threshold_tokens", "reserve_tokens", "keep_recent_tokens"];
-const MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
-
-fn budgets(obj: &Map<String, Value>) -> Result<(), String> {
-    for key in BUDGET_KEYS {
-        let Some(n) = obj.get(key) else { continue };
-        if key == "threshold_tokens" && n.is_null() {
-            continue;
-        }
-        // Python `type(n) is int`: bool is excluded (serde keeps bool distinct from number),
-        // and floats such as 1.0 are excluded because they are not i64/u64.
-        let in_range = match n.as_u64() {
-            Some(v) => v <= MAX_SAFE_INTEGER && (key != "threshold_tokens" || v >= 1),
-            None => false,
-        };
-        if !in_range {
-            let label = if key == "threshold_tokens" {
-                "positive"
-            } else {
-                "non-negative"
-            };
-            return Err(format!("compaction.{key} must be a {label} safe integer"));
-        }
-    }
-    Ok(())
-}
-
 /// Python `validate`: `None` (and JSON null, which Python reads as `None`) means no settings.
+/// Validate a user-supplied `compaction` value through the shared rules layer.
 pub fn validate(value: Option<&Value>) -> Result<Map<String, Value>, String> {
-    let Some(value) = value.filter(|v| !v.is_null()) else {
-        return Ok(Map::new());
-    };
-    let Some(obj) = value.as_object() else {
-        return Err("compaction must be a JSON object".into());
-    };
-    let allowed = ["enabled", "model_overrides"];
-    if obj
-        .keys()
-        .any(|k| !allowed.contains(&k.as_str()) && !BUDGET_KEYS.contains(&k.as_str()))
-    {
-        return Err("unknown compaction setting".into());
-    }
-    if let Some(enabled) = obj.get("enabled") {
-        if !enabled.is_boolean() {
-            return Err("compaction.enabled must be true or false".into());
-        }
-    }
-    budgets(obj)?;
-    if let Some(overrides) = obj.get("model_overrides") {
-        let Some(overrides) = overrides.as_object() else {
-            return Err("compaction.model_overrides must be an object".into());
-        };
-        for (key, entry) in overrides {
-            // JSON object keys are always strings, so Python's isinstance(key, str) is given.
-            let Some(entry) = entry.as_object().filter(|_| key.contains('/')) else {
-                return Err(
-                    "compaction.model_overrides uses provider/model keys and object values".into(),
-                );
-            };
-            if entry.keys().any(|k| !BUDGET_KEYS.contains(&k.as_str())) {
-                return Err("model compaction overrides only accept token budgets".into());
-            }
-            budgets(entry)?;
-        }
-    }
-    Ok(obj.clone())
+    crate::config_rules::validate_compaction(value)
 }
 
 pub fn settings(cfg: &Map<String, Value>) -> Result<Map<String, Value>, String> {

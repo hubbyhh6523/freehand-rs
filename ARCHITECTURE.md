@@ -24,12 +24,12 @@
 - `app.js` 的全局 `view` 仍同时保存页面数据、请求状态与 DOM 引用；
   加载代次、流句柄和首事件等待已交给 `session-lifecycle.js`，但未拆出全局 store。
 
-当前静态提取为 **244 条模块依赖边、9 对双向依赖**。本轮新增 `config_rules` 模块（承接原 `workbench.rs` 的
-`endpoint`/`validate_advanced`），新增 `connections/workbench → config_rules`、`connections → repo_ops`
-以及 `config_rules → compaction/judge/memory/providers/repo_ops` 共 8 条边，同时删除
-`connections → workbench` 和 `workbench → compaction/judge/memory/providers` 共 5 条边；
-`connections ↔ workbench` 双向依赖消除（10 对 → 9 对），公开面从 1727+558 降到 1725+558
-（`workbench.rs` 公开项 22 → 20，`config_rules.rs` 为 crate 内可见 0/0）。
+当前静态提取为 **244 条模块依赖边、9 对双向依赖**。在 `30e3841` 抽出 `config_rules` 后，
+本轮将 provider 标识常量和 `compaction`/`judge`/`memory` 的纯 JSON 校验实现下沉到规则层，保留三个旧模块的
+同签名兼容门面。依赖边从 `config_rules → compaction/judge/memory/providers` 改为
+`compaction/judge/memory/providers → config_rules`，并保留 `config_rules → repo_ops`；总边数仍为 244，
+这是边方向替换而非债务增长。`config_rules` 已退出原 15 模块强连通分量；公开面为 `1726+558`
+（4 个 provider 常量保持公开，`providers::*` 重导出路径不变）。
 上一轮模型目录新增 4 条边；本轮 `repo_ops` 承接原 `workbench` 的仓库/命令/路径能力，
 新增 `control/gitflow/workbench/server → repo_ops`、`repo_ops → osutil` 以及
 `workbench/server → workbench_host → control`，同时删除 `control → workbench`、
@@ -40,24 +40,23 @@
 
 ```text
 workbench ──→ connections ──┐
-    │                       ├→ config_rules → compaction / judge / memory / providers / repo_ops
+    │                       ├→ config_rules → repo_ops（WorkbenchError / require / require_status）
     └───────────────────────┘
-connections ────────────────→ repo_ops（WorkbenchError / require / require_status）
+compaction / judge / memory / providers ──→ config_rules（兼容门面/常量重导出）
 ```
 
 `connections.rs` 原本仅为了复用 `WorkbenchError`/`require`/`require_status` 与 `endpoint`/`validate_advanced`
 而反向依赖整个 `workbench.rs`。现在：
 
-- `src/config_rules.rs` 承接纯校验规则 `pub(crate) fn endpoint(&Value) -> repo_ops::Result<String>`
-  与 `pub(crate) fn validate_advanced(&Map<String, Value>) -> repo_ops::Result<()>`。
-  输入为借用的 JSON 值，输出为规范化后的端点字符串或 `WorkbenchError`；不做 I/O、不读写全局状态。
-- `connections.rs` 改从 `repo_ops` 导入 `WorkbenchError`/`require`/`require_status`
-  （保留 `pub use crate::repo_ops::WorkbenchError`），并从 `config_rules` 调用 `endpoint`/`validate_advanced`。
-- `workbench.rs` 通过 `config_rules` 调用上述两函数，同时移除不再直接使用的
-  `compaction`/`judge`/`memory`/`providers` 依赖及内部校验辅助函数。
-- `scripts/check_boundaries.py` 硬性禁止 `connections → workbench`，限制 `config_rules`
-  仅可依赖 `compaction/judge/memory/providers/repo_ops`（含 `super::` 与根通配导入检查），
-  并禁止 `repo_ops → connections`。
+- `src/config_rules.rs` 是纯规则层，提供 `endpoint`、`validate_advanced`、`validate_compaction`、
+  `validate_judge`、`validate_memory` 和四个 provider 标识常量。它只依赖 `repo_ops`，不做 I/O、不读写全局状态；
+  三个子校验保留原输入容错、错误文案、校验顺序和 `Map<String, Value>` 返回形状。
+- `compaction.rs`、`judge.rs`、`memory.rs` 保留原来的 `pub fn validate(...)` 签名，内部仅转调 `config_rules`；
+  `judge` 的 `validate_backend` 也保留兼容门面，运行时 `Mode`、`BackendKind` 等业务类型仍归 `judge` 所有。
+- `providers.rs` 通过 `pub use crate::config_rules::{ANTHROPIC, CHAT, COPILOT, RESPONSES}` 保持原有常量路径和字符串值不变，
+  常量单一真源位于 `config_rules`。
+- `connections.rs` 和 `workbench.rs` 继续从 `config_rules` 调用端点/高级配置规则；
+  `scripts/check_boundaries.py` 将 `config_rules` 依赖硬收紧为仅 `repo_ops`，并继续禁止 `connections → workbench`、`repo_ops → connections`。
 
 ## 3. 工作台状态：规则与存储适配分离
 
@@ -148,14 +147,14 @@ cargo test --test pty
 ```
 
 - 现有依赖基线继续约束模块、公开面、静态状态、路由和 SSE。
-  本轮审核迁移了 `repo_ops`/`workbench_host` 两个模块、8 条新增边、3 条删除边，
-  以及 `repo_ops.rs`/`workbench_host.rs`/`workbench.rs` 的公开面计数；未更新路由或 SSE 快照。
+  此前里程碑迁移了 `repo_ops`/`workbench_host` 两个模块、8 条新增边、3 条删除边，
+  以及 `repo_ops.rs`/`workbench_host.rs`/`workbench.rs` 的公开面计数；P1-2 只替换规则模块边方向，未更新路由或 SSE 快照。
   `repo_ops` 的 24 个公开项、3 个公开字段和 `workbench_host` 的 0/0 来自搬家与端口暴露，
   `workbench.rs` 公开面从 46 项/4 字段降到 22 项/1 字段；总公开项与字段数不变。
 - 新增硬约束：`server → ui` 禁止；`model_catalog` 只允许依赖
   `connections/present/session`；禁止重新引入 `control → workbench`、
   `gitflow → workbench`、`workbench → server`；`repo_ops` 不得依赖
-  `server/workbench/control/gitflow`；`workbench_host` 不得依赖 `server/workbench`；禁止重新引入 `connections → workbench`、`repo_ops → connections`，`config_rules` 只允许依赖 `compaction/judge/memory/providers/repo_ops`。
+  `server/workbench/control/gitflow`；`workbench_host` 不得依赖 `server/workbench`；禁止重新引入 `connections → workbench`、`repo_ops → connections`，`config_rules` 只允许依赖 `repo_ops`；`compaction/judge/memory/providers` 只能通过兼容门面或重导出反向指向 `config_rules`。
   这些规则不因修改基线而豁免。
 - 草稿测试检查固定导出面、无 I/O 依赖、脚本顺序、输入不变性、合并/删除/裁剪、
   附件原地变化、多标签合并及适配层存储失败行为。
@@ -163,25 +162,18 @@ cargo test --test pty
 
 ### 本轮验证与限制
 
-本轮新增 `repo_ops` 刻画测试 6 项、工作台宿主端口测试 2 项、网页生命周期测试 10 项均通过；
-`web_draft_rules.js` 26 项、分层守卫测试 5 项、PTY 2 项、三项桌面兼容检查均通过。
-完整 Rust 单元测试结果为 753 通过、4 失败，四项与已知基线同名同因：
+P1-2 将三个纯 JSON 校验实现和 provider 标识常量下沉到 `config_rules`，旧模块保留兼容门面。
+本轮验证结果：`cargo test -j 2` 为 **836 passed / 0 failed**；`cargo test -j 2 --test pty` 为
+**2 passed / 0 failed**；`cargo fmt --check`、`cargo clippy -j 2 --all-targets -- -D warnings`、
+`python3 scripts/test_layers.py`（**9/9**）和 `python3 scripts/check_boundaries.py` 均通过。
+独立 Tarjan 分析确认 `config_rules` 仅可达 `repo_ops → osutil`，不属于任何大于 1 的强连通分量。
 
-- `inputs::tests::run_shell_returns_code_and_merged_output`
-- `acp::tests::cancel_running_command_and_continue`
-- `server::tests::auth_host_origin_and_content_type`
-- `server::tests::workbench_files_git_and_state`（环境缺少 Git 作者身份）
-
-这些不是本轮修复范围，不能把全量回归表述为通过。
-`cargo fmt --check` 与 `cargo clippy --all-targets -- -D warnings` 均通过。
-100k items 大 fixture 的重建 before/after 交错 A/B：冷 p50 +2.3%、暖 p50 +0.9%、
-峰值 RSS +0.04%，同路径黄金输出完全一致；小 fixture 冷/暖也在阈值内。
 Node/VM 测试不替代真实浏览器端到端测试；会话快速切换、SSE 首事件前离开、发送失败后导航、
-双标签页交互仍为人工未验证项。详细记录见 `VALIDATION-OPTIMIZATION.md`。
+双标签页交互仍为人工未验证项。已部署本地或 cloud 服务的真实运行态回归：【待确认】（本轮未重启服务）。
 
 ## 6. 其他已固定的边界
 
-### 4.1 `repo_ops`：仓库、命令与路径基础能力
+### 6.1 `repo_ops`：仓库、命令与路径基础能力
 
 `workbench.rs` 曾同时承担工作台业务与底层 Git/进程执行，导致 `control`、`gitflow`
 为了一个路径或执行函数而依赖整个工作台。现在这些能力搬到顶层模块 `repo_ops.rs`：
@@ -200,7 +192,7 @@ control / gitflow / workbench / server → repo_ops → osutil
 - `in_related_worktree` 仍要求完整 `--porcelain -z` 输出、真实子路径以及
   top-level/common-dir 身份校验；失效登记、bare/prunable、替换目录和符号链接均拒绝。
 
-### 4.2 Agent 拥有 deferred 物化
+### 6.2 Agent 拥有 deferred 物化
 
 `session::defer_transcript` / `session::ensure_items` 不再接受 `&mut Agent` 写入其字段。
 `Agent` 内部提供 `defer_transcript(raw: Option<&[u8]>)` 与
@@ -211,7 +203,7 @@ control / gitflow / workbench / server → repo_ops → osutil
 - `count=None` 不当作空会话；legacy `(len, mtime)` 快路径和 handoff 重读镜像规则不变。
 - 不合并 `agent::transcript_items(raw)`（严格）与 `session::transcript_items(dir)`（宽松）。
 
-### 4.3 工作台宿主端口 `workbench_host`
+### 6.3 工作台宿主端口 `workbench_host`
 
 工作台不再依赖具体 `server::Hub`，只依赖窄接口 `WorkbenchHost`：
 
@@ -228,7 +220,7 @@ server 内 impl WorkbenchHost for Hub
   其他委托使用 `Hub::...` 显式固有方法，避免 trait 递归。
 - 未 attach 或宿主失效仍保持原契约（panic），不静默返回默认值。
 
-### 4.4 网页加载生命周期 `session-lifecycle.js`
+### 6.4 网页加载生命周期 `session-lifecycle.js`
 
 `app.js` 原来把 `sessionLoad/sessionReady/view.stream` 混在全局页面状态中。现在
 `src/web/session-lifecycle.js` 只管理：

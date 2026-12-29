@@ -124,14 +124,10 @@ class LayerTests(unittest.TestCase):
             ["connections", "config_rules"],
             ["connections", "repo_ops"],
             ["workbench", "config_rules"],
-            ["config_rules", "compaction"],
-            ["config_rules", "judge"],
-            ["config_rules", "memory"],
-            ["config_rules", "providers"],
             ["config_rules", "repo_ops"],
         ]
         self.assertEqual(compare_layers({"edges": allowed}), [])
-        for target in ["workbench", "connections", "server", "ui", "cli", "control", "session", "new_module"]:
+        for target in ["workbench", "connections", "server", "ui", "cli", "control", "session", "compaction", "judge", "memory", "providers", "new_module"]:
             with self.subTest(target=target):
                 self.assertEqual(
                     len(compare_layers({"edges": [["config_rules", target]]})), 1

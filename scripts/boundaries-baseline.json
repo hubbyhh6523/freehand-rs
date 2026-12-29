@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/check_boundaries.py --update",
-  "head_at_generation": "9c0a17d",
+  "head_at_generation": "c698142",
   "modules": {
     "count": 60,
     "names": [
@@ -288,26 +288,14 @@
       ],
       [
         "compaction",
+        "config_rules"
+      ],
+      [
+        "compaction",
         "osutil"
       ],
       [
         "compaction",
-        "providers"
-      ],
-      [
-        "config_rules",
-        "compaction"
-      ],
-      [
-        "config_rules",
-        "judge"
-      ],
-      [
-        "config_rules",
-        "memory"
-      ],
-      [
-        "config_rules",
         "providers"
       ],
       [
@@ -528,6 +516,10 @@
       ],
       [
         "judge",
+        "config_rules"
+      ],
+      [
+        "judge",
         "fold"
       ],
       [
@@ -580,6 +572,10 @@
       ],
       [
         "memory",
+        "config_rules"
+      ],
+      [
+        "memory",
         "osutil"
       ],
       [
@@ -617,6 +613,10 @@
       [
         "providers",
         "calltrace"
+      ],
+      [
+        "providers",
+        "config_rules"
       ],
       [
         "providers",
@@ -1087,9 +1087,9 @@
     ]
   },
   "pub": {
-    "item_count": 1725,
+    "item_count": 1726,
     "field_count": 558,
-    "crate_count": 84,
+    "crate_count": 88,
     "by_file": {
       "acp.rs": {
         "item": 13,
@@ -1128,7 +1128,7 @@
         "field": 5
       },
       "config_rules.rs": {
-        "item": 0,
+        "item": 4,
         "field": 0
       },
       "connections.rs": {
@@ -1240,7 +1240,7 @@
         "field": 1
       },
       "providers.rs": {
-        "item": 162,
+        "item": 159,
         "field": 17
       },
       "repo_ops.rs": {

@@ -10,9 +10,9 @@
 
 | 编号 | 级别 | 类别 | 问题摘要 |
 | --- | --- | --- | --- |
-| **P1-1** | **高 (P1)** | 测试正确性 / 环境污染 | `server::tests` 未隔离 `FREEHAND_WEB_TOKEN` / `FREEHAND_PUBLIC_ORIGIN`，导致容器环境全量 `cargo test` 稳定失败，且测试 panic 时会残留环境变量污染后续用例 |
-| **P1-2** | **高 (P1)** | 耦合残留 / 隐性环 | `config_rules` 虽断开 `connections ↔ workbench` 直接双向边，但因依赖 `providers` 常量与 `compaction`/`judge`/`memory` 校验函数，仍深陷 15 模块强连通大环（传递可达 30 个模块） |
-| **P2-1** | **中 (P2)** | 边界守卫盲点 | `scripts/check_boundaries.py` 的 `super::` 与 `crate::*` 检测仅对 `workbench_state_rules` 和 `config_rules` 生效，`model_catalog`/`repo_ops`/`workbench_host` 等受保护模块可借 `use super::...` 静默绕过硬禁令 |
+| **P1-1** | **已完成** | 测试正确性 / 环境污染 | `server::tests` 未隔离 `FREEHAND_WEB_TOKEN` / `FREEHAND_PUBLIC_ORIGIN`，导致容器环境全量 `cargo test` 稳定失败，且测试 panic 时会残留环境变量污染后续用例 |
+| **P1-2** | **已完成** | 耦合残留 / 隐性环 | 已将纯校验实现和 provider 标识常量下沉到 `config_rules`；其仅依赖 `repo_ops`，已退出 15 模块强连通分量。 |
+| **P2-1** | **已完成** | 边界守卫盲点 | `scripts/check_boundaries.py` 的 `super::` 与 `crate::*` 检测仅对 `workbench_state_rules` 和 `config_rules` 生效，`model_catalog`/`repo_ops`/`workbench_host` 等受保护模块可借 `use super::...` 静默绕过硬禁令 |
 | **P2-2** | **中 (P2)** | CI / 文档基线不一致 | `.github/workflows/boundaries.yml` 漏跑 `tests/web_session_lifecycle.js` 与 `tests/web_trace.js`；`ARCHITECTURE.md` 存在多处过期测试数字、混用“本轮”与错乱的子章节编号（`## 6` 下仍为 `### 4.1~4.4`） |
 | **P2-3** | **中 (P2)** | 测试缺口 | `src/config_rules.rs` 仅 2 项单测，未覆盖 `gateway`、`compaction`/`judge`/`memory` 委托、`user_agent`/`service_tier`/各数值上下界、`urlsplit` 控制字符清洗及 `WorkbenchError` 状态码断言 |
 | **P3-1** | **低 (P3)** | 耦合残留（下阶段） | `daemon ↔ server` 独立 2 模块双向环（仅 1 处 `make_server` 工厂调用）与 `present ↔ session` 低成本双向依赖残留 |
@@ -115,6 +115,15 @@ impl Drop for SavedEnvVar { ... }
 - Tarjan SCC 检查中 `config_rules` 不再属于任何 `size > 1` 的强连通分量，传递依赖仅含 `repo_ops -> osutil`（共 2 个模块，而非 30 个）。
 - `cargo test -j 2`、`cargo clippy -j 2 --all-targets -- -D warnings`、`cargo fmt --check`、`python3 scripts/check_boundaries.py`、`python3 scripts/test_layers.py` 全绿。
 
+#### 6. 实施结果（2026-12-29）
+
+- **已完成**：`config_rules.rs` 现在单独承载四个 provider 标识常量、`compaction`/`judge`/`memory` 的纯 JSON 校验实现，以及原有 `endpoint`/`validate_advanced` 规则；它只依赖 `repo_ops`。
+- **已完成**：`compaction.rs`、`judge.rs`、`memory.rs` 保留原 `pub fn validate(...)` 和 judge backend 校验门面，`providers.rs` 保留 `providers::*` 常量路径；`control.rs`、`session.rs`、`agent.rs` 未修改。
+- **已完成**：边界规则将 `config_rules_dependencies` 收紧为 `{"repo_ops"}`，分层测试拒绝 `config_rules -> compaction/judge/memory/providers`。
+- **依赖结果**：`config_rules` 已退出原 15 模块 SCC；其传递依赖只到 `repo_ops -> osutil`，共 2 个模块。全仓仍为 244 条边、9 对双向依赖；边方向替换没有隐藏边数增长。
+- **公开面结果**：公开面为 **1726+558**；四个 provider 常量仍可通过 `providers::{...}` 访问，字符串值不变。
+- **验收完成**：`cargo test -j 2` 为 836 passed / 0 failed；`cargo test -j 2 --test pty` 为 2 passed / 0 failed；`cargo fmt --check`、`cargo clippy -j 2 --all-targets -- -D warnings`、`python3 scripts/test_layers.py`（9/9）和 `python3 scripts/check_boundaries.py` 均通过。本地提交已完成；commit hash 在交付报告中给出。当前未推送、未重启服务。
+
 ---
 
 ### P2-1：补齐 `scripts/check_boundaries.py` 对 `super::` 与 `crate::*` 的全模块静态检测盲点
@@ -162,7 +171,7 @@ impl Drop for SavedEnvVar { ... }
 - **已完成**：`scripts/check_boundaries.py` 新增 `GUARDED_MODULES`，对 `model_catalog`、`repo_ops`、`workbench_host`、`workbench_state_rules`、`config_rules`、`server`、`connections`、`control`、`gitflow`、`workbench` 统一解析 `super::X`、`use super::{...}`、`crate::*` / `super::*`，并对受保护模块的根通配导入报错。
 - **已完成**：`scripts/test_layers.py` 新增受保护模块回归测试，覆盖 `model_catalog`、`repo_ops`、`workbench_host`、`server`、`connections`、`workbench` 的 `super::` 违规依赖与根通配导入；原有规则层测试同步适配新增通配导入硬禁令。
 - **未改变**：`boundaries-baseline.json` schema、CLI 参数、现有模块边/公开面/路由/SSE 基线，以及测试模块剥离逻辑均未改变；合法嵌套模块的 Rust 生产代码未修改。
-- **实测**：`python3 -m py_compile scripts/check_boundaries.py scripts/test_layers.py` 通过；`python3 scripts/test_layers.py` **9/9 通过**；`python3 scripts/check_boundaries.py` 通过，指标仍为 **60 modules / 244 edges / 9 bidirectional / pub 1725+558**；`python3 scripts/check_boundaries.py --dump` 输出与基线一致；`git diff --check` 通过。
+- **实测**：`python3 -m py_compile scripts/check_boundaries.py scripts/test_layers.py` 通过；`python3 scripts/test_layers.py` **9/9 通过**；`python3 scripts/check_boundaries.py` 通过，指标仍为 **60 modules / 244 edges / 9 bidirectional / pub 1726+558**；`python3 scripts/check_boundaries.py --dump` 输出与基线一致；`git diff --check` 通过。
 - **未自动验证**：GitHub Actions 远端 runner 的实际执行结果：【待确认】（本次未推送）。
 
 ---
@@ -254,9 +263,8 @@ impl Drop for SavedEnvVar { ... }
 ## 三、建议修复顺序
 
 1. **先修 P1-1（`server::tests` 环境隔离）**：改动仅限 `src/server.rs` 测试代码，10 分钟内即可让当前容器与云端环境下的全量 `cargo test -j 2` 恢复 100% 全绿，为后续所有解耦改动提供无噪声的回归底座。
-2. **接着修 P2-1 + P2-3（边界脚本 `super::` 补盲 + `config_rules` 单测补齐）**：先加固闸门和测试网，再动模块依赖，确保后续重构零盲区。
-3. **再做 P1-2（把 `config_rules` 移出 15 模块 SCC）**：有 P2-3 的完整单测和 P2-1 的严格守卫护航，能安全地将 `config_rules` 真正收敛成无环纯规则层。
-4. **收尾 P2-2（CI + `ARCHITECTURE.md` 同步）与 P3-1（`daemon ↔ server` 等下一批解耦）**。
+2. **接着修 P2-3（补齐 `config_rules` 规则测试）**：P1-2 已完成，继续为纯规则边界补充分支级回归保护。
+3. **收尾 P2-2（CI + `ARCHITECTURE.md` 同步）与 P3-1（`daemon ↔ server` 等下一批解耦）**。
 
 ---
 

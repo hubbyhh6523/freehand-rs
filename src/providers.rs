@@ -34,10 +34,7 @@ use crate::calltrace::mark_cache_points_in_place;
 use crate::imagefiles;
 use crate::wsclient::{self, WsError};
 
-pub const COPILOT: &str = "copilot";
-pub const RESPONSES: &str = "openai-responses";
-pub const ANTHROPIC: &str = "anthropic";
-pub const CHAT: &str = "openai-chat";
+pub use crate::config_rules::{ANTHROPIC, CHAT, COPILOT, RESPONSES};
 
 // Preserve only provider-reported counters for UI accounting. The legacy normalized
 // usage below is deliberately unchanged because it also drives billing and limits.

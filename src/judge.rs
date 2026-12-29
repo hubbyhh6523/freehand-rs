@@ -111,80 +111,9 @@ pub fn defaults() -> Map<String, Value> {
 /// value must be an object with only `modes` (`decision name -> off|shadow|active`),
 /// `thresholds` (`no`/`yes`, numbers in 0..=1 with no < yes) and `backend` (the model
 /// judge that answers the questions; absent means the deterministic rules arm).
+/// Validate a user-supplied `judge` value through the shared rules layer.
 pub fn validate(value: Option<&Value>) -> Result<Map<String, Value>, String> {
-    let Some(value) = value.filter(|v| !v.is_null()) else {
-        return Ok(Map::new());
-    };
-    let Some(obj) = value.as_object() else {
-        return Err("judge must be a JSON object".into());
-    };
-    if let Some(key) = obj
-        .keys()
-        .find(|k| !matches!(k.as_str(), "modes" | "thresholds" | "backend"))
-    {
-        return Err(format!("unknown judge setting {key}"));
-    }
-    if let Some(modes) = obj.get("modes") {
-        let Some(modes) = modes.as_object() else {
-            return Err("judge.modes must be a JSON object".into());
-        };
-        for (decision, mode) in modes {
-            if decision.is_empty()
-                || decision.len() > 100
-                || decision
-                    .chars()
-                    .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
-            {
-                return Err(format!(
-                    "judge.modes has an invalid decision name {decision}"
-                ));
-            }
-            if Mode::parse(mode).is_none() {
-                return Err(format!(
-                    "judge.modes.{decision} must be off, shadow or active"
-                ));
-            }
-        }
-    }
-    if let Some(thresholds) = obj.get("thresholds") {
-        let Some(thresholds) = thresholds.as_object() else {
-            return Err("judge.thresholds must be a JSON object".into());
-        };
-        if let Some(key) = thresholds
-            .keys()
-            .find(|k| !matches!(k.as_str(), "no" | "yes"))
-        {
-            return Err(format!("unknown judge threshold {key}"));
-        }
-        let mut parsed: Option<(f64, f64)> = None;
-        for name in ["no", "yes"] {
-            let Some(v) = thresholds.get(name) else {
-                continue;
-            };
-            // serde_json keeps JSON booleans distinct from numbers; only numbers pass.
-            let Some(n) = v.as_f64().filter(|n| n.is_finite()) else {
-                return Err(format!("judge.thresholds.{name} must be a number"));
-            };
-            if !(0.0..=1.0).contains(&n) {
-                return Err(format!("judge.thresholds.{name} must be between 0 and 1"));
-            }
-            let (no, yes) = parsed.unwrap_or((DEFAULT_NO, DEFAULT_YES));
-            if name == "no" {
-                parsed = Some((n, yes));
-            } else {
-                parsed = Some((no, n));
-            }
-        }
-        if let Some((no, yes)) = parsed {
-            if no >= yes {
-                return Err("judge.thresholds.no must be less than judge.thresholds.yes".into());
-            }
-        }
-    }
-    if let Some(backend) = obj.get("backend") {
-        validate_backend(backend)?;
-    }
-    Ok(obj.clone())
+    crate::config_rules::validate_judge(value)
 }
 
 /// The judge backends: the deterministic rules arm, a chat model prompted for JSON (`llm`),
@@ -244,44 +173,7 @@ impl Default for BackendConfig {
 }
 
 fn validate_backend(value: &Value) -> Result<(), String> {
-    let Some(obj) = value.as_object() else {
-        return Err("judge.backend must be a JSON object".into());
-    };
-    if let Some(key) = obj.keys().find(|k| {
-        !matches!(
-            k.as_str(),
-            "type" | "model" | "base_url" | "api_key_env" | "timeout_ms"
-        )
-    }) {
-        return Err(format!("unknown judge backend setting {key}"));
-    }
-    let Some(kind) = obj.get("type").and_then(Value::as_str) else {
-        return Err("judge.backend.type must be rules, llm or jev".into());
-    };
-    if BackendKind::parse(kind).is_none() {
-        return Err("judge.backend.type must be rules, llm or jev".into());
-    }
-    for key in ["model", "base_url", "api_key_env"] {
-        let Some(v) = obj.get(key) else { continue };
-        let optional_null = key == "api_key_env" && v.is_null();
-        if !optional_null && !v.as_str().is_some_and(|s| !s.trim().is_empty()) {
-            return Err(format!(
-                "judge.backend.{key} must be a non-empty string{}",
-                if key == "api_key_env" { " or null" } else { "" }
-            ));
-        }
-    }
-    if let Some(timeout) = obj.get("timeout_ms") {
-        let Some(ms) = timeout.as_i64() else {
-            return Err("judge.backend.timeout_ms must be an integer".into());
-        };
-        if !(1..=MAX_TIMEOUT_MS).contains(&ms) {
-            return Err(format!(
-                "judge.backend.timeout_ms must be between 1 and {MAX_TIMEOUT_MS}"
-            ));
-        }
-    }
-    Ok(())
+    crate::config_rules::validate_judge_backend(value)
 }
 
 /// The configured model judge backend. Missing or malformed values fall back to the rules

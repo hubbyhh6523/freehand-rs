@@ -8,7 +8,41 @@
 use serde_json::{Map, Value};
 
 use crate::repo_ops::{require, Result, WorkbenchError};
-use crate::{compaction, judge, memory, providers};
+
+pub const COPILOT: &str = "copilot";
+pub const RESPONSES: &str = "openai-responses";
+pub const ANTHROPIC: &str = "anthropic";
+pub const CHAT: &str = "openai-chat";
+
+const BUDGET_KEYS: [&str; 3] = ["threshold_tokens", "reserve_tokens", "keep_recent_tokens"];
+const MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
+const JUDGE_DEFAULT_NO: f64 = 0.2;
+const JUDGE_DEFAULT_YES: f64 = 0.8;
+const JUDGE_MAX_TIMEOUT_MS: i64 = 60000;
+
+fn budgets(obj: &Map<String, Value>) -> std::result::Result<(), String> {
+    for key in BUDGET_KEYS {
+        let Some(n) = obj.get(key) else { continue };
+        if key == "threshold_tokens" && n.is_null() {
+            continue;
+        }
+        // Python `type(n) is int`: bool is excluded (serde keeps bool distinct from number),
+        // and floats such as 1.0 are excluded because they are not i64/u64.
+        let in_range = match n.as_u64() {
+            Some(v) => v <= MAX_SAFE_INTEGER && (key != "threshold_tokens" || v >= 1),
+            None => false,
+        };
+        if !in_range {
+            let label = if key == "threshold_tokens" {
+                "positive"
+            } else {
+                "non-negative"
+            };
+            return Err(format!("compaction.{key} must be a {label} safe integer"));
+        }
+    }
+    Ok(())
+}
 
 /// `str(value)` where None stays "None" (f-string interpolation).
 fn py_str_always(v: Option<&Value>) -> String {
@@ -34,6 +68,209 @@ fn valid_env_name(value: &str) -> bool {
 /// Python `type(value) is int` (bool is not int here): a JSON integer, not 1.0.
 fn py_is_int(value: &Value) -> bool {
     value.as_i64().is_some() || value.as_u64().is_some()
+}
+
+pub(crate) fn validate_compaction(
+    value: Option<&Value>,
+) -> std::result::Result<Map<String, Value>, String> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(Map::new());
+    };
+    let Some(obj) = value.as_object() else {
+        return Err("compaction must be a JSON object".into());
+    };
+    let allowed = ["enabled", "model_overrides"];
+    if obj
+        .keys()
+        .any(|k| !allowed.contains(&k.as_str()) && !BUDGET_KEYS.contains(&k.as_str()))
+    {
+        return Err("unknown compaction setting".into());
+    }
+    if let Some(enabled) = obj.get("enabled") {
+        if !enabled.is_boolean() {
+            return Err("compaction.enabled must be true or false".into());
+        }
+    }
+    budgets(obj)?;
+    if let Some(overrides) = obj.get("model_overrides") {
+        let Some(overrides) = overrides.as_object() else {
+            return Err("compaction.model_overrides must be an object".into());
+        };
+        for (key, entry) in overrides {
+            // JSON object keys are always strings, so Python's isinstance(key, str) is given.
+            let Some(entry) = entry.as_object().filter(|_| key.contains('/')) else {
+                return Err(
+                    "compaction.model_overrides uses provider/model keys and object values".into(),
+                );
+            };
+            if entry.keys().any(|k| !BUDGET_KEYS.contains(&k.as_str())) {
+                return Err("model compaction overrides only accept token budgets".into());
+            }
+            budgets(entry)?;
+        }
+    }
+    Ok(obj.clone())
+}
+
+pub(crate) fn validate_judge(
+    value: Option<&Value>,
+) -> std::result::Result<Map<String, Value>, String> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(Map::new());
+    };
+    let Some(obj) = value.as_object() else {
+        return Err("judge must be a JSON object".into());
+    };
+    if let Some(key) = obj
+        .keys()
+        .find(|k| !matches!(k.as_str(), "modes" | "thresholds" | "backend"))
+    {
+        return Err(format!("unknown judge setting {key}"));
+    }
+    if let Some(modes) = obj.get("modes") {
+        let Some(modes) = modes.as_object() else {
+            return Err("judge.modes must be a JSON object".into());
+        };
+        for (decision, mode) in modes {
+            if decision.is_empty()
+                || decision.len() > 100
+                || decision
+                    .chars()
+                    .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+            {
+                return Err(format!(
+                    "judge.modes has an invalid decision name {decision}"
+                ));
+            }
+            if mode
+                .as_str()
+                .is_none_or(|mode| !matches!(mode, "off" | "shadow" | "active"))
+            {
+                return Err(format!(
+                    "judge.modes.{decision} must be off, shadow or active"
+                ));
+            }
+        }
+    }
+    if let Some(thresholds) = obj.get("thresholds") {
+        let Some(thresholds) = thresholds.as_object() else {
+            return Err("judge.thresholds must be a JSON object".into());
+        };
+        if let Some(key) = thresholds
+            .keys()
+            .find(|k| !matches!(k.as_str(), "no" | "yes"))
+        {
+            return Err(format!("unknown judge threshold {key}"));
+        }
+        let mut parsed: Option<(f64, f64)> = None;
+        for name in ["no", "yes"] {
+            let Some(v) = thresholds.get(name) else {
+                continue;
+            };
+            // serde_json keeps JSON booleans distinct from numbers; only numbers pass.
+            let Some(n) = v.as_f64().filter(|n| n.is_finite()) else {
+                return Err(format!("judge.thresholds.{name} must be a number"));
+            };
+            if !(0.0..=1.0).contains(&n) {
+                return Err(format!("judge.thresholds.{name} must be between 0 and 1"));
+            }
+            let (no, yes) = parsed.unwrap_or((JUDGE_DEFAULT_NO, JUDGE_DEFAULT_YES));
+            if name == "no" {
+                parsed = Some((n, yes));
+            } else {
+                parsed = Some((no, n));
+            }
+        }
+        if let Some((no, yes)) = parsed {
+            if no >= yes {
+                return Err("judge.thresholds.no must be less than judge.thresholds.yes".into());
+            }
+        }
+    }
+    if let Some(backend) = obj.get("backend") {
+        validate_judge_backend(backend)?;
+    }
+    Ok(obj.clone())
+}
+
+pub(crate) fn validate_judge_backend(value: &Value) -> std::result::Result<(), String> {
+    let Some(obj) = value.as_object() else {
+        return Err("judge.backend must be a JSON object".into());
+    };
+    if let Some(key) = obj.keys().find(|k| {
+        !matches!(
+            k.as_str(),
+            "type" | "model" | "base_url" | "api_key_env" | "timeout_ms"
+        )
+    }) {
+        return Err(format!("unknown judge backend setting {key}"));
+    }
+    let Some(kind) = obj.get("type").and_then(Value::as_str) else {
+        return Err("judge.backend.type must be rules, llm or jev".into());
+    };
+    if !matches!(kind, "rules" | "llm" | "jev") {
+        return Err("judge.backend.type must be rules, llm or jev".into());
+    }
+    for key in ["model", "base_url", "api_key_env"] {
+        let Some(v) = obj.get(key) else { continue };
+        let optional_null = key == "api_key_env" && v.is_null();
+        if !optional_null && !v.as_str().is_some_and(|s| !s.trim().is_empty()) {
+            return Err(format!(
+                "judge.backend.{key} must be a non-empty string{}",
+                if key == "api_key_env" { " or null" } else { "" }
+            ));
+        }
+    }
+    if let Some(timeout) = obj.get("timeout_ms") {
+        let Some(ms) = timeout.as_i64() else {
+            return Err("judge.backend.timeout_ms must be an integer".into());
+        };
+        if !(1..=JUDGE_MAX_TIMEOUT_MS).contains(&ms) {
+            return Err(format!(
+                "judge.backend.timeout_ms must be between 1 and {JUDGE_MAX_TIMEOUT_MS}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_memory(
+    value: Option<&Value>,
+) -> std::result::Result<Map<String, Value>, String> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(Map::new());
+    };
+    let Some(obj) = value.as_object() else {
+        return Err("memory must be a JSON object".into());
+    };
+    if let Some(key) = obj.keys().find(|k| {
+        !matches!(
+            k.as_str(),
+            "path" | "max_candidates" | "max_injected" | "retire_after"
+        )
+    }) {
+        return Err(format!("unknown memory setting {key}"));
+    }
+    if let Some(path) = obj.get("path") {
+        if !path.as_str().is_some_and(|s| !s.trim().is_empty()) {
+            return Err("memory.path must be a non-empty string".into());
+        }
+    }
+    for (key, min, max) in [
+        ("max_candidates", 1i64, 50i64),
+        ("max_injected", 1, 20),
+        ("retire_after", 0, 10_000),
+    ] {
+        if let Some(v) = obj.get(key) {
+            let Some(n) = v.as_i64() else {
+                return Err(format!("memory.{key} must be an integer"));
+            };
+            if !(min..=max).contains(&n) {
+                return Err(format!("memory.{key} must be between {min} and {max}"));
+            }
+        }
+    }
+    Ok(obj.clone())
 }
 
 /// workbench.endpoint: an http(s) URL without credentials, query or fragment; plain HTTP only on
@@ -104,13 +341,13 @@ pub(crate) fn validate_advanced(values: &Map<String, Value>) -> Result<()> {
         }
         match key.as_str() {
             "compaction" => {
-                compaction::validate(Some(value)).map_err(WorkbenchError::new)?;
+                validate_compaction(Some(value)).map_err(WorkbenchError::new)?;
             }
             "judge" => {
-                judge::validate(Some(value)).map_err(WorkbenchError::new)?;
+                validate_judge(Some(value)).map_err(WorkbenchError::new)?;
             }
             "memory" => {
-                memory::validate(Some(value)).map_err(WorkbenchError::new)?;
+                validate_memory(Some(value)).map_err(WorkbenchError::new)?;
             }
             "api_base" => {
                 endpoint(value)?;
@@ -156,15 +393,7 @@ pub(crate) fn validate_advanced(values: &Map<String, Value>) -> Result<()> {
             }
             "provider" => {
                 require(
-                    matches!(
-                        value.as_str(),
-                        Some(
-                            providers::RESPONSES
-                                | providers::CHAT
-                                | providers::ANTHROPIC
-                                | providers::COPILOT
-                        )
-                    ),
+                    matches!(value.as_str(), Some(RESPONSES | CHAT | ANTHROPIC | COPILOT)),
                     "Unknown provider.",
                 )?;
             }

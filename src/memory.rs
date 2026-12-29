@@ -91,41 +91,9 @@ pub fn explicit_standing_rule(text: &str) -> bool {
 
 /// Validate a user-supplied `memory` value (only `path`, `max_candidates`, `max_injected`,
 /// `retire_after`). Missing/null means defaults.
+/// Validate a user-supplied `memory` value through the shared rules layer.
 pub fn validate(value: Option<&Value>) -> Result<Map<String, Value>, String> {
-    let Some(value) = value.filter(|v| !v.is_null()) else {
-        return Ok(Map::new());
-    };
-    let Some(obj) = value.as_object() else {
-        return Err("memory must be a JSON object".into());
-    };
-    if let Some(key) = obj.keys().find(|k| {
-        !matches!(
-            k.as_str(),
-            "path" | "max_candidates" | "max_injected" | "retire_after"
-        )
-    }) {
-        return Err(format!("unknown memory setting {key}"));
-    }
-    if let Some(path) = obj.get("path") {
-        if !path.as_str().is_some_and(|s| !s.trim().is_empty()) {
-            return Err("memory.path must be a non-empty string".into());
-        }
-    }
-    for (key, min, max) in [
-        ("max_candidates", 1i64, 50i64),
-        ("max_injected", 1, 20),
-        ("retire_after", 0, 10_000),
-    ] {
-        if let Some(v) = obj.get(key) {
-            let Some(n) = v.as_i64() else {
-                return Err(format!("memory.{key} must be an integer"));
-            };
-            if !(min..=max).contains(&n) {
-                return Err(format!("memory.{key} must be between {min} and {max}"));
-            }
-        }
-    }
-    Ok(obj.clone())
+    crate::config_rules::validate_memory(value)
 }
 
 /// The settings in effect for a (validated) `memory` block; malformed values fall back to the
