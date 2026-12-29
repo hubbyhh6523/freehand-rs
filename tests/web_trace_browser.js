@@ -14,6 +14,7 @@ const source = fs.readFileSync(path.join(root, "src/web/app.js"), "utf8");
 const css = fs.readFileSync(path.join(root, "src/web/app.css"), "utf8");
 const i18n = fs.readFileSync(path.join(root, "src/web/i18n.js"), "utf8");
 const traceView = fs.readFileSync(path.join(root, "src/web/trace-view.js"), "utf8");
+const traceDisclosure = fs.readFileSync(path.join(root, "src/web/trace-disclosure.js"), "utf8");
 function extract(name) {
   // These top-level declarations end with a closing brace in column one.
   const match = source.match(new RegExp(`^function ${name}\\([^\\n]*\\) \\{[^\\n]*\\}[ \\t]*$`, "m"))
@@ -30,6 +31,7 @@ const app = names.map(extract).join("\n\n");
 const harness = String.raw`
 const log = document.getElementById("log");
 const $ = id => document.getElementById(id);
+globalThis.traceDisclosure = TraceDisclosure.create(log, $("trace-density"));
 let view;
 const finder = { ranges: [], at: -1 };
 const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
@@ -944,6 +946,31 @@ test('Enter and Space operate the standalone tool disclosure', async () => {
   await pressKey('Enter'); check(!tool.open, 'Enter closes standalone tool');
 });
 
+test('trace density controls preserve live and nested tool disclosure states', async () => {
+  const controls = $('trace-density');
+  const completed = document.createElement('details');
+  completed.className = 'trace-card'; completed.open = true;
+  const completedBody = document.createElement('div'); completedBody.className = 'trace-body';
+  const completedStep = document.createElement('details'); completedStep.className = 'step'; completedStep.open = true;
+  completedBody.append(completedStep); completed.append(document.createElement('summary'), completedBody);
+  const running = document.createElement('details'); running.className = 'trace-card'; running.open = true;
+  const runningBody = document.createElement('div'); runningBody.className = 'trace-body';
+  const liveWork = document.createElement('div'); liveWork.className = 'work live'; runningBody.append(liveWork);
+  running.append(document.createElement('summary'), runningBody); log.append(completed, running);
+  await new Promise(requestAnimationFrame);
+  check(!controls.hidden, 'two cards show density controls');
+  controls.querySelector('[data-trace-density="collapsed-completed"]').click();
+  await new Promise(requestAnimationFrame);
+  check(!completed.open && running.open, 'collapse keeps live card open');
+  check(completedStep.open, 'collapse does not change nested tool disclosure');
+  completed.open = true;
+  await new Promise(requestAnimationFrame);
+  check(completed.open, 'manual card reopen wins over ordinary sync');
+  controls.querySelector('[data-trace-density="expanded"]').click();
+  await new Promise(requestAnimationFrame);
+  check(completed.open && running.open, 'expand opens every card');
+});
+
 test('showMatch opens every closed ancestor of a command output match', () => {
   show({type:'reasoning',delta:'secret'}); start('echo match',{description:'Find result'}); end({output:'prefix needle suffix'});
   const card=log.querySelector('.trace-card'), work=card.querySelector('.work'), tool=card.querySelector('.step');
@@ -1045,7 +1072,7 @@ async function main() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "freehand-trace-browser-"));
   try {
     const fixture = path.join(dir, "trace.html");
-    const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css.replace(/<\/style/gi, "<\\/style")}</style></head><body><header id="head"><button id="menu"></button><div class="head-context"><span id="crumb"></span><div class="title-capsule"><h1 id="title" tabindex="0">Conversation</h1><span id="session-elapsed" hidden></span></div></div><div class="head-tools"><button id="more"></button></div></header><main><div id="log"></div></main><input id="findtext"><span id="findcount"></span><pre id="results">NOT_RUN</pre><script>${(traceView + "\n" + harness + "\n" + app + "\n" + i18n + "\n" + tests).replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
+    const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css.replace(/<\/style/gi, "<\\/style")}</style></head><body><header id="head"><button id="menu"></button><div class="head-context"><span id="crumb"></span><div class="title-capsule"><h1 id="title" tabindex="0">Conversation</h1><span id="session-elapsed" hidden></span></div></div><div class="head-tools"><button id="more"></button></div></header><main><div id="trace-density" class="trace-density" aria-controls="log" hidden><button data-trace-density="expanded">Expand traces</button><button data-trace-density="collapsed-completed">Collapse completed traces</button></div><div id="log"></div></main><input id="findtext"><span id="findcount"></span><pre id="results">NOT_RUN</pre><script>${(traceView + "\n" + traceDisclosure + "\n" + harness + "\n" + app + "\n" + i18n + "\n" + tests).replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
     // Chrome has a minimum outer window width, so use a real 320px iframe viewport.
     const escaped = html.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
     fs.writeFileSync(fixture, `<!doctype html><html><body><pre id="results">NOT_RUN</pre><iframe style="border:0;width:320px;height:800px" srcdoc="${escaped}"></iframe></body></html>`);

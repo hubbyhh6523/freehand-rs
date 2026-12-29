@@ -134,6 +134,37 @@
 
 ---
 
+## P3：长会话轨迹密度控制（本轮实施）
+
+### 目标与范围
+
+P0–P2 已解决轨迹主题、状态/用量呈现和视图模型拆分；长会话中仍需逐张点击 `.trace-card` 才能恢复概览。P3 增加会话内、内存态的轨迹密度控制：当页面至少有两张外层轨迹卡时显示“展开轨迹”和“收起已完成轨迹”两个按钮。批量操作只作用于外层 `.trace-card`，不改变内部工具 `.step` 的展开状态。
+
+### 文件、数据结构和生命周期
+
+- `src/web/trace-disclosure.js`：新增纯 DOM 控制模块，导出 `resolveDisclosure()` 和 `create()`；状态为 `mode`（`auto`/`collapsed-completed`/`expanded`）及以卡片 DOM 节点为键的 `WeakMap` 手动覆盖。`MutationObserver` 只用于新卡片、完成状态和历史分页后的同步。
+- `src/web/index.html`：在 `#findbar` 与 `#log` 之间增加 `#trace-density` 控件容器，并加载模块。
+- `src/web/app.js`：在既有 `traceUpdate()` 和 `drawHistory()` 生命周期调用 `sync()`/`reset()`；不读取原始事件以外的新字段，不改变渲染数据口径。
+- `src/web/app.css`：增加紧凑按钮、focus-visible 和窄屏换行样式。
+- `src/web/i18n.js`：仅增加两个 UI chrome 翻译，不翻译正文、命令、路径或工具输出。
+- `tests/web_trace.js`：覆盖纯决策函数、live 卡片、手动覆盖优先级和模式枚举。
+- `tests/web_trace_browser.js`：覆盖真实 Chromium 中的两卡显示、完成卡收起、live 保留、内部工具展开状态、手动覆盖和批量展开。
+
+会话切换由 `drawHistory()` 清空模式和手动覆盖；历史分页追加的卡片由观察器按当前模式同步。`auto` 保持原有 `<details>` 默认状态；批量按钮清除旧的手动覆盖后重新应用模式；用户直接点击外层 summary 后，后续普通更新不会覆盖该选择。
+
+### P3 不改变的老逻辑
+
+不改 SSE/HTTP 契约、`trace-view.js` 的数据边界、`timeline.js`、`session-lifecycle.js`、`replay()`、`olderFragment()`、滚动跟随、搜索自动展开、状态机、持久化格式和 Rust 代码。思考正文继续不进入 `trace-disclosure.js`，缺失数据不伪造。
+
+### 本轮验证记录
+
+- 已通过：`node tests/web_trace.js`（24/24）、`node tests/web_trace_browser.js`（110/110，包含 P3 Chromium 回归）、`node tests/web_session_lifecycle.js`（10/10）、`node tests/web_draft_rules.js`（26/26）、`python3 scripts/check_boundaries.py`（242 edges）和 `python3 -m unittest discover -s scripts -p 'test_*.py'`（10/10）。
+- 【待确认】：`cargo build --release -j 2`、`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test --release -j 2` 均因当前环境 `rustup` 没有安装任何 toolchain 而未启动编译/测试；不是代码诊断结果。
+
+### P3 验收
+
+自动验收新增：`resolveDisclosure()` 对 `manualOpen` 优先、展开模式、仅收起已完成卡片和 `auto` 默认值的断言；模块源码通过语法检查，现有四组 Web 测试与边界检查继续通过。人工验收需在真实浏览器确认：两张卡才显示控件；批量展开/收起不改变内部 `.step`；运行中的卡片不被“收起已完成轨迹”关闭；用户手动重新打开的卡片在普通更新后保持；搜索命中展开、历史分页、会话切换、320px/375px 布局和中英文切换均正常。本轮已用 Chromium 320px fixture 自动验证上述轨迹密度关键交互；真实产品页面的长会话、历史分页、搜索后组合操作和 375px/桌面人工走查仍标记【待确认】。
+
 ## 5. 不可触碰的老逻辑与工程红线
 
 以下既有逻辑与契约在本次 UI 改进中**严禁破坏**：

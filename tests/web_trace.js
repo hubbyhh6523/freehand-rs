@@ -565,3 +565,15 @@ test("unfinished legacy history reports running without a misleading no-result s
     assert.equal(tool.status.dataset.traceStateLabel, "true");
   }
 });
+
+const TraceDisclosure = require(path.join(__dirname, "../src/web/trace-disclosure.js"));
+test("TraceDisclosure resolves density without changing trace data", () => {
+  assert.deepEqual([...TraceDisclosure.MODES].sort(), ["auto", "collapsed-completed", "expanded"]);
+  assert.equal(TraceDisclosure.resolveDisclosure({ mode: "auto", live: false, defaultOpen: true }), true);
+  assert.equal(TraceDisclosure.resolveDisclosure({ mode: "auto", live: false, defaultOpen: false }), false);
+  assert.equal(TraceDisclosure.resolveDisclosure({ mode: "expanded", live: true, defaultOpen: false }), true);
+  assert.equal(TraceDisclosure.resolveDisclosure({ mode: "collapsed-completed", live: false, defaultOpen: true }), false);
+  assert.equal(TraceDisclosure.resolveDisclosure({ mode: "collapsed-completed", live: true, defaultOpen: false }), false);
+  assert.equal(TraceDisclosure.resolveDisclosure({ mode: "collapsed-completed", live: false, manualOpen: true, defaultOpen: false }), true);
+  assert.equal(TraceDisclosure.resolveDisclosure({ mode: "expanded", live: false, manualOpen: false, defaultOpen: true }), false);
+});

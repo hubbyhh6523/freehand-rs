@@ -738,6 +738,7 @@ function confirmDialog(title, text, action, { danger = false, extra = null } = {
 
 // ---- the conversation ---------------------------------------------------------------------------------------------
 const log = $("log");
+window.traceDisclosure = globalThis.TraceDisclosure?.create(log, $("trace-density"));
 // Following the newest lines until the person scrolls up, by any amount; back at the bottom, following again.
 const fromBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight;
 const nearBottom = () => view.stuck !== false;
@@ -980,6 +981,7 @@ function traceUpdate(box) {
     created.body.append(box);
   }
   TraceView.renderSummary(card.firstChild, model, el);
+  globalThis.traceDisclosure?.sync();
 }
 
 function endGroup() {
@@ -2415,6 +2417,7 @@ function drawHistory(history, busy = false, older = null, previews = []) {
   const fragment = document.createDocumentFragment();
   replay(history, busy, fragment);
   if (older) fragment.prepend(earlierButton(older, previews));
+  globalThis.traceDisclosure?.reset();
   log.replaceChildren(fragment);
   if (!history.length) { log.append(welcome()); toBottom(); findAgain(); return; }
   if (busy) { ensureLive(); foldLive(); }             // opened while the model works

@@ -1,6 +1,8 @@
 // UI chrome only. Messages, code, paths, terminal output and model/provider diagnostics are never translated.
 (() => {
   const zh = {
+  "Expand traces": "展开轨迹",
+  "Collapse completed traces": "收起已完成轨迹",
     "Saved connections": "已保存的连接", "Connection name": "连接名称", "Service preset": "服务预设",
     "Context window": "上下文窗口", "Output token limit": "输出 Token 上限",
     "Override model ID": "覆盖模型 ID", "Override reasoning_effort": "覆盖推理强度",
@@ -629,7 +631,7 @@
   // Conversation content and tool-provided text remain untouched, even under another chrome root.
   const excluded = "#log .say,#log .you,.cmd,.raw-command,.tool-output,code,pre,.math,textarea,.file-name,.commit-row,"
     + ".palette-option,#title,.terminal-screen,.d-body,.diagnostic,.model-status,#next-question-text,.raw";
-  const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
+  const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#trace-density,#notice,#toasts,.termdock,#log .welcome,"
     + "#log details.work > summary,#log .turn > summary,#log .trace-card > summary,#log .trace-thought,"
     + "#log .step > summary > .status,#log .step > summary > .trace-view,"
     + "#log .turn-usage,#session-elapsed,#log .retry-status,#log .transport-warning,"

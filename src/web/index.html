@@ -106,6 +106,10 @@
       <button id="findclose" class="icon" type="button" aria-label="Close">✕</button>
     </div>
     <!-- not a live region: a reply streams into it a few words at a time; #announce says when it is done -->
+    <div id="trace-density" class="trace-density" aria-controls="log" hidden>
+      <button type="button" data-trace-density="expanded">Expand traces</button>
+      <button type="button" data-trace-density="collapsed-completed">Collapse completed traces</button>
+    </div>
     <div id="log"></div>
     <div id="announce" class="sr" role="status" aria-live="polite"></div>
     <div id="dock">
@@ -152,6 +156,7 @@
 <script src="/draft-rules.js"></script>
 <script src="/session-lifecycle.js"></script>
 <script src="/trace-view.js"></script>
+<script src="/trace-disclosure.js"></script>
 <script src="/app.js"></script>
 <script src="/suggestions.js"></script>
 <script src="/i18n.js"></script>
