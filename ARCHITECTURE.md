@@ -1,6 +1,6 @@
 # 分层与依赖边界
 
-本轮在 `main` 上做增量解耦，不改变 CLI、HTTP/SSE、配置、会话文件或浏览器存储格式。
+本文记录 `main` 上已实施的分层边界、当前基线快照及其演进；各次解耦以保持 CLI、HTTP/SSE、配置、会话文件和浏览器存储格式为约束。
 项目仍是一个 Rust binary 和普通浏览器脚本，**尚未完成全项目的物理分层**；下述职责是维护边界，
 不是宣称现有模块已经没有反向依赖。
 
@@ -17,20 +17,20 @@
 这是按主要职责归类，不是严格的依赖 DAG。例如 `session.rs` 还包含会话业务规则，
 `src/web/state.js` 是存储同步适配器，不是页面状态容器。
 
-### 已发现、尚未在本轮处理的耦合
+### 已发现、尚未处理的耦合
 
 - `agent ↔ session`：状态所有权、会话加载与持久化仍交织；deferred 物化字段已归还 Agent，
-  但扫描/持久化事实继续由 session 提供。本轮不宣称消灭该双向依赖。
+  但扫描/持久化事实继续由 session 提供；该双向依赖尚未消除。
 - `app.js` 的全局 `view` 仍同时保存页面数据、请求状态与 DOM 引用；
   加载代次、流句柄和首事件等待已交给 `session-lifecycle.js`，但未拆出全局 store。
 
-当前静态提取为 **244 条模块依赖边、9 对双向依赖**。在 `30e3841` 抽出 `config_rules` 后，
-本轮将 provider 标识常量和 `compaction`/`judge`/`memory` 的纯 JSON 校验实现下沉到规则层，保留三个旧模块的
+当前静态基线为 **60 个模块、244 条模块依赖边、9 对双向依赖**。在 `30e3841` 抽出 `config_rules` 后，
+`0cbb16e` 将 provider 标识常量和 `compaction`/`judge`/`memory` 的纯 JSON 校验实现下沉到规则层，保留三个旧模块的
 同签名兼容门面。依赖边从 `config_rules → compaction/judge/memory/providers` 改为
 `compaction/judge/memory/providers → config_rules`，并保留 `config_rules → repo_ops`；总边数仍为 244，
 这是边方向替换而非债务增长。`config_rules` 已退出原 15 模块强连通分量；公开面为 `1726+558`
 （4 个 provider 常量保持公开，`providers::*` 重导出路径不变）。
-上一轮模型目录新增 4 条边；本轮 `repo_ops` 承接原 `workbench` 的仓库/命令/路径能力，
+`8a8ee5b` 合入模型目录及工作台基础能力拆分：模型目录新增 4 条边，`repo_ops` 承接原 `workbench` 的仓库/命令/路径能力，
 新增 `control/gitflow/workbench/server → repo_ops`、`repo_ops → osutil` 以及
 `workbench/server → workbench_host → control`，同时删除 `control → workbench`、
 `gitflow → workbench`、`workbench → server` 三条边，双向依赖从 13 对降到 10 对。
@@ -58,7 +58,7 @@ compaction / judge / memory / providers ──→ config_rules（兼容门面/�
 - `connections.rs` 和 `workbench.rs` 继续从 `config_rules` 调用端点/高级配置规则；
   `scripts/check_boundaries.py` 将 `config_rules` 依赖硬收紧为仅 `repo_ops`，并继续禁止 `connections → workbench`、`repo_ops → connections`。
 
-## 3. 工作台状态：规则与存储适配分离
+## 3. 工作台状态：规则与存储适配分离（`e52ebfe`）
 
 ```text
 server / workbench → workbench_state（SQLite 事务与读写）
@@ -138,7 +138,7 @@ Node 使用 `module.exports`，不引入构建器或运行时依赖。
 ```bash
 python3 scripts/check_boundaries.py
 python3 scripts/test_layers.py
-node --test tests/web_draft_rules.js
+node --test tests/web_draft_rules.js tests/web_session_lifecycle.js tests/web_trace.js
 cargo test --bin freehand model_catalog
 cargo test --bin freehand ui::tests
 cargo test --bin freehand connections::tests
@@ -147,7 +147,7 @@ cargo test --test pty
 ```
 
 - 现有依赖基线继续约束模块、公开面、静态状态、路由和 SSE。
-  此前里程碑迁移了 `repo_ops`/`workbench_host` 两个模块、8 条新增边、3 条删除边，
+  `8a8ee5b` 迁移了 `repo_ops`/`workbench_host` 两个模块、8 条新增边、3 条删除边，
   以及 `repo_ops.rs`/`workbench_host.rs`/`workbench.rs` 的公开面计数；P1-2 只替换规则模块边方向，未更新路由或 SSE 快照。
   `repo_ops` 的 24 个公开项、3 个公开字段和 `workbench_host` 的 0/0 来自搬家与端口暴露，
   `workbench.rs` 公开面从 46 项/4 字段降到 22 项/1 字段；总公开项与字段数不变。
@@ -158,18 +158,24 @@ cargo test --test pty
   这些规则不因修改基线而豁免。
 - 草稿测试检查固定导出面、无 I/O 依赖、脚本顺序、输入不变性、合并/删除/裁剪、
   附件原地变化、多标签合并及适配层存储失败行为。
-- CI 的 Boundaries 工作流运行上述 Python 分层测试和 Node 草稿测试。
+- CI 的 Boundaries 工作流运行 Python 分层测试、边界检查、格式检查和上述三份 Node 契约测试。
+  `tests/web_trace_browser.js` 通过子进程运行外部 Chromium（可用 `CHROME` 指定），不纳入此轻量工作流；
+  它不依赖 Playwright，也不以 Node/VM 测试替代真实浏览器检查。
 
-### 本轮验证与限制
+### 验证记录与限制
+
+P2-2 本地验收：`node --test tests/web_draft_rules.js tests/web_session_lifecycle.js tests/web_trace.js`
+**50/50** 通过；`python3 scripts/test_layers.py` **9/9** 通过，`python3 scripts/check_boundaries.py` 和
+`cargo fmt --check` 通过。实际 GitHub Actions 远端执行结果：【待确认】（未推送）。
 
 P1-2 将三个纯 JSON 校验实现和 provider 标识常量下沉到 `config_rules`，旧模块保留兼容门面。
-本轮验证结果：`cargo test -j 2` 为 **836 passed / 0 failed**；`cargo test -j 2 --test pty` 为
+`0cbb16e` 的验证记录：`cargo test -j 2` 为 **836 passed / 0 failed**；`cargo test -j 2 --test pty` 为
 **2 passed / 0 failed**；`cargo fmt --check`、`cargo clippy -j 2 --all-targets -- -D warnings`、
 `python3 scripts/test_layers.py`（**9/9**）和 `python3 scripts/check_boundaries.py` 均通过。
 独立 Tarjan 分析确认 `config_rules` 仅可达 `repo_ops → osutil`，不属于任何大于 1 的强连通分量。
 
 Node/VM 测试不替代真实浏览器端到端测试；会话快速切换、SSE 首事件前离开、发送失败后导航、
-双标签页交互仍为人工未验证项。已部署本地或 cloud 服务的真实运行态回归：【待确认】（本轮未重启服务）。
+双标签页交互仍为人工未验证项。已部署本地或 cloud 服务的真实运行态回归：【待确认】（该次验收未重启服务）。
 
 ## 6. 其他已固定的边界
 

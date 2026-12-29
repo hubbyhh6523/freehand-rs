@@ -20,8 +20,8 @@ jobs:
           node-version: 22
       - name: Layer policy tests
         run: python3 scripts/test_layers.py
-      - name: Web draft contracts
-        run: node --test tests/web_draft_rules.js
+      - name: Web rule and trace contracts
+        run: node --test tests/web_draft_rules.js tests/web_session_lifecycle.js tests/web_trace.js
       - name: Boundary ratchet
         run: python3 scripts/check_boundaries.py
       - name: Format check
