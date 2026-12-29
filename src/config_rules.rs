@@ -563,6 +563,243 @@ mod tests {
         );
     }
 
+    fn assert_error(value: Value, expected: &str) {
+        let error = validate_advanced(&obj(value)).unwrap_err();
+        assert_eq!(error.message, expected);
+        assert_eq!(error.status, 400);
+        assert_eq!(error.code, "workbench");
+    }
+
+    #[test]
+    fn endpoint_sanitization_and_error_shape() {
+        assert_eq!(
+            endpoint(&json!("  HTTP://LOCALHOST:8080/v1/\t\n")).unwrap(),
+            "  HTTP://LOCALHOST:8080/v1/\t\n".trim_end_matches('/'),
+        );
+        let bad_cases = [
+            (
+                json!("https://user@work.example/v1"),
+                "Use an http(s) endpoint without credentials, query parameters or fragments.",
+            ),
+            (
+                json!("https://user:{{PASSWORD_nvk55lgn}}@work.example/v1"),
+                "Use an http(s) endpoint without credentials, query parameters or fragments.",
+            ),
+            (
+                json!("http://remote.example/v1"),
+                "Remote endpoints must use HTTPS. HTTP is allowed only on loopback.",
+            ),
+            (
+                json!("https://work.example/v1?x=1"),
+                "Use an http(s) endpoint without credentials, query parameters or fragments.",
+            ),
+            (
+                json!("https://work.example/v1#fragment"),
+                "Use an http(s) endpoint without credentials, query parameters or fragments.",
+            ),
+            (json!("https://[::1"), "Invalid endpoint URL."),
+            (json!(42), "An endpoint must be a URL."),
+        ];
+        for (bad, expected) in bad_cases {
+            let error = endpoint(&bad).unwrap_err();
+            assert_eq!(error.message, expected, "{bad}");
+            assert_eq!(error.status, 400);
+            assert_eq!(error.code, "workbench");
+        }
+        assert_eq!(
+            endpoint(&json!("HTTP://LOCALHOST:8080/v1/")).unwrap(),
+            "HTTP://LOCALHOST:8080/v1"
+        );
+        assert_eq!(
+            endpoint(&json!("https://work.example/v1")).unwrap(),
+            "https://work.example/v1"
+        );
+    }
+
+    #[test]
+    fn validate_advanced_gateway_rules() {
+        validate_advanced(&obj(json!({
+            "gateway": {
+                "api_base": "https://gateway.example/v1",
+                "anthropic_api_base": "https://gateway.example/anthropic",
+                "api_key_env": "GATEWAY_KEY",
+                "accounts": {"gpt-": "main"}
+            }
+        })))
+        .unwrap();
+        assert_error(
+            json!({"gateway": {"api_base": "https://gateway.example/v1", "unknown": true}}),
+            "Gateway uses api_base, api_key_env, accounts and optional anthropic_api_base.",
+        );
+        assert_error(
+            json!({"gateway": {"api_key_env": "GATEWAY_KEY"}}),
+            "An endpoint must be a URL.",
+        );
+        assert_error(
+            json!({"gateway": {"api_base": "https://gateway.example/v1", "anthropic_api_base": "http://remote.example"}}),
+            "Remote endpoints must use HTTPS. HTTP is allowed only on loopback.",
+        );
+        assert_error(
+            json!({"gateway": {"api_base": "https://gateway.example/v1", "accounts": ["main"]}}),
+            "Gateway accounts must map model prefixes to account names.",
+        );
+        let accounts = (0..101)
+            .map(|i| (format!("model-{i}"), json!("account")))
+            .collect::<Map<_, _>>();
+        assert_error(
+            json!({"gateway": {"api_base": "https://gateway.example/v1", "accounts": accounts}}),
+            "Gateway accounts must map model prefixes to account names.",
+        );
+        assert_error(
+            json!({"gateway": {"api_base": "https://gateway.example/v1", "api_key_env": 7}}),
+            "Choose the environment variable containing the gateway key.",
+        );
+        assert_error(
+            json!({"gateway": {"api_base": "https://gateway.example/v1", "api_key_env": "1BAD"}}),
+            "Choose the environment variable containing the gateway key.",
+        );
+    }
+
+    #[test]
+    fn validate_advanced_delegates_subsystem_validators() {
+        validate_advanced(&obj(json!({
+            "compaction": {"threshold_tokens": 1000},
+            "judge": {"modes": {"turn.completion": "active"}},
+            "memory": {"max_candidates": 4}
+        })))
+        .unwrap();
+        assert_error(
+            json!({"compaction": {"threshold_tokens": 0}}),
+            "compaction.threshold_tokens must be a positive safe integer",
+        );
+        assert_error(
+            json!({"judge": {"modes": {"turn.completion": "invalid"}}}),
+            "judge.modes.turn.completion must be off, shadow or active",
+        );
+        assert_error(
+            json!({"memory": {"max_candidates": 0}}),
+            "memory.max_candidates must be between 1 and 50",
+        );
+    }
+
+    #[test]
+    fn validate_advanced_numeric_and_string_bounds() {
+        for (key, value) in [
+            ("image_max_bytes", json!(1024)),
+            ("image_max_bytes", json!(4_000_000)),
+            ("bash_timeout_s", json!(1.0)),
+            ("bash_timeout_s", json!(86400.0)),
+            ("retry_budget_s", json!(1.0)),
+            ("retry_budget_s", json!(86400.0)),
+            ("request_max_retries", json!(0)),
+            ("request_max_retries", json!(100)),
+            ("stream_max_retries", json!(0)),
+            ("stream_max_retries", json!(100)),
+            ("stream_idle_timeout_ms", json!(1)),
+            ("stream_idle_timeout_ms", json!(86_400_000)),
+        ] {
+            validate_advanced(&obj(json!({key: value})))
+                .unwrap_or_else(|error| panic!("{key}={value}: {error:?}"));
+        }
+        assert_error(
+            json!({"image_max_bytes": 1023}),
+            "Invalid image byte limit.",
+        );
+        assert_error(
+            json!({"image_max_bytes": 1024.0}),
+            "Invalid image byte limit.",
+        );
+        assert_error(
+            json!({"bash_timeout_s": 0}),
+            "bash_timeout_s must be 1–86400 seconds.",
+        );
+        assert_error(
+            json!({"retry_budget_s": 86401}),
+            "retry_budget_s must be 1–86400 seconds.",
+        );
+        assert_error(
+            json!({"request_max_retries": 101}),
+            "request_max_retries must be 0–100 retries.",
+        );
+        assert_error(
+            json!({"stream_max_retries": 1.0}),
+            "stream_max_retries must be 0–100 retries.",
+        );
+        assert_error(
+            json!({"stream_idle_timeout_ms": 86_400_001}),
+            "stream_idle_timeout_ms must be 1–86400000 milliseconds.",
+        );
+        assert_error(
+            json!({"unbounded_connection_retries": 1}),
+            "unbounded_connection_retries must be true or false.",
+        );
+        assert_error(
+            json!({"request_extra": []}),
+            "request_extra must be a JSON object.",
+        );
+        assert_error(
+            json!({"shell_environment_policy": "all"}),
+            "shell_environment_policy must be a JSON object.",
+        );
+        assert_error(json!({"auth": "bad"}), "Unknown authentication method.");
+        assert_error(
+            json!({"user_agent": ""}),
+            "User-Agent must be a nonempty header value, or null for the default.",
+        );
+        assert_error(
+            json!({"user_agent": "a\u{7f}"}),
+            "User-Agent must be a nonempty header value, or null for the default.",
+        );
+        assert_error(
+            json!({"user_agent": "a".repeat(513)}),
+            "User-Agent must be a nonempty header value, or null for the default.",
+        );
+        assert_error(
+            json!({"service_tier": "has whitespace"}),
+            "Service tier must be a nonempty name, or null to leave it unspecified.",
+        );
+        assert_error(
+            json!({"service_tier": ""}),
+            "Service tier must be a nonempty name, or null to leave it unspecified.",
+        );
+        assert_error(
+            json!({"service_tier": "a".repeat(101)}),
+            "Service tier must be a nonempty name, or null to leave it unspecified.",
+        );
+        assert_error(
+            json!({"unknown_setting": "a".repeat(1001)}),
+            "Invalid unknown_setting.",
+        );
+    }
+
+    #[test]
+    fn validate_advanced_model_options_limits() {
+        validate_advanced(&obj(json!({
+            "model_options": {"gpt-5": {"context_window": 1}}
+        })))
+        .unwrap();
+        assert_error(
+            json!({"model_options": {"": {"context_window": 1}}}),
+            "Invalid model options.",
+        );
+        assert_error(
+            json!({"model_options": {"gpt-5": {"api_base": "https://example.test"}}}),
+            "Invalid model options.",
+        );
+        let options = (0..201)
+            .map(|i| (format!("model-{i}"), json!({})))
+            .collect::<Map<_, _>>();
+        assert_error(
+            json!({"model_options": options}),
+            "Model options must be an object of model IDs.",
+        );
+        let long_model = "m".repeat(1001);
+        assert_error(
+            json!({"model_options": {long_model: {}}}),
+            "Invalid model options.",
+        );
+    }
+
     #[test]
     fn validate_advanced_checks_types_bounds_and_recursion() {
         validate_advanced(&obj(json!({

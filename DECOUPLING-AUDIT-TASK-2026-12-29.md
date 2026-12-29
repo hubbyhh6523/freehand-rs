@@ -14,7 +14,7 @@
 | **P1-2** | **已完成** | 耦合残留 / 隐性环 | 已将纯校验实现和 provider 标识常量下沉到 `config_rules`；其仅依赖 `repo_ops`，已退出 15 模块强连通分量。 |
 | **P2-1** | **已完成** | 边界守卫盲点 | `scripts/check_boundaries.py` 的 `super::` 与 `crate::*` 检测仅对 `workbench_state_rules` 和 `config_rules` 生效，`model_catalog`/`repo_ops`/`workbench_host` 等受保护模块可借 `use super::...` 静默绕过硬禁令 |
 | **P2-2** | **中 (P2)** | CI / 文档基线不一致 | `.github/workflows/boundaries.yml` 漏跑 `tests/web_session_lifecycle.js` 与 `tests/web_trace.js`；`ARCHITECTURE.md` 存在多处过期测试数字、混用“本轮”与错乱的子章节编号（`## 6` 下仍为 `### 4.1~4.4`） |
-| **P2-3** | **中 (P2)** | 测试缺口 | `src/config_rules.rs` 仅 2 项单测，未覆盖 `gateway`、`compaction`/`judge`/`memory` 委托、`user_agent`/`service_tier`/各数值上下界、`urlsplit` 控制字符清洗及 `WorkbenchError` 状态码断言 |
+| **P2-3** | **已完成** | 测试缺口 | `config_rules` 已补齐 endpoint、gateway、子规则委托、字符串/数值边界和 model_options 覆盖，共 7 项主题测试。 |
 | **P3-1** | **低 (P3)** | 耦合残留（下阶段） | `daemon ↔ server` 独立 2 模块双向环（仅 1 处 `make_server` 工厂调用）与 `present ↔ session` 低成本双向依赖残留 |
 
 ---
@@ -229,6 +229,14 @@ impl Drop for SavedEnvVar { ... }
 - `cargo test -j 2 --bin freehand config_rules` 全部通过（exit 0），覆盖上述全部校验分支。
 - `cargo fmt --check`、`cargo clippy -j 2 --all-targets -- -D warnings`、`python3 scripts/check_boundaries.py` 全绿（基线无任何变动）。
 
+#### 6. 实施结果（2026-12-29）
+
+- **已完成**：仅修改 `src/config_rules.rs` 的 `#[cfg(test)] mod tests`，新增 5 个主题测试并保留原 2 个测试，共 **7 项**；生产函数签名、校验规则、错误文案和边界基线未修改。
+- **覆盖内容**：endpoint 清洗/协议/凭据/查询串/片段/空 host/坏括号/非字符串及 `WorkbenchError` 状态码与 code；gateway 字段、端点、accounts 和环境变量名；`compaction`/`judge`/`memory` 委托成功与错误透传；认证、User-Agent、service tier、对象类型、整数/浮点和全部数值上下界；递归 `model_options` 的空名、非法字段、数量上限和超长模型名。
+- **实测**：`cargo test -j 2 --bin freehand config_rules` **7 passed / 0 failed**；`cargo test -j 2` **841 passed / 0 failed**；`cargo test -j 2 --test pty` **2 passed / 0 failed**；`cargo fmt --check`、`cargo clippy -j 2 --all-targets -- -D warnings`、`python3 scripts/test_layers.py`（9/9）和 `python3 scripts/check_boundaries.py` 均通过。
+- **基线**：`scripts/boundaries-baseline.json` 未变化；边界指标仍为 60 modules / 244 edges / 9 bidirectional / pub 1726+558。
+- **本地提交**：测试与本任务说明一并提交；commit hash 在交付报告中给出。当前未推送、未重启服务。
+
 ---
 
 ### P3-1：后续低成本双向依赖清理（`daemon ↔ server` 与 `present ↔ session`）
@@ -264,7 +272,7 @@ impl Drop for SavedEnvVar { ... }
 
 1. **先修 P1-1（`server::tests` 环境隔离）**：改动仅限 `src/server.rs` 测试代码，10 分钟内即可让当前容器与云端环境下的全量 `cargo test -j 2` 恢复 100% 全绿，为后续所有解耦改动提供无噪声的回归底座。
 2. **接着修 P2-3（补齐 `config_rules` 规则测试）**：P1-2 已完成，继续为纯规则边界补充分支级回归保护。
-3. **收尾 P2-2（CI + `ARCHITECTURE.md` 同步）与 P3-1（`daemon ↔ server` 等下一批解耦）**。
+3. **收尾 P3-1（`daemon ↔ server` 等下一批解耦）**。
 
 ---
 
