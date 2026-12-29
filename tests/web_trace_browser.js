@@ -13,6 +13,7 @@ const root = path.resolve(__dirname, "..");
 const source = fs.readFileSync(path.join(root, "src/web/app.js"), "utf8");
 const css = fs.readFileSync(path.join(root, "src/web/app.css"), "utf8");
 const i18n = fs.readFileSync(path.join(root, "src/web/i18n.js"), "utf8");
+const traceView = fs.readFileSync(path.join(root, "src/web/trace-view.js"), "utf8");
 function extract(name) {
   // These top-level declarations end with a closing brace in column one.
   const match = source.match(new RegExp(`^function ${name}\\([^\\n]*\\) \\{[^\\n]*\\}[ \\t]*$`, "m"))
@@ -21,7 +22,7 @@ function extract(name) {
   return match[0];
 }
 const names = ["add", "closeBlocks", "group", "traceId", "traceTime", "traceMetadata", "traceThought", "traceEndThought", "traceTool", "traceUpdate",
-  "endGroup", "step", "toolDescription", "addTool", "endTool", "activeTool", "rollbackCall", "show", "showEvent", "replay", "olderFragment", "drawOpening", "streamBootChanged", "usageParts", "drawUsage", "drawSessionElapsed", "applyTheme", "showMatch"];
+  "endGroup", "step", "toolDescription", "addTool", "endTool", "activeTool", "rollbackCall", "show", "showEvent", "replay", "olderFragment", "drawOpening", "streamBootChanged", "drawUsage", "drawSessionElapsed", "applyTheme", "showMatch"];
 const app = names.map(extract).join("\n\n");
 
 // All UI not under test is stubbed; the DOM, events, fragment, selectors, disclosure
@@ -32,7 +33,7 @@ const $ = id => document.getElementById(id);
 let view;
 const finder = { ranges: [], at: -1 };
 const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
-const duration = s => Math.round(s) + "s";
+const duration = TraceView.duration;
 const icon = () => document.createElementNS("http://www.w3.org/2000/svg", "svg");
 const nearBottom = () => true, toBottom = () => {}, syncLatest = () => {};
 const atWork = state => Boolean(state && (state.busy || state.elsewhere));
@@ -93,12 +94,36 @@ function contrast(foreground, background) {
 `;
 const tests = String.raw`
 test('usage reports fresh input, output, truncating cache and optional reasoning', () => {
-  const s = {turn_id:'a', usage_complete:true, usage:{fresh_input:55, output:13, cache_read:40, cache_write:20, reasoning:3}};
-  eq(usageParts(s).join(' · '), '↑ 55 · ↓ 13 · Cache 34% · Reasoning 3', 'reported fields');
-  eq(usageParts({usage:{fresh_input:0,output:0,cache_read:0,cache_write:0},usage_complete:true}).join(' · '), '↑ 0 · ↓ 0', 'reported zero preserved, empty cache hidden');
-  eq(usageParts({usage:{output:4},usage_complete:false}).join(' · '), '↓ 4 · partial', 'missing input stays missing');
-  eq(usageParts({usage:{fresh_input:1,cache_read:1},usage_complete:true}).join(' · '), '↑ 1', 'missing write omits rate');
-  eq(usageParts({usage:{},usage_complete:false}).length, 0, 'no invented usage');
+  const s = {freshInput:55, output:13, cacheRead:40, cacheWrite:20, reasoning:3, complete:true};
+  eq(TraceView.usageParts(s).join(' · '), '↑ 55 · ↓ 13 · Cache 34% · Reasoning 3', 'reported fields');
+  eq(TraceView.usageParts({freshInput:0,output:0,cacheRead:0,cacheWrite:0,complete:true}).join(' · '), '↑ 0 · ↓ 0', 'reported zero preserved, empty cache hidden');
+  eq(TraceView.usageParts({output:4,complete:false}).join(' · '), '↓ 4 · partial', 'missing input stays missing');
+  eq(TraceView.usageParts({freshInput:1,cacheRead:1,complete:true}).join(' · '), '↑ 1', 'missing write omits rate');
+  eq(TraceView.usageParts({complete:false}).length, 0, 'no invented usage');
+});
+
+test('TraceView global renders public chrome in the browser', () => {
+  for (const name of ['duration','usageParts','summaryModel','renderSummary','renderThought','renderUsage','createCard']) {
+    eq(typeof window.TraceView[name], 'function', name+' exported');
+  }
+  const {card, body} = TraceView.createCard(el);
+  const model = TraceView.summaryModel({live:true, items:[
+    {kind:'thought', identified:false, startedAtMs:0, endedAtMs:1000},
+    {kind:'tool', failed:true, stopped:true, startedAtMs:1000, endedAtMs:2000}
+  ]});
+  check(model.shouldWrapCard && model.hasObservedThought, 'observed thought and card model');
+  eq(model.elapsedMs, null, 'live span hidden');
+  TraceView.renderSummary(card.querySelector('summary'), model, el);
+  check(card.querySelector('.trace-live-label').getAttribute('aria-label') === 'Running', 'running accessible');
+  check(card.querySelector('summary').textContent.includes('Thinking 1 observed · Tools 1 · 1 failed · 1 stopped'), 'summary counts');
+  const thought = el('div', 'trace-thought');
+  TraceView.renderThought(thought, {done:true, startedAtMs:0, endedAtMs:1000}, el, icon);
+  body.append(thought);
+  eq(thought.textContent, 'Thinking · completed · 1s', 'thought public chrome');
+  const usage = TraceView.renderUsage(TraceView.usageParts({output:4}), el);
+  eq(usage.getAttribute('aria-label'), 'Reported turn token usage', 'usage accessible');
+  eq(usage.querySelector('.usage-partial').textContent, 'partial', 'partial styled');
+  eq(TraceView.renderUsage([], el), undefined, 'no empty row');
 });
 
 test('historical, snapshot and duplicate live usage share one row', () => {
@@ -109,7 +134,7 @@ test('historical, snapshot and duplicate live usage share one row', () => {
   eq(log.querySelector('.turn-usage').previousElementSibling.textContent,'Answer','usage follows answer');
   show({type:'assistant',text:'duplicate event',turn_summary:s});
   count(log,'.turn-usage',1);
-  eq(document.getElementById('session-elapsed').textContent,'61s','snapshot duration');
+  eq(document.getElementById('session-elapsed').textContent,'1m 1s','snapshot duration');
   drawOpening({history:[{type:'assistant',text:'Old'}],state:{busy:false}});
   count(log,'.turn-usage',0);
   check(document.getElementById('session-elapsed').hidden,'old history does not invent duration');
@@ -1020,7 +1045,7 @@ async function main() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "freehand-trace-browser-"));
   try {
     const fixture = path.join(dir, "trace.html");
-    const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css.replace(/<\/style/gi, "<\\/style")}</style></head><body><header id="head"><button id="menu"></button><div class="head-context"><span id="crumb"></span><div class="title-capsule"><h1 id="title" tabindex="0">Conversation</h1><span id="session-elapsed" hidden></span></div></div><div class="head-tools"><button id="more"></button></div></header><main><div id="log"></div></main><input id="findtext"><span id="findcount"></span><pre id="results">NOT_RUN</pre><script>${(harness + "\n" + app + "\n" + i18n + "\n" + tests).replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
+    const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css.replace(/<\/style/gi, "<\\/style")}</style></head><body><header id="head"><button id="menu"></button><div class="head-context"><span id="crumb"></span><div class="title-capsule"><h1 id="title" tabindex="0">Conversation</h1><span id="session-elapsed" hidden></span></div></div><div class="head-tools"><button id="more"></button></div></header><main><div id="log"></div></main><input id="findtext"><span id="findcount"></span><pre id="results">NOT_RUN</pre><script>${(traceView + "\n" + harness + "\n" + app + "\n" + i18n + "\n" + tests).replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
     // Chrome has a minimum outer window width, so use a real 320px iframe viewport.
     const escaped = html.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
     fs.writeFileSync(fixture, `<!doctype html><html><body><pre id="results">NOT_RUN</pre><iframe style="border:0;width:320px;height:800px" srcdoc="${escaped}"></iframe></body></html>`);

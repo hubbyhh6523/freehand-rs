@@ -383,43 +383,21 @@ const short = (path) => path === null ? "No project" : view.overview && path.sta
   ? "~" + path.slice(view.overview.home.length) : path;
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
-function duration(s) {
-  s = Math.round(s);
-  return s >= 3600 ? `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`
-    : s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`;
-}
-
-// These totals are reported values, not the context-window estimate or cost ledger.
-function usageParts(summary) {
-  if (!summary || typeof summary !== "object" || !summary.usage || typeof summary.usage !== "object") return [];
-  const u = summary.usage;
-  const valid = n => Number.isSafeInteger(n) && n >= 0;
-  const parts = [];
-  if (valid(u.fresh_input)) parts.push(`↑ ${u.fresh_input.toLocaleString()}`);
-  if (valid(u.output)) parts.push(`↓ ${u.output.toLocaleString()}`);
-  if ([u.fresh_input, u.cache_read, u.cache_write].every(valid)) {
-    const total = u.fresh_input + u.cache_read + u.cache_write;
-    if (Number.isSafeInteger(total) && total > 0 && (u.cache_read > 0 || u.cache_write > 0)) {
-      parts.push(`Cache ${Math.floor(100 * u.cache_read / total)}%`);
-    }
-  }
-  if (valid(u.reasoning)) parts.push(`Reasoning ${u.reasoning.toLocaleString()}`);
-  if (parts.length && summary.usage_complete !== true) parts.push("partial");
-  return parts;
-}
+const duration = TraceView.duration;
 
 function drawUsage(summary) {
-  const parts = usageParts(summary);
+  // Only reported usage is passed to the view; never substitute estimated totals.
+  if (!summary || typeof summary !== "object" || !summary.usage || typeof summary.usage !== "object") return;
+  const usage = summary.usage;
+  const parts = TraceView.usageParts({ freshInput: usage.fresh_input, output: usage.output,
+    cacheRead: usage.cache_read, cacheWrite: usage.cache_write, reasoning: usage.reasoning,
+    complete: summary.usage_complete });
   if (!parts.length) return;
   const id = traceId(summary.turn_id);
   view.usageIds ||= new Set();
   if (id && view.usageIds.has(id)) return;
   if (id) view.usageIds.add(id);
-  const row = el("div", "turn-usage");
-  row.setAttribute("aria-label", "Reported turn token usage");
-  row.title = "Fresh input excludes reported cache reads and writes; output includes any reasoning tokens. Partial means some request usage was not reported.";
-  for (const part of parts) row.append(el("span", part === "partial" ? "usage-partial" : "", part));
-  add(row);
+  add(TraceView.renderUsage(parts, el));
 }
 
 function drawSessionElapsed(elapsed) {
@@ -946,20 +924,9 @@ function traceThought(data = {}) {
   if (data.snapshot && !view.replaying) view.callNodes?.add(row);
   traceMetadata(row, data);
   row.traceDone ||= Boolean(data.thought_done);
-  row.dataset.traceState = row.traceDone ? "completed" : "running";
-  // Rebuild only the public chrome: thought text must never be placed in the DOM.
-  row.textContent = "";
-  const thoughtIcon = icon("activity");
-  thoughtIcon.classList.add("trace-thought-icon");
-  thoughtIcon.setAttribute("aria-hidden", "true");
-  row.append(thoughtIcon, el("span", "trace-thought-label", "Thinking"),
-    el("span", "trace-thought-state", row.traceDone ? " · completed" : " · running"));
-  if (traceTime(row.started_at_ms) !== null && traceTime(row.ended_at_ms) !== null
-    && row.ended_at_ms >= row.started_at_ms) {
-    const took = el("span", "trace-thought-duration", ` · ${duration((row.ended_at_ms - row.started_at_ms) / 1000)}`);
-    took.title = "Duration estimated from server wall-clock timestamps; clock changes can affect it.";
-    row.append(took);
-  }
+  // Thought content stays in the event handler; the view receives public metadata only.
+  TraceView.renderThought(row, { done: row.traceDone, startedAtMs: traceTime(row.started_at_ms),
+    endedAtMs: traceTime(row.ended_at_ms) }, el, icon);
   if (!row.traceDone) {
     view.traceThoughtOpen = true;
     view.traceThoughtRow = row;
@@ -991,51 +958,28 @@ function traceTool(tool) {
 
 function traceUpdate(box) {
   if (!box) return;
-  const thoughts = box.querySelectorAll(".trace-thought").length;
-  const tools = box.querySelectorAll("[data-trace-kind=tool]").length;
+  // Build a fresh public model from surviving rows, so rollback needs no parallel state.
+  const items = [...box.querySelectorAll("[data-trace-kind]")].map(row => ({
+    kind: row.dataset.traceKind,
+    identified: Boolean(row.dataset.traceIdentified),
+    startedAtMs: traceTime(row.started_at_ms),
+    endedAtMs: traceTime(row.ended_at_ms),
+    failed: row.classList.contains("failed"),
+    stopped: row.classList.contains("stopped"),
+  }));
+  const model = TraceView.summaryModel({ live: box.classList.contains("live"), items });
   let card = box.parentNode?.matches?.(".trace-body") ? box.parentNode.parentNode : null;
-  if (thoughts + tools < 2) {
+  if (!model.shouldWrapCard) {
     if (card) { card.before(box); card.remove(); }
     return;
   }
   if (!card) {
-    card = el("details", "trace-card");
-    const summary = el("summary");
-    const body = el("div", "trace-body");
-    card.append(summary, body);
+    const created = TraceView.createCard(el);
+    card = created.card;
     box.before(card);
-    body.append(box);
+    created.body.append(box);
   }
-  const rows = [...box.querySelectorAll("[data-trace-kind]")];
-  const observed = rows.some((row) => row.dataset.traceKind === "thought" && !row.dataset.traceIdentified);
-  const failed = box.querySelectorAll('[data-trace-kind=tool].failed').length;
-  const stopped = box.querySelectorAll('[data-trace-kind=tool].stopped').length;
-  let elapsed = "";
-  if (!box.classList.contains("live") && rows.length && rows.every((row) =>
-    traceTime(row.started_at_ms) !== null && traceTime(row.ended_at_ms) !== null && row.ended_at_ms >= row.started_at_ms)) {
-    const start = Math.min(...rows.map((row) => row.started_at_ms));
-    const end = Math.max(...rows.map((row) => row.ended_at_ms));
-    elapsed = ` · ${duration((end - start) / 1000)} elapsed`;
-  }
-  const summary = card.firstChild;
-  summary.textContent = "";
-  if (box.classList.contains("live")) {
-    const dot = el("span", "trace-live-dot");
-    dot.setAttribute("aria-hidden", "true");
-    summary.append(dot);
-    // An accessible name keeps the running state out of summary.textContent.
-    const label = el("span", "trace-live-label");
-    label.setAttribute("role", "img");
-    label.setAttribute("aria-label", "Running");
-    label.setAttribute("style", "position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0");
-    summary.append(label);
-  }
-  summary.append(el("span", "trace-counts", `Thinking ${thoughts}${observed ? " observed" : ""} · Tools ${tools}`));
-  if (failed) summary.append(el("span", "trace-failed", ` · ${failed} failed`));
-  if (stopped) summary.append(el("span", "trace-stopped", ` · ${stopped} stopped`));
-  if (elapsed) summary.append(el("span", "trace-elapsed", elapsed));
-  summary.title = [observed ? "Thinking counts observed fragments; providers may split or omit them." : "",
-    elapsed ? "Elapsed is the span of recorded server wall-clock timestamps; clock changes can affect it." : ""].filter(Boolean).join(" ");
+  TraceView.renderSummary(card.firstChild, model, el);
 }
 
 function endGroup() {

@@ -106,6 +106,7 @@ class Element {
 }
 
 const source = fs.readFileSync(path.join(__dirname, "../src/web/app.js"), "utf8");
+const traceViewSource = fs.readFileSync(path.join(__dirname, "../src/web/trace-view.js"), "utf8");
 function extract(name) {
   // The browser functions are top-level declarations with a closing brace in column one.
   const match = source.match(new RegExp(`^function ${name}\\([^\\n]*\\) \\{[^\\n]*\\}[ \\t]*$`, "m"))
@@ -124,9 +125,30 @@ function setup() {
   };
   const add = (node, where) => (where || log).appendChild(node);
   const context = vm.createContext({ view, log, el, add, clearTimeout, document: { createElement: (tag) => new Element(tag) }, icon: () => el("svg") });
-  const names = ["duration", "group", "traceId", "traceTime", "traceMetadata", "traceThought", "traceEndThought", "traceTool", "traceUpdate", "endGroup", "step", "toolDescription", "addTool", "endTool", "rollbackCall"];
+  // Load as a browser script, so app.js sees the same global as production.
+  vm.runInContext(traceViewSource, context, { filename: "trace-view.js" });
+  const thoughtModels = [], summaryThoughtModels = [];
+  const summaryModel = context.TraceView.summaryModel;
+  context.TraceView.summaryModel = (model) => {
+    for (const item of model.items.filter(item => item.kind === "thought")) {
+      summaryThoughtModels.push(item);
+      assert.deepEqual(Object.keys(item).filter(key => !["kind", "identified", "startedAtMs", "endedAtMs", "done", "failed", "stopped"].includes(key)), [],
+        "summary thought model must contain public metadata only");
+    }
+    return summaryModel(model);
+  };
+  const renderThought = context.TraceView.renderThought;
+  context.TraceView.renderThought = (row, model, ...args) => {
+    thoughtModels.push(model);
+    assert.deepEqual(Object.keys(model).filter(key => !["done", "startedAtMs", "endedAtMs"].includes(key)), [],
+      "thought render model must contain public metadata only");
+    return renderThought(row, model, ...args);
+  };
+  // The extracted app functions share the production formatter.
+  context.duration = context.TraceView.duration;
+  const names = ["group", "traceId", "traceTime", "traceMetadata", "traceThought", "traceEndThought", "traceTool", "traceUpdate", "endGroup", "step", "toolDescription", "addTool", "endTool", "rollbackCall"];
   vm.runInContext(names.map(extract).join("\n\n"), context, { filename: "app.js" });
-  return { ...context, view, log };
+  return { ...context, view, log, thoughtModels, summaryThoughtModels, rawTraceView: { summaryModel, renderThought } };
 }
 
 const thoughts = (node) => node.querySelectorAll(".trace-thought");
@@ -146,6 +168,71 @@ function addTracedTool(app, command = "printf hello") {
   app.traceTool(tool);
   return tool;
 }
+
+test("TraceView summary models cover empty, live, statuses and recorded spans", () => {
+  const { rawTraceView } = setup();
+  const model = (live, items) => JSON.parse(JSON.stringify(rawTraceView.summaryModel({ live, items })));
+  const empty = { shouldWrapCard: false, live: false, thoughtCount: 0,
+    hasObservedThought: false, toolCount: 0, failedCount: 0, stoppedCount: 0, elapsedMs: null };
+  assert.deepEqual(model(false, []), empty);
+  assert.deepEqual(model(true, []), { ...empty, live: true });
+  const items = [
+    { kind: "thought", identified: true, startedAtMs: 1000, endedAtMs: 2000 },
+    { kind: "thought", identified: false, startedAtMs: 0, endedAtMs: 500 },
+    { kind: "tool", failed: true, startedAtMs: 3000, endedAtMs: 4000 },
+    { kind: "tool", stopped: true, startedAtMs: 2000, endedAtMs: 3000 },
+  ];
+  const expected = { shouldWrapCard: true, live: false, thoughtCount: 2, hasObservedThought: true,
+    toolCount: 2, failedCount: 1, stoppedCount: 1, elapsedMs: 4000 };
+  assert.deepEqual(model(false, items), expected);
+  assert.deepEqual(model(true, items), { ...expected, live: true, elapsedMs: null });
+  assert.equal(model(false, [items[0]]).shouldWrapCard, false);
+  assert.equal(model(false, [items[0]]).hasObservedThought, false);
+  assert.doesNotMatch(JSON.stringify(model(false, [{ ...items[0], text: "SECRET_SUMMARY_BODY" }])), /SECRET_SUMMARY_BODY/);
+  assert.equal(model(false, [{ kind: "tool", startedAtMs: 0, endedAtMs: 0 }]).elapsedMs, 0);
+  for (const [start, end] of [[undefined, 1], [0, undefined], [null, 1], [-1, 1],
+    [NaN, 1], [0, Infinity], ["0", 1], [2, 1]]) {
+    assert.equal(model(false, [...items, { kind: "tool", startedAtMs: start, endedAtMs: end }]).elapsedMs, null,
+      `invalid or missing span ${String(start)}..${String(end)}`);
+  }
+});
+
+test("TraceView usage only reports valid fields and marks incomplete usage partial", () => {
+  const { TraceView } = setup();
+  const parts = usage => Array.from(TraceView.usageParts(usage));
+  assert.deepEqual(parts(null), []);
+  assert.deepEqual(parts({ complete: false }), []);
+  assert.deepEqual(parts({ freshInput: 55, output: 13, cacheRead: 40, cacheWrite: 20,
+    reasoning: 3, complete: true }), ["↑ 55", "↓ 13", "Cache 34%", "Reasoning 3"]);
+  assert.deepEqual(parts({ freshInput: 0, output: 0, cacheRead: 0, cacheWrite: 0, complete: true }), ["↑ 0", "↓ 0"]);
+  assert.deepEqual(parts({ output: 4 }), ["↓ 4", "partial"]);
+  assert.deepEqual(parts({ freshInput: 1, cacheRead: 1, complete: true }), ["↑ 1"]);
+  assert.deepEqual(parts({ freshInput: 1, cacheWrite: 1, complete: false }), ["↑ 1", "partial"]);
+  assert.deepEqual(parts({ freshInput: -1, output: 1.5, cacheRead: 0, cacheWrite: 0, reasoning: NaN }), []);
+  assert.deepEqual(parts({ freshInput: Number.MAX_SAFE_INTEGER, cacheRead: 1, cacheWrite: 0, complete: true }),
+    [`↑ ${Number.MAX_SAFE_INTEGER.toLocaleString()}`]);
+});
+
+test("thought render model contains only public metadata", () => {
+  const app = setup();
+  app.traceThought({ thought_id: "private", delta: "SECRET_MODEL_BODY", text: "SECRET_MODEL_TEXT",
+    started_at_ms: 0, ended_at_ms: 1000, thought_done: true });
+  app.traceThought({ delta: "SECRET_SECOND_BODY", started_at_ms: 1000 });
+  if (source.includes("TraceView.summaryModel")) {
+    assert.ok(app.summaryThoughtModels.length, "app passes thought models to TraceView.summaryModel");
+    assert.doesNotMatch(JSON.stringify(app.summaryThoughtModels), /SECRET_/);
+  }
+  if (source.includes("TraceView.renderThought")) {
+    assert.ok(app.thoughtModels.length, "app passes a model to TraceView.renderThought");
+    assert.doesNotMatch(JSON.stringify(app.thoughtModels), /SECRET_MODEL_/);
+  }
+  assert.doesNotMatch(snapshot(app.log), /SECRET_/);
+  // Even an unexpected body field must never be rendered by the module itself.
+  const row = new Element("div");
+  const el = (tag, cls, text) => { const node = new Element(tag); node.className = cls || ""; if (text !== undefined) node.textContent = text; return node; };
+  app.rawTraceView.renderThought(row, { done: true, startedAtMs: 0, endedAtMs: 0, text: "SECRET_DIRECT_BODY" }, el, () => el("svg"));
+  assert.doesNotMatch(snapshot(row), /SECRET_DIRECT_BODY/);
+});
 
 test("consecutive thought chunks share one block, never expose text, and end starts a new block", () => {
   const app = setup();
