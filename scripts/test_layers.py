@@ -62,7 +62,59 @@ class LayerTests(unittest.TestCase):
             with self.subTest(source=source):
                 edges = module_edges("workbench_state_rules", strip_rust(source), modules)
                 self.assertEqual(edges, expected)
-                self.assertEqual(len(compare_layers({"edges": [["workbench_state_rules", target] for target in edges]})), len(expected))
+                expected_failures = len(expected) + ("wildcard_root_import" in expected)
+                self.assertEqual(
+                    len(compare_layers({"edges": [["workbench_state_rules", target] for target in edges]})),
+                    expected_failures,
+                )
+
+    def test_guarded_modules_detect_super_imports_and_enforce_boundaries(self):
+        modules = {
+            "model_catalog",
+            "repo_ops",
+            "workbench_host",
+            "server",
+            "connections",
+            "workbench",
+            "ui",
+        }
+        cases = [
+            ("model_catalog", "server"),
+            ("repo_ops", "server"),
+            ("workbench_host", "server"),
+            ("server", "ui"),
+            ("connections", "workbench"),
+            ("workbench", "server"),
+        ]
+        for source, target in cases:
+            with self.subTest(source=source, target=target):
+                edges = module_edges(source, strip_rust(f"use super::{target};"), modules)
+                self.assertEqual(edges, {target})
+                self.assertEqual(
+                    len(compare_layers({"edges": [[source, target]]})), 1
+                )
+
+        edges = module_edges(
+            "server", strip_rust("use super::{ui, *};"), modules
+        )
+        self.assertEqual(edges, {"ui", "wildcard_root_import"})
+        self.assertEqual(
+            len(compare_layers({"edges": [["server", target] for target in edges]})),
+            2,
+        )
+        for source in [
+            "model_catalog",
+            "repo_ops",
+            "workbench_host",
+            "connections",
+            "workbench",
+        ]:
+            with self.subTest(source=source):
+                expected_failures = 1 + (source == "model_catalog")
+                self.assertEqual(
+                    len(compare_layers({"edges": [[source, "wildcard_root_import"]]})),
+                    expected_failures,
+                )
 
     def test_config_rules_break_connections_workbench_cycle(self):
         self.assertEqual(
@@ -89,7 +141,7 @@ class LayerTests(unittest.TestCase):
         self.assertEqual(edges, {"workbench", "wildcard_root_import"})
         self.assertEqual(
             len(compare_layers({"edges": [["config_rules", t] for t in edges]})),
-            2,
+            3,
         )
 
     def test_repo_ops_and_host_port_stay_independent(self):

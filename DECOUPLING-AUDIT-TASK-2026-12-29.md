@@ -157,6 +157,14 @@ impl Drop for SavedEnvVar { ... }
 - `scripts/test_layers.py` 新增回归测试，验证对 `model_catalog`、`repo_ops`、`workbench_host`、`server`、`connections`、`workbench` 注入 `use super::<forbidden>;` 或 `use super::*;` 均被 `module_edges` 捕获并被 `compare_layers` 拒绝。
 - `python3 scripts/test_layers.py` 与 `python3 scripts/check_boundaries.py` 全绿，且不引入误报导致现有基线发生无意义变动。
 
+#### 6. 实施结果（2026-12-29）
+
+- **已完成**：`scripts/check_boundaries.py` 新增 `GUARDED_MODULES`，对 `model_catalog`、`repo_ops`、`workbench_host`、`workbench_state_rules`、`config_rules`、`server`、`connections`、`control`、`gitflow`、`workbench` 统一解析 `super::X`、`use super::{...}`、`crate::*` / `super::*`，并对受保护模块的根通配导入报错。
+- **已完成**：`scripts/test_layers.py` 新增受保护模块回归测试，覆盖 `model_catalog`、`repo_ops`、`workbench_host`、`server`、`connections`、`workbench` 的 `super::` 违规依赖与根通配导入；原有规则层测试同步适配新增通配导入硬禁令。
+- **未改变**：`boundaries-baseline.json` schema、CLI 参数、现有模块边/公开面/路由/SSE 基线，以及测试模块剥离逻辑均未改变；合法嵌套模块的 Rust 生产代码未修改。
+- **实测**：`python3 -m py_compile scripts/check_boundaries.py scripts/test_layers.py` 通过；`python3 scripts/test_layers.py` **9/9 通过**；`python3 scripts/check_boundaries.py` 通过，指标仍为 **60 modules / 244 edges / 9 bidirectional / pub 1725+558**；`python3 scripts/check_boundaries.py --dump` 输出与基线一致；`git diff --check` 通过。
+- **未自动验证**：GitHub Actions 远端 runner 的实际执行结果：【待确认】（本次未推送）。
+
 ---
 
 ### P2-2：同步 CI 前端契约测试并清理 `ARCHITECTURE.md` 过时描述与章节编号

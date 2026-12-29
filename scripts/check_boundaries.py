@@ -260,21 +260,36 @@ _RULE_SUPER = re.compile(r"\bsuper::([A-Za-z_]\w*)")
 _RULE_ROOT_GLOB = re.compile(r"\b(?:crate|super)\s*::\s*\*")
 _RULE_GROUPED_SUPER = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?use\s+super::\{")
 
+# These modules have an explicit service boundary. Their `super::` and root
+# wildcard imports must be resolved like `crate::` references, not ignored.
+GUARDED_MODULES = {
+    "model_catalog",
+    "repo_ops",
+    "workbench_host",
+    "workbench_state_rules",
+    "config_rules",
+    "server",
+    "connections",
+    "control",
+    "gitflow",
+    "workbench",
+}
+
 
 def module_edges(name, text, modules):
     targets = set()
     for m in _PLAIN_CRATE.finditer(text):
         if m.group(1) in modules:
             targets.add(m.group(1))
-    strict_rule_module = name in {"workbench_state_rules", "config_rules"}
-    if strict_rule_module:
+    guarded_module = name in GUARDED_MODULES
+    if guarded_module:
         if _RULE_ROOT_GLOB.search(text):
             targets.add("wildcard_root_import")
         for m in _RULE_SUPER.finditer(text):
             if m.group(1) in modules:
                 targets.add(m.group(1))
     grouped = list(_GROUPED_USE.finditer(text))
-    if strict_rule_module:
+    if guarded_module:
         grouped += list(_RULE_GROUPED_SUPER.finditer(text))
     for m in grouped:
         open_index = m.end() - 1
@@ -293,7 +308,7 @@ def module_edges(name, text, modules):
                 cur += ch
         entries.append(cur)
         for entry in entries:
-            if strict_rule_module and entry.strip().startswith("*"):
+            if guarded_module and entry.strip().startswith("*"):
                 targets.add("wildcard_root_import")
             head = re.match(r"\s*([A-Za-z_]\w*)", entry)
             if head and head.group(1) in modules:
@@ -1155,6 +1170,11 @@ def compare_layers(rust):
             fails.append(
                 f"FAIL layers: config_rules -> {target} crosses its rule boundary; "
                 "only compaction, judge, memory, providers and repo_ops are allowed"
+            )
+        if source in GUARDED_MODULES and target == "wildcard_root_import":
+            fails.append(
+                f"FAIL layers: {source} uses a root wildcard import; "
+                "guarded modules must name their dependencies explicitly"
             )
         if source == "workbench_host" and target in host_forbidden:
             fails.append(
