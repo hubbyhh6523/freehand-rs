@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/check_boundaries.py --update",
-  "head_at_generation": "e52ebfe",
+  "head_at_generation": "9c0a17d",
   "modules": {
-    "count": 59,
+    "count": 60,
     "names": [
       "acp",
       "acp_mcp",
@@ -14,6 +14,7 @@
       "calltrace",
       "cli",
       "compaction",
+      "config_rules",
       "connections",
       "control",
       "copilot",
@@ -67,7 +68,7 @@
     ]
   },
   "edges": {
-    "count": 241,
+    "count": 244,
     "pairs": [
       [
         "acp",
@@ -294,8 +295,32 @@
         "providers"
       ],
       [
+        "config_rules",
+        "compaction"
+      ],
+      [
+        "config_rules",
+        "judge"
+      ],
+      [
+        "config_rules",
+        "memory"
+      ],
+      [
+        "config_rules",
+        "providers"
+      ],
+      [
+        "config_rules",
+        "repo_ops"
+      ],
+      [
         "connections",
         "auth"
+      ],
+      [
+        "connections",
+        "config_rules"
       ],
       [
         "connections",
@@ -311,11 +336,11 @@
       ],
       [
         "connections",
-        "session"
+        "repo_ops"
       ],
       [
         "connections",
-        "workbench"
+        "session"
       ],
       [
         "control",
@@ -955,7 +980,7 @@
       ],
       [
         "workbench",
-        "compaction"
+        "config_rules"
       ],
       [
         "workbench",
@@ -971,10 +996,6 @@
       ],
       [
         "workbench",
-        "judge"
-      ],
-      [
-        "workbench",
         "limits"
       ],
       [
@@ -983,19 +1004,11 @@
       ],
       [
         "workbench",
-        "memory"
-      ],
-      [
-        "workbench",
         "osutil"
       ],
       [
         "workbench",
         "present"
-      ],
-      [
-        "workbench",
-        "providers"
       ],
       [
         "workbench",
@@ -1056,10 +1069,6 @@
         "session"
       ],
       [
-        "connections",
-        "workbench"
-      ],
-      [
         "daemon",
         "server"
       ],
@@ -1078,9 +1087,9 @@
     ]
   },
   "pub": {
-    "item_count": 1727,
+    "item_count": 1725,
     "field_count": 558,
-    "crate_count": 76,
+    "crate_count": 84,
     "by_file": {
       "acp.rs": {
         "item": 13,
@@ -1117,6 +1126,10 @@
       "compaction.rs": {
         "item": 23,
         "field": 5
+      },
+      "config_rules.rs": {
+        "item": 0,
+        "field": 0
       },
       "connections.rs": {
         "item": 22,
@@ -1303,7 +1316,7 @@
         "field": 0
       },
       "workbench.rs": {
-        "item": 22,
+        "item": 20,
         "field": 1
       },
       "workbench_host.rs": {

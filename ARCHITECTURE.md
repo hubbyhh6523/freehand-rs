@@ -11,7 +11,7 @@
 | 入口/展示适配 | `main.rs`、`cli.rs`、`server.rs`、`ui.rs`、`tui.rs`、`src/web/app.js`、Electron 壳 | 命令/请求/输入采集、协议错误映射、DOM/终端展示 | 在展示模块中实现共享业务服务 |
 | 用例/状态编排 | `control.rs`、`agent.rs`、`workbench.rs`、`model_catalog.rs`、`workbench_host.rs` | 会话操作、执行生命周期、模型目录缓存及刷新、工作台宿主端口 | 让业务服务依赖具体页面或入口 |
 | 共享基础能力 | `repo_ops.rs`、`osutil.rs` | 仓库/命令执行、路径与 worktree 授权、系统平台能力 | 依赖入口、工作台、控制器或 gitflow |
-| 规则/值转换 | `present.rs`、`workbench_state_rules.rs`、`src/web/draft-rules.js`、`src/web/session-lifecycle.js` 等 | 模型标识/展示值转换、草稿规则、网页加载代次与流所有权 | 规则读写 DOM、存储或网络 |
+| 规则/值转换 | `present.rs`、`config_rules.rs`、`workbench_state_rules.rs`、`src/web/draft-rules.js`、`src/web/session-lifecycle.js` 等 | 模型标识/展示值转换、端点与高级配置校验、草稿规则、网页加载代次与流所有权 | 规则读写 DOM、存储或网络，或反向依赖入口/工作台/连接管理 |
 | 外部能力/持久化 | `providers.rs`、`connections.rs`、`session.rs`、`auth.rs`、`osutil.rs` 等 | 服务发现、模型调用、配置/会话持久化、系统能力 | 通过 UI 模块暴露业务能力 |
 
 这是按主要职责归类，不是严格的依赖 DAG。例如 `session.rs` 还包含会话业务规则，
@@ -21,18 +21,45 @@
 
 - `agent ↔ session`：状态所有权、会话加载与持久化仍交织；deferred 物化字段已归还 Agent，
   但扫描/持久化事实继续由 session 提供。本轮不宣称消灭该双向依赖。
-- `connections ↔ workbench`：目录与工作台刷新仍互相调用。
 - `app.js` 的全局 `view` 仍同时保存页面数据、请求状态与 DOM 引用；
   加载代次、流句柄和首事件等待已交给 `session-lifecycle.js`，但未拆出全局 store。
 
-当前静态提取为 **241 条模块依赖边、10 对双向依赖**（包括新增的 `workbench_state → workbench_state_rules`）。
+当前静态提取为 **244 条模块依赖边、9 对双向依赖**。本轮新增 `config_rules` 模块（承接原 `workbench.rs` 的
+`endpoint`/`validate_advanced`），新增 `connections/workbench → config_rules`、`connections → repo_ops`
+以及 `config_rules → compaction/judge/memory/providers/repo_ops` 共 8 条边，同时删除
+`connections → workbench` 和 `workbench → compaction/judge/memory/providers` 共 5 条边；
+`connections ↔ workbench` 双向依赖消除（10 对 → 9 对），公开面从 1727+558 降到 1725+558
+（`workbench.rs` 公开项 22 → 20，`config_rules.rs` 为 crate 内可见 0/0）。
 上一轮模型目录新增 4 条边；本轮 `repo_ops` 承接原 `workbench` 的仓库/命令/路径能力，
 新增 `control/gitflow/workbench/server → repo_ops`、`repo_ops → osutil` 以及
 `workbench/server → workbench_host → control`，同时删除 `control → workbench`、
 `gitflow → workbench`、`workbench → server` 三条边，双向依赖从 13 对降到 10 对。
 不能仅以总边数变化衡量分层效果。
 
-## 2. 工作台状态：规则与存储适配分离
+## 2. 配置校验规则：解除 `connections ↔ workbench` 双向依赖
+
+```text
+workbench ──→ connections ──┐
+    │                       ├→ config_rules → compaction / judge / memory / providers / repo_ops
+    └───────────────────────┘
+connections ────────────────→ repo_ops（WorkbenchError / require / require_status）
+```
+
+`connections.rs` 原本仅为了复用 `WorkbenchError`/`require`/`require_status` 与 `endpoint`/`validate_advanced`
+而反向依赖整个 `workbench.rs`。现在：
+
+- `src/config_rules.rs` 承接纯校验规则 `pub(crate) fn endpoint(&Value) -> repo_ops::Result<String>`
+  与 `pub(crate) fn validate_advanced(&Map<String, Value>) -> repo_ops::Result<()>`。
+  输入为借用的 JSON 值，输出为规范化后的端点字符串或 `WorkbenchError`；不做 I/O、不读写全局状态。
+- `connections.rs` 改从 `repo_ops` 导入 `WorkbenchError`/`require`/`require_status`
+  （保留 `pub use crate::repo_ops::WorkbenchError`），并从 `config_rules` 调用 `endpoint`/`validate_advanced`。
+- `workbench.rs` 通过 `config_rules` 调用上述两函数，同时移除不再直接使用的
+  `compaction`/`judge`/`memory`/`providers` 依赖及内部校验辅助函数。
+- `scripts/check_boundaries.py` 硬性禁止 `connections → workbench`，限制 `config_rules`
+  仅可依赖 `compaction/judge/memory/providers/repo_ops`（含 `super::` 与根通配导入检查），
+  并禁止 `repo_ops → connections`。
+
+## 3. 工作台状态：规则与存储适配分离
 
 ```text
 server / workbench → workbench_state（SQLite 事务与读写）
@@ -48,7 +75,7 @@ Python 兼容 JSON 序列化；不访问 SQLite、环境变量或其他项目模
 不需要在内存中预先复制整份 patch 或生成批量写入计划。
 `scripts/check_boundaries.py` 强制规则层不得反向依赖任何项目模块。
 
-## 3. 既有边界
+## 4. 既有边界
 
 ### 模型目录：入口依赖服务，不再依赖另一个入口
 
@@ -107,7 +134,7 @@ Node 使用 `module.exports`，不引入构建器或运行时依赖。
 会话切换及 DOM 恢复。存储键 `freehand.drafts/freehand.draftImages/freehand.draftFiles`
 和 `state.js` 的 `{changes, client, seq}` 同步协议均不变。
 
-## 4. 防止重新耦合
+## 5. 防止重新耦合
 
 ```bash
 python3 scripts/check_boundaries.py
@@ -128,7 +155,7 @@ cargo test --test pty
 - 新增硬约束：`server → ui` 禁止；`model_catalog` 只允许依赖
   `connections/present/session`；禁止重新引入 `control → workbench`、
   `gitflow → workbench`、`workbench → server`；`repo_ops` 不得依赖
-  `server/workbench/control/gitflow`；`workbench_host` 不得依赖 `server/workbench`。
+  `server/workbench/control/gitflow`；`workbench_host` 不得依赖 `server/workbench`；禁止重新引入 `connections → workbench`、`repo_ops → connections`，`config_rules` 只允许依赖 `compaction/judge/memory/providers/repo_ops`。
   这些规则不因修改基线而豁免。
 - 草稿测试检查固定导出面、无 I/O 依赖、脚本顺序、输入不变性、合并/删除/裁剪、
   附件原地变化、多标签合并及适配层存储失败行为。
@@ -152,7 +179,7 @@ cargo test --test pty
 Node/VM 测试不替代真实浏览器端到端测试；会话快速切换、SSE 首事件前离开、发送失败后导航、
 双标签页交互仍为人工未验证项。详细记录见 `VALIDATION-OPTIMIZATION.md`。
 
-## 5. 其他已固定的边界
+## 6. 其他已固定的边界
 
 ### 4.1 `repo_ops`：仓库、命令与路径基础能力
 
@@ -220,11 +247,10 @@ activeLease: null | { revision, stream, resolveReady, settled }
 交给生命周期对象；所有异步回调继续同时检查 `view.session === id` 与 `owns/isCurrent`。
 脚本顺序为 `state.js → draft-rules.js → session-lifecycle.js → app.js`。
 
-## 6. 后续拆分顺序
+## 7. 后续拆分顺序
 
 1. 继续减少 `agent ↔ session` 依赖，明确哪些是读取事实、哪些是状态修改。
 2. 拆 `app.js` 的页面状态与 DOM 控制器，沿用草稿规则和生命周期对象作为无副作用层。
-3. 逐步把 `connections ↔ workbench` 的刷新调用改为单向事件或窄端口。
-4. 对尚未覆盖的模块做递归依赖解析后再考虑子目录拆分。
+3. 对尚未覆盖的模块做递归依赖解析后再考虑子目录拆分。
 
 每步只改一个边界，先锁输入/输出和错误语义，再改内部实现；不要为了目录整齐做全仓移动。

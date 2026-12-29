@@ -3,17 +3,18 @@
 //!
 //! Python dicts stay `serde_json::Map` (insertion-ordered); error wording and statuses are the
 //! original `require()` / `WorkbenchError` ones. The pieces this module takes from
-//! workbench.py (`endpoint`, `validate_advanced`, `WorkbenchError`/`require`) live in the
-//! workbench module. Likewise `list_models` reproduces `ui.list_models`' fetch
+//! workbench.py (`WorkbenchError`/`require` in `repo_ops`, `endpoint`/`validate_advanced` in
+//! `config_rules`) are shared without depending on the workbench module. Likewise `list_models` reproduces `ui.list_models`' fetch
 //! (`ui._fetch_models`) without ui's in-memory cache (that is in the ui module).
 
 use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
+use crate::config_rules::{endpoint, validate_advanced};
+pub use crate::repo_ops::WorkbenchError;
+use crate::repo_ops::{require, require_status};
 use crate::session::plan_signs;
-pub use crate::workbench::WorkbenchError;
-use crate::workbench::{endpoint, require, require_status, validate_advanced};
 use crate::{auth, copilot, providers, session};
 
 pub type Result<T> = std::result::Result<T, WorkbenchError>;

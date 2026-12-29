@@ -64,8 +64,36 @@ class LayerTests(unittest.TestCase):
                 self.assertEqual(edges, expected)
                 self.assertEqual(len(compare_layers({"edges": [["workbench_state_rules", target] for target in edges]})), len(expected))
 
+    def test_config_rules_break_connections_workbench_cycle(self):
+        self.assertEqual(
+            len(compare_layers({"edges": [["connections", "workbench"]]})), 1
+        )
+        allowed = [
+            ["connections", "config_rules"],
+            ["connections", "repo_ops"],
+            ["workbench", "config_rules"],
+            ["config_rules", "compaction"],
+            ["config_rules", "judge"],
+            ["config_rules", "memory"],
+            ["config_rules", "providers"],
+            ["config_rules", "repo_ops"],
+        ]
+        self.assertEqual(compare_layers({"edges": allowed}), [])
+        for target in ["workbench", "connections", "server", "ui", "cli", "control", "session", "new_module"]:
+            with self.subTest(target=target):
+                self.assertEqual(
+                    len(compare_layers({"edges": [["config_rules", target]]})), 1
+                )
+        modules = {"config_rules", "workbench", "server"}
+        edges = module_edges("config_rules", strip_rust("use super::{workbench, *};"), modules)
+        self.assertEqual(edges, {"workbench", "wildcard_root_import"})
+        self.assertEqual(
+            len(compare_layers({"edges": [["config_rules", t] for t in edges]})),
+            2,
+        )
+
     def test_repo_ops_and_host_port_stay_independent(self):
-        for target in ["server", "workbench", "control", "gitflow"]:
+        for target in ["server", "workbench", "control", "gitflow", "connections"]:
             with self.subTest(source="repo_ops", target=target):
                 self.assertEqual(
                     len(compare_layers({"edges": [["repo_ops", target]]})), 1

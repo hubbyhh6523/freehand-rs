@@ -266,14 +266,15 @@ def module_edges(name, text, modules):
     for m in _PLAIN_CRATE.finditer(text):
         if m.group(1) in modules:
             targets.add(m.group(1))
-    if name == "workbench_state_rules":
+    strict_rule_module = name in {"workbench_state_rules", "config_rules"}
+    if strict_rule_module:
         if _RULE_ROOT_GLOB.search(text):
             targets.add("wildcard_root_import")
         for m in _RULE_SUPER.finditer(text):
             if m.group(1) in modules:
                 targets.add(m.group(1))
     grouped = list(_GROUPED_USE.finditer(text))
-    if name == "workbench_state_rules":
+    if strict_rule_module:
         grouped += list(_RULE_GROUPED_SUPER.finditer(text))
     for m in grouped:
         open_index = m.end() - 1
@@ -292,7 +293,7 @@ def module_edges(name, text, modules):
                 cur += ch
         entries.append(cur)
         for entry in entries:
-            if name == "workbench_state_rules" and entry.strip().startswith("*"):
+            if strict_rule_module and entry.strip().startswith("*"):
                 targets.add("wildcard_root_import")
             head = re.match(r"\s*([A-Za-z_]\w*)", entry)
             if head and head.group(1) in modules:
@@ -1121,12 +1122,14 @@ def compare_layers(rust):
     """Hard boundaries for extracted services; baselines cannot waive these rules."""
     fails = []
     catalog_dependencies = {"connections", "present", "session"}
+    config_rules_dependencies = {"compaction", "judge", "memory", "providers", "repo_ops"}
     forbidden = {
+        ("connections", "workbench"),
         ("control", "workbench"),
         ("gitflow", "workbench"),
         ("workbench", "server"),
     }
-    repo_ops_forbidden = {"server", "workbench", "control", "gitflow"}
+    repo_ops_forbidden = {"server", "workbench", "control", "gitflow", "connections"}
     host_forbidden = {"server", "workbench"}
     for source, target in rust["edges"]:
         if source == "server" and target == "ui":
@@ -1147,6 +1150,11 @@ def compare_layers(rust):
             fails.append(
                 f"FAIL layers: workbench_state_rules -> {target} crosses its rule boundary; "
                 "state rules must not depend on project modules"
+            )
+        if source == "config_rules" and target not in config_rules_dependencies:
+            fails.append(
+                f"FAIL layers: config_rules -> {target} crosses its rule boundary; "
+                "only compaction, judge, memory, providers and repo_ops are allowed"
             )
         if source == "workbench_host" and target in host_forbidden:
             fails.append(

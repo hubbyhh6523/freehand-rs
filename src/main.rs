@@ -21,6 +21,7 @@ mod calltrace;
 mod cli;
 #[allow(dead_code)]
 mod compaction;
+mod config_rules;
 #[allow(dead_code)]
 mod connections;
 #[allow(dead_code)]
