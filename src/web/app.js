@@ -1044,7 +1044,9 @@ function addTool(name, args) {
   }
   else cmd.textContent = `${name} ${JSON.stringify(args)}`;
   const status = el("span", "status", "running");
-  summary.append(toolIcon, cmd, status, el("span", "trace-view", "View ›"));
+  const traceView = el("span", "trace-view");
+  traceView.append(el("span", "trace-view-collapsed", "Details"), el("span", "trace-view-expanded", "Hide"));
+  summary.append(toolIcon, cmd, status, traceView);
   box.append(summary);
   if (description) {
     box.dataset.description = description;

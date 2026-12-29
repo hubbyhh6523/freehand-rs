@@ -2,16 +2,17 @@
 "use strict";
 
 // Run with: node tests/web_trace_browser.js
-// A static file:// fixture exercises the real app functions and CSS in Chromium.
+// A static file:// fixture exercises the real app functions, CSS, and i18n in Chromium.
 // No server, npm dependencies, application changes, or persistent profile are needed.
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { spawn } = require("node:child_process");
 
 const root = path.resolve(__dirname, "..");
 const source = fs.readFileSync(path.join(root, "src/web/app.js"), "utf8");
 const css = fs.readFileSync(path.join(root, "src/web/app.css"), "utf8");
+const i18n = fs.readFileSync(path.join(root, "src/web/i18n.js"), "utf8");
 function extract(name) {
   // These top-level declarations end with a closing brace in column one.
   const match = source.match(new RegExp(`^function ${name}\\([^\\n]*\\) \\{[^\\n]*\\}[ \\t]*$`, "m"))
@@ -20,7 +21,7 @@ function extract(name) {
   return match[0];
 }
 const names = ["add", "closeBlocks", "group", "traceId", "traceTime", "traceMetadata", "traceThought", "traceEndThought", "traceTool", "traceUpdate",
-  "endGroup", "step", "toolDescription", "addTool", "endTool", "activeTool", "rollbackCall", "show", "showEvent", "replay", "olderFragment", "drawOpening", "streamBootChanged", "usageParts", "drawUsage", "drawSessionElapsed"];
+  "endGroup", "step", "toolDescription", "addTool", "endTool", "activeTool", "rollbackCall", "show", "showEvent", "replay", "olderFragment", "drawOpening", "streamBootChanged", "usageParts", "drawUsage", "drawSessionElapsed", "applyTheme", "showMatch"];
 const app = names.map(extract).join("\n\n");
 
 // All UI not under test is stubbed; the DOM, events, fragment, selectors, disclosure
@@ -29,6 +30,7 @@ const harness = String.raw`
 const log = document.getElementById("log");
 const $ = id => document.getElementById(id);
 let view;
+const finder = { ranges: [], at: -1 };
 const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
 const duration = s => Math.round(s) + "s";
 const icon = () => document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -64,11 +66,29 @@ function count(root, selector, n) { eq(root.querySelectorAll(selector).length, n
 function summary(card, value) { eq(card.querySelector(':scope > summary').textContent, value, 'card summary'); }
 function start(command = 'echo ok', extra = {}) { show({ type: 'tool_start', name: 'bash', args: { command, ...extra } }); }
 function end(extra = {}) { show({ type: 'tool_end', ok: true, status: 'done', output: 'tool output', ...extra }); }
-const results = [];
-function test(name, fn) {
-  reset();
-  try { fn(); results.push({ name, ok: true }); }
-  catch (error) { results.push({ name, ok: false, error: error.stack || String(error) }); }
+const results = [], cases = [];
+function test(name, fn) { cases.push({name, fn}); }
+// i18n observes mutations and schedules its update on the next animation frame.
+const translationSettled = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+async function pressKey(key) {
+  parent.document.body.dataset.keyRequest = key;
+  const deadline = Date.now() + 3000;
+  while (parent.document.body.dataset.keyRequest) {
+    if (Date.now() > deadline) throw new Error('Timed out sending '+key);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  await new Promise(resolve => requestAnimationFrame(resolve));
+}
+function shown(node) { return getComputedStyle(node).display !== 'none'; }
+function contrast(foreground, background) {
+  const rgb = value => {
+    const values = value.match(/[\d.]+/g).map(Number);
+    check(values.length >= 3 && (values.length < 4 || values[3] === 1), 'expected opaque color: '+value);
+    return values.slice(0, 3).map(c => { c /= 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; });
+  };
+  const luminance = value => { const [r,g,b] = rgb(value); return .2126*r + .7152*g + .0722*b; };
+  const a = luminance(foreground), b = luminance(background);
+  return (Math.max(a,b) + .05) / (Math.min(a,b) + .05);
 }
 `;
 const tests = String.raw`
@@ -116,6 +136,16 @@ test('title capsule and large usage wrap within a 320px viewport', () => {
   }
   check(document.documentElement.scrollWidth <= 321,'no horizontal overflow');
   check(document.getElementById('session-elapsed').textContent.includes('partial'),'partial caption');
+  title.contentEditable = 'true';
+  title.focus();
+  eq(document.activeElement, title, 'editable title receives focus');
+  for (const selector of ['#head','.title-capsule','#title','#session-elapsed']) {
+    const r = document.querySelector(selector).getBoundingClientRect();
+    check(r.left >= frame.left-1 && r.right <= frame.right+1, selector+' fits while editing');
+  }
+  check(document.documentElement.scrollWidth <= 321, 'editing does not cause horizontal overflow');
+  title.contentEditable = 'false';
+  title.blur();
 });
 
 test('restart detection distinguishes matching cursors from different controller boots', () => {
@@ -524,48 +554,287 @@ test('320px standalone long tool stays within viewport', () => {
   }
 });
 
-const encoded = btoa(unescape(encodeURIComponent(JSON.stringify({results, viewport: innerWidth}))));
-document.getElementById('results').textContent = encoded;
+
+test('real i18n switches live trace chrome and restores protected content', async () => {
+  show({type:'reasoning', delta:'secret', started_at_ms:1000});
+  show({type:'tool_start', call_id:'i18n', name:'bash', args:{command:'Thinking', description:'Working'}, started_at_ms:2000});
+  const card = log.querySelector('.trace-card'), tool = card.querySelector('.step');
+  card.open = true;
+  const title = card.querySelector(':scope > summary'), status = tool.querySelector('.status');
+  const description = tool.querySelector('.cmd'), command = tool.querySelector('.raw-command');
+  const output = tool.querySelector('.tool-output'), indicator = tool.querySelector('.trace-view');
+  eq(title.textContent, 'Thinking 1 observed · Tools 1', 'English summary');
+  eq(status.textContent, 'running', 'English running status');
+  freehandLanguage('zh');
+  eq(document.documentElement.lang, 'zh-CN', 'Chinese document language');
+  eq(title.textContent, '思考 1 已观察 · 工具 1', 'Chinese summary');
+  eq(title.title, '思考计数包含已观察到的片段；服务商可能拆分或省略这些片段。', 'Chinese observed tooltip');
+  eq(status.textContent, '运行中', 'Chinese running status');
+  eq(indicator.querySelector('.trace-view-collapsed').textContent, '详情', 'Chinese disclosure');
+  eq(description.textContent, 'Working', 'description is not translated');
+  eq(tool.querySelector('summary').title, 'Working', 'description tooltip is not translated');
+  eq(command.textContent, 'Thinking', 'command is not translated');
+  show({type:'tool_end', call_id:'i18n', tool_state:'failed', status:'exit 17', duration_ms:2000,
+    ended_at_ms:4000, output:'Thinking'});
+  await translationSettled();
+  eq(status.textContent, '失败 · exit 17 · 2s', 'dynamic status translated, detail retained');
+  eq(status.title, '耗时由服务器提供。', 'dynamic status tooltip translated');
+  eq(title.textContent, '思考 1 已观察 · 工具 1 · 1 条失败', 'updated Chinese summary');
+  eq(output.textContent, 'Thinking', 'output is not translated');
+  eq(indicator.querySelector('.trace-view-expanded').textContent, '隐藏', 'expanded label translated');
+  freehandLanguage('en');
+  eq(document.documentElement.lang, 'en', 'English document language');
+  eq(title.textContent, 'Thinking 1 observed · Tools 1 · 1 failed', 'English updated summary restored');
+  eq(status.textContent, 'failed · exit 17 · 2s', 'English updated status restored');
+  eq(status.title, 'Duration supplied by the server.', 'English tooltip restored');
+  eq(description.textContent, 'Working', 'description still unchanged');
+  eq(command.textContent, 'Thinking', 'command still unchanged');
+  eq(output.textContent, 'Thinking', 'output still unchanged');
+});
+
+test('real i18n translates dynamic elapsed summary, usage and tooltips in both directions', async () => {
+  freehandLanguage('zh');
+  drawOpening({history:[
+    {type:'reasoning', thought_id:'t', delta:'secret', started_at_ms:1000, ended_at_ms:2000},
+    {type:'tool', call_id:'t1', name:'bash', args:{command:'echo 1'}, tool_state:'success', done:true,
+      started_at_ms:3000, ended_at_ms:5000, duration_ms:2000, output:'ok'},
+  ], state:{busy:false}, session_elapsed:{duration_ms:3000,complete:false}});
+  drawUsage({turn_id:'translated',usage_complete:false,usage:{fresh_input:55,output:13,cache_read:40,cache_write:20,reasoning:3}});
+  await translationSettled();
+  const title=log.querySelector('.trace-card > summary'), usage=log.querySelector('.turn-usage');
+  const elapsed=$('session-elapsed');
+  eq(title.textContent, '思考 1 · 工具 1 · 耗时 4s', 'translated recorded elapsed summary');
+  eq(title.title, '耗时是已记录服务器墙钟时间戳的跨度；时钟变化可能影响结果。', 'translated elapsed tooltip');
+  eq([...usage.children].map(n=>n.textContent).join(' · '), '↑ 55 · ↓ 13 · 缓存 34% · 推理 3 · 部分', 'translated usage');
+  eq(usage.getAttribute('aria-label'), '报告的本轮 Token 用量', 'translated usage aria label');
+  eq(usage.title, '新输入不包含已报告的缓存读写；输出包含推理 Token。部分表示某些请求用量未被报告。', 'translated usage tooltip');
+  eq(elapsed.textContent, '3s 部分', 'translated session elapsed');
+  eq(elapsed.title, '已记录的已完成用户轮次耗时之和，由服务器单调时钟测量；不包括未记录的轮次和空闲时间。', 'translated session tooltip');
+  drawSessionElapsed({duration_ms:5000,complete:false});
+  await translationSettled();
+  eq(elapsed.textContent, '5s 部分', 'dynamic elapsed replacement translated');
+  freehandLanguage('en');
+  eq(title.textContent, 'Thinking 1 · Tools 1 · 4s elapsed', 'English elapsed summary restored');
+  eq(title.title, 'Elapsed is the span of recorded server wall-clock timestamps; clock changes can affect it.', 'English elapsed tooltip restored');
+  eq([...usage.children].map(n=>n.textContent).join(' · '), '↑ 55 · ↓ 13 · Cache 34% · Reasoning 3 · partial', 'English usage restored');
+  eq(usage.getAttribute('aria-label'), 'Reported turn token usage', 'English aria label restored');
+  eq(usage.title, 'Fresh input excludes reported cache reads and writes; output includes any reasoning tokens. Partial means some request usage was not reported.', 'English usage tooltip restored');
+  eq(elapsed.textContent, '5s partial', 'latest English elapsed restored');
+  eq(elapsed.title, 'Sum of recorded completed user-turn durations, measured by the server monotonic clock; excludes unrecorded turns and idle time.', 'English session tooltip restored');
+});
+
+test('trace chrome and command text retain readable contrast in light and dark themes', () => {
+  show({type:'reasoning', delta:'secret'}); start('echo contrast'); end();
+  const card=log.querySelector('.trace-card'); card.open=true;
+  const summary=card.querySelector(':scope > summary'), command=card.querySelector('.cmd');
+  for (const theme of ['light','dark']) {
+    applyTheme(theme);
+    const bg=getComputedStyle(card).backgroundColor;
+    for (const node of [summary, command, card.querySelector('.trace-thought')]) {
+      const fg=getComputedStyle(node).color, ratio=contrast(fg,bg);
+      check(ratio >= 4.5, theme+' '+node.className+' contrast '+ratio.toFixed(2)+' ('+fg+' on '+bg+')');
+    }
+  }
+});
+
+test('expanded long commands wrap visibly, both grouped and standalone', () => {
+  const command='unbroken_command_0123456789'.repeat(45);
+  for (const grouped of [false,true]) {
+    reset();
+    if (grouped) show({type:'reasoning',delta:'secret'});
+    start(command); end();
+    const card=log.querySelector('.trace-card'); if (card) card.open=true;
+    const tool=log.querySelector('.step'); tool.open=true;
+    const cmd=tool.querySelector('.cmd'), style=getComputedStyle(cmd);
+    eq(cmd.textContent, command, 'complete command retained');
+    check(['pre-wrap','normal','break-spaces'].includes(style.whiteSpace), 'expanded command wraps');
+    check(['anywhere','break-word'].includes(style.overflowWrap), 'unbroken text can break');
+    check(cmd.scrollHeight > parseFloat(style.lineHeight)*2, 'command actually spans multiple lines');
+    check(cmd.scrollHeight <= cmd.clientHeight+1 && cmd.scrollWidth <= cmd.clientWidth+1, 'expanded command is not clipped');
+    check(document.documentElement.scrollWidth <= 321, 'no horizontal page overflow');
+  }
+});
+
+for (const grouped of [true, false]) test((grouped ? 'grouped card and tool' : 'standalone tool') + ' disclosure indicators track open state', () => {
+  {
+    reset();
+    if (grouped) show({type:'reasoning',delta:'secret'});
+    start('echo indicator', {description:'Inspect indicator'}); end();
+    const card=log.querySelector('.trace-card');
+    if (card) {
+      const summary=card.querySelector(':scope > summary');
+      const style=el('style'); style.textContent='.trace-card > summary::after { transition: none !important; }';
+      document.head.append(style);
+      card.open=false;
+      const closed=getComputedStyle(summary,'::after');
+      check(closed.content !== 'none' && closed.content !== 'normal', 'card has a collapsed indicator');
+      const closedTransform=closed.transform;
+      card.open=true;
+      const openTransform=getComputedStyle(summary,'::after').transform;
+      style.remove();
+      check(closedTransform !== openTransform, 'card indicator changes when opened');
+    }
+    const tool=log.querySelector('.step'), collapsed=tool.querySelector('.trace-view-collapsed'), expanded=tool.querySelector('.trace-view-expanded');
+    tool.open=false;
+    check(shown(collapsed) && !shown(expanded), (grouped?'grouped':'standalone')+' collapsed shows Details only');
+    tool.open=true;
+    check(!shown(collapsed) && shown(expanded), (grouped?'grouped':'standalone')+' expanded shows Hide only');
+  }
+});
+
+test('Enter and Space operate focused card and tool disclosures', async () => {
+  show({type:'reasoning',delta:'secret'}); start('echo keyboard',{description:'Keyboard disclosure'}); end();
+  const card=log.querySelector('.trace-card'), tool=card.querySelector('.step');
+  for (const node of [card, tool]) {
+    if (node === tool) card.open=true;
+    node.open=false;
+    const summary=node.querySelector(':scope > summary');
+    summary.focus();
+    eq(document.activeElement, summary, 'summary is keyboard-focusable');
+    await pressKey('Enter');
+    check(node.open, 'Enter opens '+node.className);
+    await pressKey('Space');
+    check(!node.open, 'Space closes '+node.className);
+    await pressKey('Space');
+    check(node.open, 'Space opens '+node.className);
+    await pressKey('Enter');
+    check(!node.open, 'Enter closes '+node.className);
+  }
+});
+
+test('Enter and Space operate the standalone tool disclosure', async () => {
+  start('echo standalone',{description:'Standalone keyboard disclosure'}); end();
+  const tool=log.querySelector('.step'), summary=tool.querySelector(':scope > summary');
+  check(!log.querySelector('.trace-card'), 'tool is standalone');
+  tool.open=false; summary.focus();
+  eq(document.activeElement, summary, 'standalone summary is keyboard-focusable');
+  await pressKey('Enter'); check(tool.open, 'Enter opens standalone tool');
+  await pressKey('Space'); check(!tool.open, 'Space closes standalone tool');
+  await pressKey('Space'); check(tool.open, 'Space opens standalone tool');
+  await pressKey('Enter'); check(!tool.open, 'Enter closes standalone tool');
+});
+
+test('showMatch opens every closed ancestor of a command output match', () => {
+  show({type:'reasoning',delta:'secret'}); start('echo match',{description:'Find result'}); end({output:'prefix needle suffix'});
+  const card=log.querySelector('.trace-card'), work=card.querySelector('.work'), tool=card.querySelector('.step');
+  card.open=false; work.open=false; tool.open=false;
+  const text=tool.querySelector('.tool-output').firstChild, range=document.createRange();
+  range.setStart(text,7); range.setEnd(text,13);
+  finder.ranges=[range]; finder.at=0; $('findtext').value='needle';
+  showMatch();
+  check(card.open && work.open && tool.open, 'all enclosing disclosures opened');
+  eq($('findcount').textContent, '1 of 1', 'match count');
+});
+
+(async () => {
+  for (const {name, fn} of cases) {
+    parent.document.getElementById('results').textContent = 'RUNNING: '+name;
+    reset();
+    freehandLanguage('en');
+    applyTheme('light');
+    try { await fn(); results.push({ name, ok: true }); }
+    catch (error) { results.push({ name, ok: false, error: error.stack || String(error) }); }
+  }
+  const encoded = btoa(unescape(encodeURIComponent(JSON.stringify({results, viewport: innerWidth}))));
+  document.getElementById('results').textContent = encoded;
+  parent.document.getElementById('results').textContent = encoded;
+})().catch(error => { parent.document.getElementById('results').textContent = 'HARNESS_ERROR:' + error.stack; });
 `;
 
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), "freehand-trace-browser-"));
-try {
-  const fixture = path.join(dir, "trace.html");
-  const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css.replace(/<\/style/gi, "<\\/style")}</style></head><body><header id="head"><button id="menu"></button><div class="head-context"><span id="crumb"></span><div class="title-capsule"><h1 id="title" tabindex="0">Conversation</h1><span id="session-elapsed" hidden></span></div></div><div class="head-tools"><button id="more"></button></div></header><main><div id="log"></div></main><pre id="results">NOT_RUN</pre><script>${(harness + "\n" + app + "\n" + tests).replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
-  // Headless Chrome enforces a 500px minimum outer window width. A same-origin
-  // srcdoc iframe provides an actual 320px layout viewport, without a server.
-  const escaped = html.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
-  const wrapper = `<!doctype html><html><body><pre id="results">NOT_RUN</pre><iframe style="border:0;width:320px;height:800px" srcdoc="${escaped}" onload="document.getElementById('results').textContent=this.contentDocument.getElementById('results').textContent"></iframe></body></html>`;
-  fs.writeFileSync(fixture, wrapper);
-  // CHROME may point at any Chromium-compatible binary. Keep profiles in the
-  // temporary fixture directory and never start an application service.
-  const candidates = (process.env.CHROME ? [process.env.CHROME] : ["/usr/bin/chromium",
-    "/usr/bin/chromium-browser", "/usr/bin/google-chrome",
-    path.resolve(root, "../.tools/chromium/chrome-linux64/chrome"), "/opt/meta-chromium/chrome"])
-    .filter((p, i, all) => p && all.indexOf(p) === i && fs.existsSync(p));
-  let match, chrome, lastDiagnostic = "No Chromium binary found; set CHROME to its path.";
-  for (const [index, candidate] of candidates.entries()) {
-    chrome = candidate;
-    const run = spawnSync(chrome, ["--headless", "--no-sandbox", "--disable-gpu", "--disable-background-networking",
-      "--disable-component-update", "--disable-default-apps", "--disable-extensions", "--disable-sync", "--no-first-run",
-      "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND", "--hide-scrollbars", "--window-size=320,800",
-      `--user-data-dir=${path.join(dir, `profile-${index}`)}`, "--dump-dom", `file://${fixture}`],
-    { encoding: "utf8", timeout: 30000, maxBuffer: 16 * 1024 * 1024 });
-    match = run.stdout?.match(/<pre id="results">([^<]+)<\/pre>/);
-    if (!run.error && run.status === 0 && match && match[1] !== "NOT_RUN") break;
-    lastDiagnostic = `${chrome}: ${run.error || `exit ${run.status}`}; ${run.stdout ? "fixture did not finish" : "no DOM output"}\n${run.stderr || ""}`;
-    match = null;
+// Use Chrome's debugging pipe, not a listening port or application service. It
+// lets real animation frames and trusted keyboard input run before collecting results.
+async function runBrowser(chrome, fixture, profile) {
+  const proc = spawn(chrome, ["--headless", "--no-sandbox", "--disable-gpu", "--disable-background-networking",
+    "--disable-component-update", "--disable-default-apps", "--disable-extensions", "--disable-sync", "--no-first-run",
+    "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND", "--hide-scrollbars", "--window-size=320,800",
+    `--user-data-dir=${profile}`, "--remote-debugging-pipe", "about:blank"],
+    {stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"]});
+  let stderr = "", buffer = "", nextId = 0;
+  const pending = new Map();
+  proc.stderr.on("data", chunk => { stderr = (stderr + chunk).slice(-8000); });
+  proc.stdio[4].on("data", chunk => {
+    buffer += chunk.toString();
+    let end;
+    while ((end = buffer.indexOf("\0")) !== -1) {
+      const message = JSON.parse(buffer.slice(0, end)); buffer = buffer.slice(end + 1);
+      const request = pending.get(message.id);
+      if (request) { pending.delete(message.id); message.error ? request.reject(new Error(message.error.message)) : request.resolve(message.result); }
+    }
+  });
+  const fail = error => { for (const request of pending.values()) request.reject(error); pending.clear(); };
+  proc.stdio[3].on("error", fail);
+  proc.stdio[4].on("error", fail);
+  proc.on("error", fail);
+  proc.on("exit", code => fail(new Error(`Chromium exited ${code}: ${stderr}`)));
+  function send(method, params = {}, sessionId) {
+    return new Promise((resolve, reject) => {
+      const id = ++nextId;
+      const timer = setTimeout(() => { pending.delete(id); reject(new Error(`Chromium timed out on ${method}`)); }, 10000);
+      pending.set(id, {
+        resolve: value => { clearTimeout(timer); resolve(value); },
+        reject: error => { clearTimeout(timer); reject(error); },
+      });
+      proc.stdio[3].write(JSON.stringify({id, method, params, ...(sessionId ? {sessionId} : {})}) + "\0");
+    });
   }
-  if (!match) throw new Error(`Browser fixture did not finish.\n${lastDiagnostic}`);
-  console.log(`Browser: ${chrome}`);
-  const report = JSON.parse(Buffer.from(match[1], "base64").toString("utf8"));
-  for (const result of report.results) {
-    console.log(`${result.ok ? "PASS" : "FAIL"} ${result.name}`);
-    if (!result.ok) console.log(result.error);
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  try {
+    const target = await send("Target.createTarget", {url: `file://${fixture}`});
+    const {sessionId} = await send("Target.attachToTarget", {targetId: target.targetId, flatten: true});
+    await send("Target.activateTarget", {targetId: target.targetId});
+    const deadline = Date.now() + 20000;
+    let current = "NOT_RUN";
+    while (Date.now() < deadline) {
+      const result = await send("Runtime.evaluate", {expression: `JSON.stringify({result:document.getElementById('results')?.textContent, key:document.body?.dataset.keyRequest})`, returnByValue: true}, sessionId);
+      const state = JSON.parse(result.result.value || "{}");
+      current = state.result || current;
+      if (state.key) {
+        const key = state.key === "Space" ? " " : state.key;
+        const code = state.key === "Space" ? "Space" : state.key;
+        const windowsVirtualKeyCode = state.key === "Space" ? 32 : 13;
+        for (const type of ["keyDown", "keyUp"]) await send("Input.dispatchKeyEvent", {type, key, code, windowsVirtualKeyCode, ...(type === "keyDown" ? {text: state.key === "Space" ? " " : "\r", unmodifiedText: state.key === "Space" ? " " : "\r"} : {})}, sessionId);
+        await send("Runtime.evaluate", {expression: "delete document.body.dataset.keyRequest"}, sessionId);
+      }
+      if (current.startsWith("HARNESS_ERROR:")) throw new Error(current);
+      if (current !== "NOT_RUN" && !current.startsWith("RUNNING:")) return JSON.parse(Buffer.from(current, "base64").toString("utf8"));
+      await sleep(20);
+    }
+    throw new Error(`Browser fixture timed out: ${current}`);
+  } finally {
+    if (proc.exitCode === null && proc.signalCode === null) {
+      const exited = new Promise(resolve => proc.once("exit", resolve));
+      proc.kill("SIGKILL");
+      await exited;
+    }
   }
-  const failures = report.results.filter(r => !r.ok).length;
-  console.log(`\n${report.results.length - failures}/${report.results.length} passed (Chromium viewport ${report.viewport}px)`);
-  if (failures) process.exitCode = 1;
-} finally {
-  fs.rmSync(dir, { recursive: true, force: true });
 }
+
+async function main() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "freehand-trace-browser-"));
+  try {
+    const fixture = path.join(dir, "trace.html");
+    const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css.replace(/<\/style/gi, "<\\/style")}</style></head><body><header id="head"><button id="menu"></button><div class="head-context"><span id="crumb"></span><div class="title-capsule"><h1 id="title" tabindex="0">Conversation</h1><span id="session-elapsed" hidden></span></div></div><div class="head-tools"><button id="more"></button></div></header><main><div id="log"></div></main><input id="findtext"><span id="findcount"></span><pre id="results">NOT_RUN</pre><script>${(harness + "\n" + app + "\n" + i18n + "\n" + tests).replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
+    // Chrome has a minimum outer window width, so use a real 320px iframe viewport.
+    const escaped = html.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+    fs.writeFileSync(fixture, `<!doctype html><html><body><pre id="results">NOT_RUN</pre><iframe style="border:0;width:320px;height:800px" srcdoc="${escaped}"></iframe></body></html>`);
+    const candidates = (process.env.CHROME ? [process.env.CHROME] : ["/usr/bin/chromium",
+      "/usr/bin/chromium-browser", "/usr/bin/google-chrome",
+      path.resolve(root, "../.tools/chromium/chrome-linux64/chrome"), "/opt/meta-chromium/chrome"])
+      .filter((p, i, all) => p && all.indexOf(p) === i && fs.existsSync(p));
+    let report, chrome, lastDiagnostic = "No Chromium binary found; set CHROME to its path.";
+    for (const [index, candidate] of candidates.entries()) {
+      try { chrome = candidate; report = await runBrowser(chrome, fixture, path.join(dir, `profile-${index}`)); break; }
+      catch (error) { lastDiagnostic = `${candidate}: ${error.message}`; }
+    }
+    if (!report) throw new Error(`Browser fixture did not finish.\n${lastDiagnostic}`);
+    console.log(`Browser: ${chrome}`);
+    for (const result of report.results) {
+      console.log(`${result.ok ? "PASS" : "FAIL"} ${result.name}`);
+      if (!result.ok) console.log(result.error);
+    }
+    const failures = report.results.filter(r => !r.ok).length;
+    console.log(`\n${report.results.length - failures}/${report.results.length} passed (Chromium viewport ${report.viewport}px)`);
+    if (failures) process.exitCode = 1;
+  } finally { fs.rmSync(dir, {recursive: true, force: true}); }
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });
