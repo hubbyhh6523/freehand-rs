@@ -10,6 +10,130 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// A stable reference to one Linux process.  Unlike a PID, this fd cannot be
+/// retargeted when the numeric PID is reused.
+#[cfg(target_os = "linux")]
+pub(crate) struct Pidfd(std::os::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PidfdError {
+    Unsupported,
+    Denied,
+    Gone,
+    ResourceExhausted,
+    Other(i32),
+}
+
+#[cfg(target_os = "linux")]
+impl PidfdError {
+    fn from_errno(errno: i32) -> Self {
+        match errno {
+            libc::ENOSYS | libc::EINVAL => Self::Unsupported,
+            libc::EPERM | libc::EACCES => Self::Denied,
+            libc::ESRCH => Self::Gone,
+            libc::EMFILE | libc::ENFILE => Self::ResourceExhausted,
+            errno => Self::Other(errno),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for PidfdError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported => f.write_str("pidfd is unsupported"),
+            Self::Denied => f.write_str("pidfd operation was denied"),
+            Self::Gone => f.write_str("process disappeared"),
+            Self::ResourceExhausted => f.write_str("pidfd resources are exhausted"),
+            Self::Other(errno) => write!(
+                f,
+                "pidfd operation failed: {}",
+                std::io::Error::from_raw_os_error(*errno)
+            ),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Pidfd {
+    pub(crate) fn open(pid: i32) -> Result<Self, PidfdError> {
+        // SAFETY: the syscall receives a scalar PID and flags; on success the
+        // returned descriptor is owned exactly once by OwnedFd.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0) };
+        if fd < 0 {
+            return Err(PidfdError::from_errno(
+                std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EINVAL),
+            ));
+        }
+        // SAFETY: syscall returned a new descriptor owned by this value.
+        Ok(Self(unsafe {
+            std::os::fd::OwnedFd::from_raw_fd(fd as std::os::fd::RawFd)
+        }))
+    }
+
+    /// Check liveness without waiting. Only the documented pidfd exit events
+    /// indicate exit; unexpected poll results must not be treated as success.
+    pub(crate) fn poll_alive(&self) -> Result<bool, PidfdError> {
+        let mut pollfd = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: pollfd points to one initialized struct and timeout is zero.
+        let rc = unsafe { libc::poll(&mut pollfd, 1, 0) };
+        if rc < 0 {
+            return Err(PidfdError::from_errno(
+                std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EINVAL),
+            ));
+        }
+        interpret_pidfd_poll(rc, pollfd.revents)
+    }
+
+    pub(crate) fn send_signal(&self, signal: i32) -> Result<(), PidfdError> {
+        // SAFETY: the fd is live and the signal number is supplied by this
+        // module; pidfd_send_signal never interprets a numeric PID.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.0.as_raw_fd(),
+                signal,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if rc < 0 {
+            return Err(PidfdError::from_errno(
+                std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EINVAL),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn interpret_pidfd_poll(rc: i32, revents: i16) -> Result<bool, PidfdError> {
+    match (rc, revents) {
+        (0, 0) => Ok(true),
+        (1, events)
+            if events & libc::POLLIN != 0 && events & !(libc::POLLIN | libc::POLLHUP) == 0 =>
+        {
+            Ok(false)
+        }
+        (1, events) if events == libc::POLLHUP => Ok(false),
+        _ => Err(PidfdError::Other(libc::EIO)),
+    }
+}
+
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
 /// Lowercase hexadecimal in one allocation (no per-byte `format!` strings).
 pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -786,6 +910,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pidfd_poll_rejects_unexpected_events() {
+        assert_eq!(interpret_pidfd_poll(0, 0), Ok(true));
+        assert_eq!(interpret_pidfd_poll(1, libc::POLLIN), Ok(false));
+        assert_eq!(
+            interpret_pidfd_poll(1, libc::POLLIN | libc::POLLHUP),
+            Ok(false)
+        );
+        assert_eq!(interpret_pidfd_poll(1, libc::POLLHUP), Ok(false));
+        for (rc, events) in [
+            (1, 0),
+            (1, libc::POLLERR),
+            (1, libc::POLLNVAL),
+            (1, libc::POLLIN | libc::POLLERR),
+            (0, libc::POLLIN),
+            (2, libc::POLLIN),
+        ] {
+            assert!(interpret_pidfd_poll(rc, events).is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pidfd_controls_one_real_child_and_observes_exit() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let fd = match Pidfd::open(child.id() as i32) {
+            Ok(fd) => fd,
+            Err(PidfdError::Unsupported | PidfdError::Denied) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            Err(error) => panic!("pidfd_open failed in supported test environment: {error}"),
+        };
+        assert!(fd.poll_alive().unwrap());
+        fd.send_signal(libc::SIGKILL).unwrap();
+        child.wait().unwrap();
+        assert!(!fd.poll_alive().unwrap());
     }
 
     #[test]

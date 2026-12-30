@@ -1850,6 +1850,10 @@ pub struct Shared {
     req: Mutex<Option<i64>>,
     accounted: Mutex<Vec<Value>>,
     proc_pid: Mutex<Option<i32>>,
+    #[cfg(all(test, target_os = "linux"))]
+    timeout_failure: Mutex<Option<TimeoutFailure>>,
+    #[cfg(all(test, target_os = "linux"))]
+    timeout_reaped: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Event envelope (P2 borrow): this Agent instance's id, stamped as
     /// `boot` on journal/judge/calltrace records so a restart's records
     /// never collide with the previous instance's.
@@ -1878,6 +1882,10 @@ impl Shared {
             req: Mutex::new(None),
             accounted: Mutex::new(Vec::new()),
             proc_pid: Mutex::new(None),
+            #[cfg(all(test, target_os = "linux"))]
+            timeout_failure: Mutex::new(None),
+            #[cfg(all(test, target_os = "linux"))]
+            timeout_reaped: Mutex::new(None),
             boot: uuid_hex()[..12].to_string(),
             eseq: Arc::new(AtomicI64::new(0)),
             current_turn: AtomicI64::new(0),
@@ -2736,6 +2744,14 @@ impl ProcIssues {
         }
     }
 
+    fn record_once(&mut self, issue: impl Into<String>) {
+        let issue = issue.into();
+        if self.first.as_deref() == Some(issue.as_str()) {
+            return;
+        }
+        self.record(issue);
+    }
+
     fn describe(&self) -> Option<String> {
         self.first.as_ref().map(|first| {
             if self.count == 1 {
@@ -2796,21 +2812,21 @@ fn parse_proc_sigint_ignored(status: &str) -> Result<bool, &'static str> {
     Ok(low & (1 << (libc::SIGINT - 1)) != 0)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn proc_identity(root: &Path, pid: i32) -> Result<ProcIdentity, String> {
     let path = root.join(pid.to_string()).join("stat");
     let stat = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     parse_proc_stat(&stat).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn proc_ignores_sigint(root: &Path, pid: i32) -> Result<bool, String> {
     let path = root.join(pid.to_string()).join("status");
     let status = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     parse_proc_sigint_ignored(&status).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn proc_pids(root: &Path, issues: &mut ProcIssues) -> Vec<i32> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
@@ -2838,7 +2854,7 @@ fn proc_pids(root: &Path, issues: &mut ProcIssues) -> Vec<i32> {
     pids
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn proc_visibility_issue(mountinfo: &str) -> Option<String> {
     // hidepid can silently omit entries rather than return a permission error.
     let proc_mount = mountinfo
@@ -2870,59 +2886,619 @@ fn proc_visibility_issue(mountinfo: &str) -> Option<String> {
     None
 }
 
+// The root descriptor pins the selected procfs mount. All subsequent path
+// walks are beneath it, without crossing mounts or following arbitrary links.
 #[cfg(target_os = "linux")]
-fn check_proc_visibility(issues: &mut ProcIssues) {
-    match std::fs::read_to_string("/proc/self/mountinfo") {
-        Ok(info) => {
-            if let Some(issue) = proc_visibility_issue(&info) {
-                issues.record(issue);
+struct VerifiedProc {
+    root: std::os::fd::OwnedFd,
+    namespace: (libc::dev_t, libc::ino_t),
+    self_pid: i32,
+}
+
+#[cfg(target_os = "linux")]
+impl VerifiedProc {
+    fn open(path: &Path) -> Result<Self, String> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| "invalid procfs root path".to_string())?;
+        // O_NOFOLLOW prevents a substitute symlink at the final component.
+        let raw = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if raw < 0 {
+            return Err(format!(
+                "cannot open procfs root: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let root = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+        let mut fs = unsafe { std::mem::zeroed::<libc::statfs>() };
+        let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+        if unsafe { libc::fstatfs(root.as_raw_fd(), &mut fs) } != 0
+            || unsafe { libc::fstat(root.as_raw_fd(), &mut st) } != 0
+        {
+            return Err(format!(
+                "cannot inspect procfs root: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // PROC_ROOT_INO is 1; fstatfs alone also accepts /proc/<pid>.
+        if fs.f_type as u64 != 0x9fa0
+            || st.st_ino != 1
+            || st.st_mode & libc::S_IFMT != libc::S_IFDIR
+        {
+            return Err("selected directory is not a procfs root".into());
+        }
+        let mut proc = Self {
+            root,
+            namespace: (0, 0),
+            self_pid: 0,
+        };
+        let link = proc.open_beneath("self", libc::O_PATH | libc::O_NOFOLLOW)?;
+        let mut buf = [0u8; 32];
+        let n = unsafe {
+            libc::readlinkat(
+                link.as_raw_fd(),
+                c"".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if n <= 0 || n as usize == buf.len() {
+            return Err("cannot read procfs self link".into());
+        }
+        let mut self_st = unsafe { std::mem::zeroed::<libc::stat>() };
+        if unsafe { libc::fstat(link.as_raw_fd(), &mut self_st) } != 0
+            || self_st.st_mode & libc::S_IFMT != libc::S_IFLNK
+        {
+            return Err("invalid procfs self link".into());
+        }
+        proc.self_pid = std::str::from_utf8(&buf[..n as usize])
+            .map_err(|_| "invalid procfs self link")?
+            .parse::<i32>()
+            .map_err(|_| "invalid procfs self PID")?;
+        if proc.self_pid <= 0 {
+            return Err("invalid procfs self PID".into());
+        }
+        proc.verify_namespace()?;
+        proc.namespace = proc.namespace_pair(&format!("{}/ns/pid", proc.self_pid))?;
+        proc.verify_namespace()?;
+        Ok(proc)
+    }
+
+    // openat2's NO_XDEV protects against nested/bind mounts, including a
+    // replacement on the last component. NO_MAGICLINKS rejects proc magic
+    // links in intermediate positions; ordinary symlinks are rejected too.
+    fn open_beneath(&self, path: &str, flags: i32) -> Result<std::os::fd::OwnedFd, String> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        #[repr(C)]
+        struct OpenHow {
+            flags: u64,
+            mode: u64,
+            resolve: u64,
+        }
+        const NO_XDEV: u64 = 0x01;
+        const NO_MAGICLINKS: u64 = 0x02;
+        const NO_SYMLINKS: u64 = 0x04;
+        const BENEATH: u64 = 0x08;
+        let path = std::ffi::CString::new(path).map_err(|_| "invalid procfs path".to_string())?;
+        let how = OpenHow {
+            flags: (flags | libc::O_CLOEXEC) as u64,
+            mode: 0,
+            resolve: NO_XDEV | NO_MAGICLINKS | NO_SYMLINKS | BENEATH,
+        };
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                self.root.as_raw_fd(),
+                path.as_ptr(),
+                &how,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "cannot safely open procfs entry {}: {}",
+                path.to_string_lossy(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) })
+    }
+
+    fn namespace_pair(&self, path: &str) -> Result<(libc::dev_t, libc::ino_t), String> {
+        use std::os::fd::AsRawFd;
+        // A fixed O_PATH|O_NOFOLLOW fd pins the proc magic link. readlinkat with
+        // an empty path reads this exact inode even if the mount tree changes.
+        let link = self.open_beneath(path, libc::O_PATH | libc::O_NOFOLLOW)?;
+        let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+        if unsafe { libc::fstat(link.as_raw_fd(), &mut st) } != 0
+            || st.st_mode & libc::S_IFMT != libc::S_IFLNK
+        {
+            return Err(format!("invalid procfs namespace link {path}"));
+        }
+        let mut buf = [0u8; 128];
+        let n = unsafe {
+            libc::readlinkat(
+                link.as_raw_fd(),
+                c"".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if n < 0 || n as usize == buf.len() {
+            return Err(format!(
+                "cannot read procfs namespace link {path}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let text = std::str::from_utf8(&buf[..n as usize]).map_err(|_| "invalid namespace link")?;
+        let ino: libc::ino_t = text
+            .strip_prefix("pid:[")
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or("invalid PID namespace link")?
+            .parse()
+            .map_err(|_| "invalid PID namespace inode")?;
+        // Follow the same name with NO_XDEV removed solely for the final magic
+        // link. Before/after fixed-link identity plus nsfs inode prevents a
+        // substituted entry or a mount race from changing the verified target.
+        let (parent, name) = path.rsplit_once('/').ok_or("invalid namespace path")?;
+        let dir = self.open_beneath(parent, libc::O_PATH | libc::O_DIRECTORY)?;
+        let name = std::ffi::CString::new(name).unwrap();
+        let raw = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            return Err(format!(
+                "cannot open namespace {path}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        use std::os::fd::FromRawFd;
+        let ns = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+        let mut nsst = unsafe { std::mem::zeroed::<libc::stat>() };
+        let mut fs = unsafe { std::mem::zeroed::<libc::statfs>() };
+        if unsafe { libc::fstat(ns.as_raw_fd(), &mut nsst) } != 0
+            || unsafe { libc::fstatfs(ns.as_raw_fd(), &mut fs) } != 0
+            || fs.f_type as u64 != 0x6e736673
+            || nsst.st_ino != ino
+        {
+            return Err(format!("namespace identity changed for {path}"));
+        }
+        let after = self.open_beneath(path, libc::O_PATH | libc::O_NOFOLLOW)?;
+        let mut last = unsafe { std::mem::zeroed::<libc::stat>() };
+        if unsafe { libc::fstat(after.as_raw_fd(), &mut last) } != 0
+            || st.st_dev != last.st_dev
+            || st.st_ino != last.st_ino
+        {
+            return Err(format!("namespace link changed for {path}"));
+        }
+        Ok((nsst.st_dev, nsst.st_ino))
+    }
+
+    fn verify_namespace(&self) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+        // The magic self link proves the numeric directory belongs to this
+        // process in the pinned mount's PID namespace, not a substitute PID.
+        let link = self.open_beneath("self", libc::O_PATH | libc::O_NOFOLLOW)?;
+        let mut buf = [0u8; 32];
+        let n = unsafe {
+            libc::readlinkat(
+                link.as_raw_fd(),
+                c"".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if n <= 0
+            || n as usize == buf.len()
+            || std::str::from_utf8(&buf[..n as usize])
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+                != Some(self.self_pid)
+        {
+            return Err("procfs self identity changed".into());
+        }
+        let current = self.namespace_pair(&format!("{}/ns/pid", self.self_pid))?;
+        let mount = self.namespace_pair("1/ns/pid")?;
+        if current != mount || (self.namespace != (0, 0) && self.namespace != current) {
+            return Err("procfs PID namespace does not match calling PID namespace".into());
+        }
+        Ok(())
+    }
+
+    fn read(&self, path: &str) -> Result<String, String> {
+        use std::io::Read;
+        let fd = self.open_beneath(path, libc::O_RDONLY)?;
+        let mut file = std::fs::File::from(fd);
+        let mut data = String::new();
+        file.read_to_string(&mut data)
+            .map_err(|e| format!("cannot read procfs entry {path}: {e}"))?;
+        Ok(data)
+    }
+
+    fn identity(&self, pid: i32) -> Result<ProcIdentity, String> {
+        parse_proc_stat(&self.read(&format!("{pid}/stat"))?)
+            .map_err(|e| format!("process {pid} stat: {e}"))
+    }
+
+    fn ignores_sigint(&self, pid: i32) -> Result<bool, String> {
+        parse_proc_sigint_ignored(&self.read(&format!("{pid}/status"))?)
+            .map_err(|e| format!("process {pid} status: {e}"))
+    }
+
+    fn pids(&self, issues: &mut ProcIssues) -> Vec<i32> {
+        use std::os::fd::IntoRawFd;
+        let fd = match self.open_beneath(".", libc::O_RDONLY | libc::O_DIRECTORY) {
+            Ok(fd) => fd,
+            Err(e) => {
+                issues.record(e);
+                return Vec::new();
+            }
+        };
+        let raw = fd.into_raw_fd();
+        let dir = unsafe { libc::fdopendir(raw) };
+        if dir.is_null() {
+            let error = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(raw);
+            }
+            issues.record(format!("cannot enumerate procfs: {error}"));
+            return Vec::new();
+        }
+        let mut pids = Vec::new();
+        loop {
+            unsafe {
+                *libc::__errno_location() = 0;
+            }
+            let entry = unsafe { libc::readdir(dir) };
+            if entry.is_null() {
+                let errno = std::io::Error::last_os_error();
+                if errno.raw_os_error() != Some(0) {
+                    issues.record(format!("error enumerating procfs: {errno}"));
+                }
+                break;
+            }
+            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if let Ok(name) = name.to_str() {
+                if let Ok(pid) = name.parse::<i32>() {
+                    if pid > 0 {
+                        pids.push(pid);
+                    }
+                }
             }
         }
-        Err(e) => issues.record(format!("cannot inspect /proc visibility: {e}")),
+        unsafe {
+            libc::closedir(dir);
+        }
+        pids
+    }
+
+    fn check_visibility(&self, issues: &mut ProcIssues) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut st = unsafe { std::mem::zeroed::<libc::statx>() };
+        let rc = unsafe {
+            libc::statx(
+                self.root.as_raw_fd(),
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH | libc::AT_STATX_SYNC_AS_STAT,
+                libc::STATX_MNT_ID,
+                &mut st,
+            )
+        };
+        if rc != 0 || st.stx_mask & libc::STATX_MNT_ID == 0 {
+            issues.record_once("cannot determine pinned procfs mount ID");
+            return false;
+        }
+        match self.read(&format!("{}/mountinfo", self.self_pid)) {
+            Ok(info) => match proc_mount_visibility_issue(&info, st.stx_mnt_id) {
+                Some(issue) => {
+                    issues.record_once(issue);
+                    false
+                }
+                None => true,
+            },
+            Err(e) => {
+                issues.record_once(e);
+                false
+            }
+        }
     }
 }
 
-// Keep the unreaped leader to pin the group ID. Identity checks narrow, but do
-// not eliminate, the PID reuse race between the last check and kill(2).
 #[cfg(target_os = "linux")]
-fn kill_timeout_members(pgid: i32, issues: &mut ProcIssues) {
-    let root = Path::new("/proc");
-    for pid in proc_pids(root, issues) {
-        let identity = match proc_identity(root, pid) {
-            Ok(identity) => identity,
-            Err(e) => {
-                issues.record(e);
-                continue;
-            }
+fn proc_mount_visibility_issue(mountinfo: &str, mount_id: u64) -> Option<String> {
+    for line in mountinfo.lines() {
+        let Some((before, after)) = line.split_once(" - ") else {
+            continue;
         };
-        if identity.group != pgid || matches!(identity.state, 'Z' | 'X' | 'x') {
+        let fields: Vec<_> = before.split_whitespace().collect();
+        let after: Vec<_> = after.split_whitespace().collect();
+        if fields.first().and_then(|s| s.parse::<u64>().ok()) != Some(mount_id) {
             continue;
         }
-        match proc_ignores_sigint(root, pid) {
-            Ok(true) => continue,
-            Err(e) => {
-                issues.record(e);
-                continue;
-            }
-            Ok(false) => {}
+        if after.first() != Some(&"proc") {
+            return Some("pinned procfs mount is not a procfs root".into());
         }
-        match (proc_identity(root, pid), proc_ignores_sigint(root, pid)) {
-            (Ok(now), Ok(false))
-                if now.group == identity.group
-                    && now.start == identity.start
-                    && !matches!(now.state, 'Z' | 'X' | 'x') =>
-            {
-                if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
-                    issues.record(format!(
-                        "cannot kill process {pid}: {}",
-                        std::io::Error::last_os_error()
-                    ));
+        for option in fields
+            .get(5)
+            .copied()
+            .unwrap_or("")
+            .split(',')
+            .chain(after.get(2).copied().unwrap_or("").split(','))
+        {
+            if let Some(value) = option.strip_prefix("hidepid=") {
+                if value != "0" && value != "off" {
+                    return Some(format!("procfs uses {option}, which may hide processes"));
                 }
             }
-            (Ok(_), Ok(_)) => issues.record(format!("process {pid} changed during cleanup")),
-            (Err(e), _) | (_, Err(e)) => issues.record(e),
+            if option == "subset=pid" {
+                return Some("procfs uses subset=pid, visibility is incomplete".into());
+            }
+        }
+        return None;
+    }
+    Some("cannot determine pinned procfs mount visibility from mountinfo".into())
+}
+
+// Keep the unreaped leader to pin the group ID.  A member is only signalled
+// through a pidfd whose liveness and procfs identity were checked on both sides
+// of the procfs reads.  In particular, no fallback to kill(pid, ...) is safe.
+#[cfg(target_os = "linux")]
+trait ProcOps {
+    type Handle;
+
+    fn open(&self, pid: i32) -> Result<Self::Handle, crate::osutil::PidfdError>;
+    fn poll_alive(&self, handle: &Self::Handle) -> Result<bool, crate::osutil::PidfdError>;
+    fn namespace_matches(&self, pid: i32) -> Result<bool, String>;
+    fn identity(&self, pid: i32) -> Result<ProcIdentity, String>;
+    fn ignores_sigint(&self, pid: i32) -> Result<bool, String>;
+    fn send_signal(
+        &self,
+        handle: &Self::Handle,
+        signal: i32,
+    ) -> Result<(), crate::osutil::PidfdError>;
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TimeoutFailure {
+    Procfs,
+    PidfdOpen,
+    Signal,
+    SignalAccepted,
+}
+
+#[cfg(target_os = "linux")]
+struct RealProcOps<'a> {
+    root: &'a VerifiedProc,
+    #[cfg(test)]
+    failure: Option<TimeoutFailure>,
+}
+
+#[cfg(target_os = "linux")]
+impl ProcOps for RealProcOps<'_> {
+    type Handle = crate::osutil::Pidfd;
+
+    fn open(&self, pid: i32) -> Result<Self::Handle, crate::osutil::PidfdError> {
+        #[cfg(test)]
+        if self.failure == Some(TimeoutFailure::PidfdOpen) {
+            return Err(crate::osutil::PidfdError::Denied);
+        }
+        crate::osutil::Pidfd::open(pid)
+    }
+
+    fn poll_alive(&self, handle: &Self::Handle) -> Result<bool, crate::osutil::PidfdError> {
+        handle.poll_alive()
+    }
+
+    fn namespace_matches(&self, _pid: i32) -> Result<bool, String> {
+        self.root.verify_namespace().map(|()| true)
+    }
+
+    fn identity(&self, pid: i32) -> Result<ProcIdentity, String> {
+        self.root.identity(pid)
+    }
+
+    fn ignores_sigint(&self, pid: i32) -> Result<bool, String> {
+        self.root.ignores_sigint(pid)
+    }
+
+    fn send_signal(
+        &self,
+        handle: &Self::Handle,
+        signal: i32,
+    ) -> Result<(), crate::osutil::PidfdError> {
+        #[cfg(test)]
+        if self.failure == Some(TimeoutFailure::Signal) {
+            return Err(crate::osutil::PidfdError::Denied);
+        }
+        #[cfg(test)]
+        if self.failure == Some(TimeoutFailure::SignalAccepted) {
+            return Ok(());
+        }
+        handle.send_signal(signal)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn kill_bound_candidate<O: ProcOps>(
+    ops: &O,
+    pid: i32,
+    pgid: i32,
+    signal: i32,
+    skip_sigint_ignored: bool,
+    issues: &mut ProcIssues,
+) {
+    // Opening first is intentional: if the old numeric PID was reused, every
+    // proc sample below describes the process held by this new fd, not the old
+    // sample.  The fd is dropped when this function returns.
+    let handle = match ops.open(pid) {
+        Ok(handle) => handle,
+        Err(error) => {
+            issues.record(format!("cannot obtain pidfd for process {pid}: {error}"));
+            return;
+        }
+    };
+    match ops.poll_alive(&handle) {
+        Ok(true) => {}
+        Ok(false) => {
+            issues.record(format!("process {pid} disappeared before cleanup"));
+            return;
+        }
+        Err(error) => {
+            issues.record(format!("cannot verify process {pid} with pidfd: {error}"));
+            return;
         }
     }
+    match ops.namespace_matches(pid) {
+        Ok(true) => {}
+        Ok(false) => {
+            issues.record(format!(
+                "process {pid} procfs PID namespace does not match pidfd namespace"
+            ));
+            return;
+        }
+        Err(error) => {
+            issues.record(format!(
+                "cannot verify process {pid} procfs PID namespace: {error}"
+            ));
+            return;
+        }
+    }
+    let before = match ops.identity(pid) {
+        Ok(identity) => identity,
+        Err(error) => {
+            issues.record(error);
+            return;
+        }
+    };
+    if before.group != pgid || matches!(before.state, 'Z' | 'X' | 'x') {
+        return;
+    }
+    let ignored_before = match ops.ignores_sigint(pid) {
+        Ok(ignored) => ignored,
+        Err(error) => {
+            issues.record(error);
+            return;
+        }
+    };
+    if skip_sigint_ignored && ignored_before {
+        return;
+    }
+    match ops.poll_alive(&handle) {
+        Ok(true) => {}
+        Ok(false) => {
+            issues.record(format!("process {pid} disappeared during cleanup"));
+            return;
+        }
+        Err(error) => {
+            issues.record(format!("cannot recheck process {pid} with pidfd: {error}"));
+            return;
+        }
+    }
+    let after = match ops.identity(pid) {
+        Ok(identity) => identity,
+        Err(error) => {
+            issues.record(error);
+            return;
+        }
+    };
+    let ignored_after = match ops.ignores_sigint(pid) {
+        Ok(ignored) => ignored,
+        Err(error) => {
+            issues.record(error);
+            return;
+        }
+    };
+    if before.group != after.group
+        || before.start != after.start
+        || matches!(after.state, 'Z' | 'X' | 'x')
+        || ignored_before != ignored_after
+        || (skip_sigint_ignored && ignored_after)
+    {
+        issues.record(format!("process {pid} changed during cleanup"));
+        return;
+    }
+    // This is the end-of-sampling liveness fence.  If the process exits here,
+    // the pidfd cannot target a replacement PID, but the cleanup is still not
+    // confirmed and must be reported as incomplete.
+    match ops.poll_alive(&handle) {
+        Ok(true) => {}
+        Ok(false) => {
+            issues.record(format!("process {pid} disappeared at cleanup signal fence"));
+            return;
+        }
+        Err(error) => {
+            issues.record(format!(
+                "cannot confirm process {pid} at cleanup signal fence: {error}"
+            ));
+            return;
+        }
+    }
+    match ops.namespace_matches(pid) {
+        Ok(true) => {}
+        Ok(false) => {
+            issues.record("procfs PID namespace changed before signal");
+            return;
+        }
+        Err(error) => {
+            issues.record(format!(
+                "cannot recheck procfs PID namespace before signal: {error}"
+            ));
+            return;
+        }
+    }
+    if let Err(error) = ops.send_signal(&handle, signal) {
+        issues.record(format!(
+            "cannot signal process {pid} through pidfd: {error}"
+        ));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn kill_timeout_members(
+    root: &VerifiedProc,
+    pgid: i32,
+    leader: i32,
+    issues: &mut ProcIssues,
+    #[cfg(test)] failure: Option<TimeoutFailure>,
+) {
+    let ops = RealProcOps {
+        root,
+        #[cfg(test)]
+        failure,
+    };
+    for pid in root.pids(issues) {
+        // Keep the unreaped leader to pin the group ID during the scan.
+        if pid != leader {
+            kill_bound_candidate(&ops, pid, pgid, libc::SIGKILL, true, issues);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn kill_timeout_leader(
+    root: &VerifiedProc,
+    leader: i32,
+    pgid: i32,
+    issues: &mut ProcIssues,
+    #[cfg(test)] failure: Option<TimeoutFailure>,
+) {
+    let ops = RealProcOps {
+        root,
+        #[cfg(test)]
+        failure,
+    };
+    kill_bound_candidate(&ops, leader, pgid, libc::SIGKILL, false, issues);
 }
 
 #[cfg(target_os = "linux")]
@@ -2934,15 +3510,48 @@ struct ProcGroupSnapshot {
 }
 
 #[cfg(target_os = "linux")]
-fn inspect_proc_group(root: &Path, pgid: i32, leader: i32) -> ProcGroupSnapshot {
+trait ProcSnapshotSource {
+    fn pids(&self, issues: &mut ProcIssues) -> Vec<i32>;
+    fn identity(&self, pid: i32) -> Result<ProcIdentity, String>;
+    fn ignores_sigint(&self, pid: i32) -> Result<bool, String>;
+}
+
+#[cfg(target_os = "linux")]
+impl ProcSnapshotSource for VerifiedProc {
+    fn pids(&self, issues: &mut ProcIssues) -> Vec<i32> {
+        self.pids(issues)
+    }
+    fn identity(&self, pid: i32) -> Result<ProcIdentity, String> {
+        self.identity(pid)
+    }
+    fn ignores_sigint(&self, pid: i32) -> Result<bool, String> {
+        self.ignores_sigint(pid)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl ProcSnapshotSource for std::path::PathBuf {
+    fn pids(&self, issues: &mut ProcIssues) -> Vec<i32> {
+        proc_pids(self, issues)
+    }
+    fn identity(&self, pid: i32) -> Result<ProcIdentity, String> {
+        proc_identity(self, pid)
+    }
+    fn ignores_sigint(&self, pid: i32) -> Result<bool, String> {
+        proc_ignores_sigint(self, pid)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_proc_group(root: &impl ProcSnapshotSource, pgid: i32, leader: i32) -> ProcGroupSnapshot {
     let mut snapshot = ProcGroupSnapshot::default();
-    for pid in proc_pids(root, &mut snapshot.issues) {
+    for pid in root.pids(&mut snapshot.issues) {
         // The shell is being killed and kept unreaped to reserve the group ID;
         // it is not a retained background candidate.
         if pid == leader {
             continue;
         }
-        let before = match proc_identity(root, pid) {
+        let before = match root.identity(pid) {
             Ok(identity) => identity,
             Err(e) => {
                 snapshot.issues.record(e);
@@ -2952,14 +3561,14 @@ fn inspect_proc_group(root: &Path, pgid: i32, leader: i32) -> ProcGroupSnapshot 
         if before.group != pgid || matches!(before.state, 'Z' | 'X' | 'x') {
             continue;
         }
-        let ignored = match proc_ignores_sigint(root, pid) {
+        let ignored = match root.ignores_sigint(pid) {
             Ok(ignored) => ignored,
             Err(e) => {
                 snapshot.issues.record(e);
                 continue;
             }
         };
-        match proc_identity(root, pid) {
+        match root.identity(pid) {
             Ok(after) if before.group == after.group && before.start == after.start => {
                 if !matches!(after.state, 'Z' | 'X' | 'x') {
                     if ignored {
@@ -9715,6 +10324,10 @@ impl Agent {
         let mut timeout_cleanup_issues = ProcIssues::default();
         #[cfg(target_os = "linux")]
         let mut timeout_snapshot = None;
+        #[cfg(target_os = "linux")]
+        let mut cleanup_deadline: Option<Instant> = None;
+        #[cfg(target_os = "linux")]
+        let mut cleanup_visibility_uncertain = false;
         // Anthropic prompt-cache keepalive while the command runs (upstream
         // 31462c9): refreshes run beside this wait loop, owned, so ending,
         // cancelling or timing out the command abandons one immediately
@@ -9732,18 +10345,48 @@ impl Agent {
                     cancel_killed = true;
                     timeout_grace = None;
                 } else if Instant::now() >= until {
-                    kill_timeout_members(pid, &mut timeout_cleanup_issues);
-                    // The shell must finish even if it ignores SIGINT. Keep it
-                    // unreaped until after inspection to reserve the group ID.
-                    if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
-                        timeout_cleanup_issues.record(format!(
-                            "cannot kill shell {pid}: {}",
-                            std::io::Error::last_os_error()
-                        ));
+                    #[cfg(test)]
+                    let failure = *self.shared.timeout_failure.lock().unwrap();
+                    #[cfg(test)]
+                    let proc_root = if failure == Some(TimeoutFailure::Procfs) {
+                        Path::new("/nonexistent-freehand-procfs")
+                    } else {
+                        Path::new("/proc")
+                    };
+                    #[cfg(not(test))]
+                    let proc_root = Path::new("/proc");
+                    match VerifiedProc::open(proc_root) {
+                        Ok(root) if root.check_visibility(&mut timeout_cleanup_issues) => {
+                            kill_timeout_members(
+                                &root,
+                                pid,
+                                pid,
+                                &mut timeout_cleanup_issues,
+                                #[cfg(test)]
+                                failure,
+                            );
+                            kill_timeout_leader(
+                                &root,
+                                pid,
+                                pid,
+                                &mut timeout_cleanup_issues,
+                                #[cfg(test)]
+                                failure,
+                            );
+                            if let Err(error) = root.verify_namespace() {
+                                timeout_cleanup_issues.record(error);
+                            } else if root.check_visibility(&mut timeout_cleanup_issues) {
+                                timeout_snapshot = Some(inspect_proc_group(&root, pid, pid));
+                            }
+                            // Mount options can change and be restored between checks.
+                            cleanup_visibility_uncertain = true;
+                        }
+                        Ok(_) => {}
+                        Err(error) => timeout_cleanup_issues
+                            .record(format!("cannot verify procfs binding: {error}")),
                     }
-                    check_proc_visibility(&mut timeout_cleanup_issues);
-                    timeout_snapshot = Some(inspect_proc_group(Path::new("/proc"), pid, pid));
                     timeout_grace = None;
+                    cleanup_deadline = Some(Instant::now() + Duration::from_secs(1));
                 } else {
                     // Do not reap the leader until the grace period ends: its PID
                     // reserves the group ID, including if it has already exited.
@@ -9762,6 +10405,40 @@ impl Agent {
                 }
                 status?
             };
+            #[cfg(target_os = "linux")]
+            if status.is_none() && cleanup_deadline.is_some_and(|until| Instant::now() >= until) {
+                // Unregister while cancellation is excluded. The unreaped child pins
+                // the group ID until this point; no later cancellation may signal it.
+                {
+                    let mut active = self.shared.proc_pid.lock().unwrap();
+                    if *active == Some(pid) {
+                        *active = None;
+                    }
+                }
+                timeout_cleanup_issues.record("leader exit was not confirmed after cleanup");
+                #[cfg(test)]
+                let reaped = self.shared.timeout_reaped.lock().unwrap().take();
+                tokio::spawn(async move {
+                    loop {
+                        match child.try_wait() {
+                            Ok(None) => tokio::time::sleep(Duration::from_millis(50)).await,
+                            Ok(Some(_)) => break,
+                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                                continue
+                            }
+                            Err(error) => {
+                                eprintln!("freehand: unable to reap timed-out shell: {error}");
+                                break;
+                            }
+                        }
+                    }
+                    #[cfg(test)]
+                    if let Some(reaped) = reaped {
+                        let _ = reaped.send(());
+                    }
+                });
+                break (-1, ToolState::Unknown);
+            }
             match status {
                 Some(status) => {
                     if refresh.take().is_some() {
@@ -9864,6 +10541,12 @@ impl Agent {
                 }
             }
         };
+        #[cfg(target_os = "linux")]
+        if cleanup_visibility_uncertain {
+            // Record after specific failures so that the first diagnostic is actionable.
+            timeout_cleanup_issues
+                .record_once("procfs visibility throughout cleanup cannot be confirmed");
+        }
         drop(file);
         self.check_cancel()?; // cancel() killed it: the turn ends, output is not shown
         self.shared.set_tool_state(if killed {
@@ -13008,6 +13691,193 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[derive(Clone)]
+    struct FakeHandle(usize);
+
+    #[cfg(target_os = "linux")]
+    struct FakeProcOps {
+        open: Result<usize, crate::osutil::PidfdError>,
+        alive: std::cell::RefCell<Vec<bool>>,
+        namespaces_match: bool,
+        identities: std::cell::RefCell<Vec<ProcIdentity>>,
+        ignored: std::cell::RefCell<Vec<bool>>,
+        signals: std::cell::RefCell<Vec<(usize, i32)>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl ProcOps for FakeProcOps {
+        type Handle = FakeHandle;
+
+        fn open(&self, _pid: i32) -> Result<Self::Handle, crate::osutil::PidfdError> {
+            self.open.map(FakeHandle)
+        }
+
+        fn poll_alive(&self, _handle: &Self::Handle) -> Result<bool, crate::osutil::PidfdError> {
+            Ok(self.alive.borrow_mut().drain(..1).next().unwrap_or(true))
+        }
+
+        fn namespace_matches(&self, _pid: i32) -> Result<bool, String> {
+            Ok(self.namespaces_match)
+        }
+
+        fn identity(&self, _pid: i32) -> Result<ProcIdentity, String> {
+            self.identities
+                .borrow_mut()
+                .drain(..1)
+                .next()
+                .ok_or_else(|| "missing fake identity".into())
+        }
+
+        fn ignores_sigint(&self, _pid: i32) -> Result<bool, String> {
+            self.ignored
+                .borrow_mut()
+                .drain(..1)
+                .next()
+                .ok_or_else(|| "missing fake SigIgn".into())
+        }
+
+        fn send_signal(
+            &self,
+            handle: &Self::Handle,
+            signal: i32,
+        ) -> Result<(), crate::osutil::PidfdError> {
+            self.signals.borrow_mut().push((handle.0, signal));
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fake_ops(
+        open: Result<usize, crate::osutil::PidfdError>,
+        alive: &[bool],
+        namespace: bool,
+        identities: &[(char, i32, u64)],
+        ignored: &[bool],
+    ) -> FakeProcOps {
+        FakeProcOps {
+            open,
+            alive: std::cell::RefCell::new(alive.to_vec()),
+            namespaces_match: namespace,
+            identities: std::cell::RefCell::new(
+                identities
+                    .iter()
+                    .map(|(state, group, start)| ProcIdentity {
+                        state: *state,
+                        group: *group,
+                        start: *start,
+                    })
+                    .collect(),
+            ),
+            ignored: std::cell::RefCell::new(ignored.to_vec()),
+            signals: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pidfd_cleanup_only_signals_a_bound_live_candidate() {
+        let ops = fake_ops(
+            Ok(17),
+            &[true, true, true],
+            true,
+            &[('S', 40, 7), ('S', 40, 7)],
+            &[false, false],
+        );
+        let mut issues = ProcIssues::default();
+        kill_bound_candidate(&ops, 41, 40, libc::SIGKILL, true, &mut issues);
+        assert_eq!(*ops.signals.borrow(), vec![(17, libc::SIGKILL)]);
+        assert_eq!(issues.count, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pidfd_cleanup_rejects_reuse_before_open_without_old_snapshot() {
+        // The old instance's sample is deliberately absent: after open, only
+        // the new fd target is sampled.  Its new group cannot be adopted.
+        let ops = fake_ops(Ok(18), &[true], true, &[('S', 99, 7)], &[false]);
+        let mut issues = ProcIssues::default();
+        kill_bound_candidate(&ops, 41, 40, libc::SIGKILL, true, &mut issues);
+        assert!(ops.signals.borrow().is_empty());
+        assert_eq!(issues.count, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pidfd_cleanup_rejects_exit_after_fd_acquisition() {
+        let ops = fake_ops(Ok(19), &[true, false], true, &[('S', 40, 7)], &[false]);
+        let mut issues = ProcIssues::default();
+        kill_bound_candidate(&ops, 41, 40, libc::SIGKILL, true, &mut issues);
+        assert!(ops.signals.borrow().is_empty());
+        assert!(issues.describe().unwrap().contains("disappeared"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pidfd_cleanup_rejects_exit_at_final_signal_fence() {
+        let ops = fake_ops(
+            Ok(22),
+            &[true, true, false],
+            true,
+            &[('S', 40, 7), ('S', 40, 7)],
+            &[false, false],
+        );
+        let mut issues = ProcIssues::default();
+        kill_bound_candidate(&ops, 41, 40, libc::SIGKILL, true, &mut issues);
+        assert!(ops.signals.borrow().is_empty());
+        assert!(issues.describe().unwrap().contains("signal fence"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pidfd_cleanup_rejects_namespace_group_and_sigign_changes() {
+        for (namespace, identities, ignored) in [
+            (false, vec![('S', 40, 7), ('S', 40, 7)], vec![false, false]),
+            (true, vec![('S', 40, 7), ('S', 41, 7)], vec![false, false]),
+            (true, vec![('S', 40, 7), ('S', 40, 7)], vec![false, true]),
+        ] {
+            let ops = fake_ops(Ok(20), &[true, true], namespace, &identities, &ignored);
+            let mut issues = ProcIssues::default();
+            kill_bound_candidate(&ops, 41, 40, libc::SIGKILL, true, &mut issues);
+            assert!(ops.signals.borrow().is_empty());
+            assert!(issues.count > 0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pidfd_cleanup_does_not_claim_same_tick_starttime_is_strict_identity() {
+        // Equal starttime is accepted only because the same pidfd stayed alive;
+        // this test documents that starttime itself is not treated as proof.
+        let ops = fake_ops(
+            Ok(21),
+            &[true, true, true],
+            true,
+            &[('S', 40, 123), ('S', 40, 123)],
+            &[false, false],
+        );
+        let mut issues = ProcIssues::default();
+        kill_bound_candidate(&ops, 41, 40, libc::SIGKILL, true, &mut issues);
+        assert_eq!(*ops.signals.borrow(), vec![(21, libc::SIGKILL)]);
+        assert_eq!(issues.count, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pidfd_cleanup_records_unavailable_and_resource_failures_without_signalling() {
+        for error in [
+            crate::osutil::PidfdError::Unsupported,
+            crate::osutil::PidfdError::Denied,
+            crate::osutil::PidfdError::ResourceExhausted,
+        ] {
+            let ops = fake_ops(Err(error), &[], true, &[], &[]);
+            let mut issues = ProcIssues::default();
+            kill_bound_candidate(&ops, 41, 40, libc::SIGKILL, true, &mut issues);
+            assert!(ops.signals.borrow().is_empty());
+            assert!(issues.describe().unwrap().contains("pidfd"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn proc_parsing_handles_comm_and_sigign_masks() {
         let stat = fixture_proc_stat(12, "weird ) name (has spaces)", 'S', 42, 999);
@@ -13031,6 +13901,196 @@ mod tests {
         );
         assert!(parse_proc_sigint_ignored("SigIgn: 02zz\n").is_err());
         assert!(parse_proc_sigint_ignored("Name: test\n").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verified_proc_rejects_non_root_and_checks_namespace() {
+        let proc =
+            VerifiedProc::open(Path::new("/proc")).expect("verified procfs required for this test");
+        proc.verify_namespace().unwrap();
+        assert!(proc.identity(std::process::id() as i32).is_ok());
+        let mut issues = ProcIssues::default();
+        assert!(proc
+            .pids(&mut issues)
+            .contains(&(std::process::id() as i32)));
+        assert!(proc.check_visibility(&mut issues), "{:?}", issues);
+        assert!(VerifiedProc::open(Path::new("/proc/self")).is_err());
+        assert!(VerifiedProc::open(Path::new("/proc/1")).is_err());
+        let temp = temp_dir("not-proc-root");
+        assert!(VerifiedProc::open(&temp).is_err());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verified_proc_rejects_ancestor_pid_namespace() {
+        if std::env::var_os("FREEHAND_TEST_ANCESTOR_PROC").is_some() {
+            let error = match VerifiedProc::open(Path::new("/proc")) {
+                Ok(_) => panic!("accepted ancestor procfs namespace"),
+                Err(e) => e,
+            };
+            assert!(error.contains("namespace"), "{error}");
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new("unshare")
+            .args(["--user", "--map-root-user", "--pid", "--fork"])
+            .arg(exe)
+            .args([
+                "--exact",
+                "agent::tests::verified_proc_rejects_ancestor_pid_namespace",
+                "--nocapture",
+            ])
+            .env("FREEHAND_TEST_ANCESTOR_PROC", "1")
+            .output();
+        match out {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("SKIP: unshare unavailable")
+            }
+            Ok(out)
+                if !out.status.success()
+                    && String::from_utf8_lossy(&out.stderr).contains("Operation not permitted") =>
+            {
+                eprintln!("SKIP: PID namespace creation denied")
+            }
+            Ok(out) => assert!(
+                out.status.success(),
+                "stdout: {} stderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(e) => panic!("unshare failed: {e}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verified_proc_rejects_mounted_entry_substitution() {
+        if std::env::var_os("FREEHAND_TEST_PROC_MOUNT").is_some() {
+            let root = match VerifiedProc::open(Path::new("/proc")) {
+                Ok(root) => root,
+                Err(error)
+                    if error.contains("Permission denied")
+                        || error.contains("Operation not permitted") =>
+                {
+                    eprintln!("SKIP: procfs namespace verification denied; fail-closed: {error}");
+                    return;
+                }
+                Err(error) => panic!("unexpected procfs verification failure: {error}"),
+            };
+            let temp = temp_dir("proc-mount");
+            let dst = temp.join("proc");
+            std::fs::create_dir(&dst).unwrap();
+            use std::os::unix::ffi::OsStrExt;
+            let dst_c = std::ffi::CString::new(dst.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe {
+                libc::mount(
+                    c"/proc".as_ptr(),
+                    dst_c.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND | libc::MS_REC,
+                    std::ptr::null(),
+                )
+            };
+            if rc != 0 {
+                let e = std::io::Error::last_os_error();
+                if matches!(e.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)) {
+                    eprintln!("SKIP: proc bind mount denied: {e}");
+                    return;
+                }
+                panic!("cannot bind proc: {e}");
+            }
+            let pinned = VerifiedProc::open(&dst).unwrap();
+            let entry = dst.join("1/stat");
+            let source = temp.join("fake-stat");
+            std::fs::write(&source, "forged").unwrap();
+            let entry_c = std::ffi::CString::new(entry.as_os_str().as_bytes()).unwrap();
+            let source_c = std::ffi::CString::new(source.as_os_str().as_bytes()).unwrap();
+            assert_eq!(
+                unsafe {
+                    libc::mount(
+                        source_c.as_ptr(),
+                        entry_c.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND,
+                        std::ptr::null(),
+                    )
+                },
+                0
+            );
+            assert!(pinned.identity(1).is_err(), "nested overmount accepted");
+            unsafe {
+                libc::umount2(entry_c.as_ptr(), libc::MNT_DETACH);
+            }
+            let replacement = temp.join("replacement");
+            std::fs::create_dir(&replacement).unwrap();
+            let replacement_c = std::ffi::CString::new(replacement.as_os_str().as_bytes()).unwrap();
+            assert_eq!(
+                unsafe {
+                    libc::mount(
+                        replacement_c.as_ptr(),
+                        dst_c.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND,
+                        std::ptr::null(),
+                    )
+                },
+                0
+            );
+            assert!(VerifiedProc::open(&dst).is_err());
+            assert!(pinned.identity(std::process::id() as i32).is_ok());
+            assert!(root.identity(std::process::id() as i32).is_ok());
+            unsafe {
+                libc::umount2(dst_c.as_ptr(), libc::MNT_DETACH);
+                libc::umount2(dst_c.as_ptr(), libc::MNT_DETACH);
+            }
+            std::fs::remove_dir_all(temp).unwrap();
+            return;
+        }
+        let out = std::process::Command::new("unshare")
+            .args(["--user", "--map-root-user", "--mount"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "agent::tests::verified_proc_rejects_mounted_entry_substitution",
+                "--nocapture",
+            ])
+            .env("FREEHAND_TEST_PROC_MOUNT", "1")
+            .output();
+        match out {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("SKIP: unshare unavailable")
+            }
+            Ok(out)
+                if !out.status.success()
+                    && String::from_utf8_lossy(&out.stderr).contains("Operation not permitted") =>
+            {
+                eprintln!("SKIP: mount namespace creation denied")
+            }
+            Ok(out) => {
+                eprint!("{}", String::from_utf8_lossy(&out.stderr));
+                assert!(
+                    out.status.success(),
+                    "stdout: {} stderr: {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            Err(e) => panic!("unshare failed: {e}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verified_proc_mount_visibility_uses_exact_mount_id() {
+        let info = "7 1 0:1 / /proc rw - proc proc rw,hidepid=2\n8 1 0:2 / /proc rw - proc proc rw,hidepid=0\n9 1 0:3 /sub /x rw - proc proc rw\n";
+        assert!(proc_mount_visibility_issue(info, 7)
+            .unwrap()
+            .contains("hidepid"));
+        assert_eq!(proc_mount_visibility_issue(info, 8), None);
+        assert_eq!(proc_mount_visibility_issue(info, 9), None);
+        assert!(proc_mount_visibility_issue(info, 10).is_some());
     }
 
     #[cfg(target_os = "linux")]
@@ -13147,6 +14207,66 @@ mod tests {
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
             Err(err) => panic!("cannot inspect process {pid}: {err}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bash_timeout_unconfirmed_cleanup_detaches_and_reaps() {
+        use std::io::Write;
+        use std::os::unix::ffi::OsStrExt;
+        for (failure, expected) in [
+            (TimeoutFailure::Procfs, "cannot verify procfs binding"),
+            (TimeoutFailure::PidfdOpen, "cannot obtain pidfd"),
+            (TimeoutFailure::Signal, "cannot signal process"),
+            (
+                TimeoutFailure::SignalAccepted,
+                "leader exit was not confirmed",
+            ),
+        ] {
+            let (h, work) = session("timeout-unconfirmed", json!({}));
+            let fifo = work.join("gate");
+            let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            let mut agent = agent_at(&h);
+            agent.start().unwrap();
+            *agent.shared.timeout_failure.lock().unwrap() = Some(failure);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            *agent.shared.timeout_reaped.lock().unwrap() = Some(tx);
+            let shared = agent.shared.clone();
+            let args = obj(
+                json!({"command": "trap '' INT; echo $$ > leader; read line < gate", "timeout_s": 1, "description": "test"}),
+            );
+            let out = tokio::time::timeout(Duration::from_secs(10), agent.tool_bash(&args, 1))
+                .await
+                .expect("tool did not return")
+                .unwrap();
+            let pid: i32 = std::fs::read_to_string(work.join("leader"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(out.contains(expected), "{out}");
+            assert!(out.contains("Cleanup was not fully confirmed"), "{out}");
+            assert!(out.contains("processes may remain"), "{out}");
+            assert!(shared.proc_pid.lock().unwrap().is_none());
+            assert!(test_process_is_running(pid));
+            // Cancellation after unregistration must not signal the old group.
+            shared.cancel();
+            assert!(test_process_is_running(pid));
+            let writer = tokio::task::spawn_blocking(move || {
+                let mut file = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
+                writeln!(file, "release").unwrap();
+            });
+            tokio::time::timeout(Duration::from_secs(5), writer)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .expect("child was not reaped")
+                .unwrap();
+            assert!(!test_process_is_running(pid));
         }
     }
 
