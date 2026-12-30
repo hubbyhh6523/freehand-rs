@@ -12,9 +12,9 @@
   }
 
   function create(log, controls) {
-    if (!log || !controls) return null;
-    const expand = controls.querySelector('[data-trace-density="expanded"]');
-    const collapse = controls.querySelector('[data-trace-density="collapsed-completed"]');
+    if (!log) return null;
+    const expand = controls?.querySelector('[data-trace-density="expanded"]');
+    const collapse = controls?.querySelector('[data-trace-density="collapsed-completed"]');
     const manual = new WeakMap();
     let mode = "auto";
     const programmatic = new WeakSet();
@@ -30,7 +30,7 @@
     };
     const sync = () => {
       const list = cards();
-      controls.hidden = list.length < 2;
+      if (controls) controls.hidden = list.length < 2;
       for (const card of list) apply(card);
     };
     const setMode = next => {

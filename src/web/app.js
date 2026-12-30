@@ -738,7 +738,7 @@ function confirmDialog(title, text, action, { danger = false, extra = null } = {
 
 // ---- the conversation ---------------------------------------------------------------------------------------------
 const log = $("log");
-window.traceDisclosure = globalThis.TraceDisclosure?.create(log, $("trace-density"));
+window.traceDisclosure = globalThis.TraceDisclosure?.create(log);
 // Following the newest lines until the person scrolls up, by any amount; back at the bottom, following again.
 const fromBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight;
 const nearBottom = () => view.stuck !== false;
@@ -7026,7 +7026,12 @@ $("more").addEventListener("click", () => {
   const st = view.state;
   const used = st.context_window ? `${tokens(st.context_tokens)} of ${tokens(st.context_window)} tokens in context`
     : "";
-  popMenu($("more"), sessionMenu(view.session, st.title, st, $("more"), [
+  const density = log.querySelectorAll(".trace-card").length >= 2 && window.traceDisclosure ? [
+    ["Expand traces", () => window.traceDisclosure.setMode("expanded")],
+    ["Collapse completed traces", () => window.traceDisclosure.setMode("collapsed-completed")],
+    "-",
+  ] : [];
+  popMenu($("more"), [...density, ...sessionMenu(view.session, st.title, st, $("more"), [
     ...(used || st.cost ? [[used, st.cost].filter(Boolean).join(" · ")] : []),
     ["Undo those changes", () => undo()],
     ["Go back to an earlier message", () => pickRewind()],
@@ -7035,7 +7040,7 @@ $("more").addEventListener("click", () => {
     "-",
     ["Copy working directory", () => copy(view.state.cwd, "working directory copied")],
     "-",
-  ]));
+  ])]);
 });
 
 // The title is renamed in place: a click, or Enter on it, or F2 anywhere.

@@ -631,7 +631,7 @@
   // Conversation content and tool-provided text remain untouched, even under another chrome root.
   const excluded = "#log .say,#log .you,.cmd,.raw-command,.tool-output,code,pre,.math,textarea,.file-name,.commit-row,"
     + ".palette-option,#title,.terminal-screen,.d-body,.diagnostic,.model-status,#next-question-text,.raw";
-  const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#trace-density,#notice,#toasts,.termdock,#log .welcome,"
+  const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
     + "#log details.work > summary,#log .turn > summary,#log .trace-card > summary,#log .trace-thought,"
     + "#log .step > summary > .status,#log .step > summary > .trace-view,"
     + "#log .turn-usage,#session-elapsed,#log .retry-status,#log .transport-warning,"

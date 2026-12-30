@@ -13,6 +13,7 @@ const root = path.resolve(__dirname, "..");
 const source = fs.readFileSync(path.join(root, "src/web/app.js"), "utf8");
 const css = fs.readFileSync(path.join(root, "src/web/app.css"), "utf8");
 const i18n = fs.readFileSync(path.join(root, "src/web/i18n.js"), "utf8");
+const indexHtml = fs.readFileSync(path.join(root, "src/web/index.html"), "utf8");
 const traceView = fs.readFileSync(path.join(root, "src/web/trace-view.js"), "utf8");
 const traceDisclosure = fs.readFileSync(path.join(root, "src/web/trace-disclosure.js"), "utf8");
 function extract(name) {
@@ -23,21 +24,26 @@ function extract(name) {
   return match[0];
 }
 const names = ["add", "closeBlocks", "group", "traceId", "traceTime", "traceMetadata", "traceThought", "traceEndThought", "traceTool", "traceUpdate",
-  "endGroup", "step", "toolDescription", "addTool", "endTool", "activeTool", "rollbackCall", "show", "showEvent", "replay", "olderFragment", "drawOpening", "streamBootChanged", "drawUsage", "drawSessionElapsed", "applyTheme", "showMatch"];
+  "closeMenus", "sameMenu", "toggleMenuClosed", "leaveMenu", "watchMenu", "growFrom", "popMenu", "sessionMenu", "endGroup", "step", "toolDescription", "addTool", "endTool", "activeTool", "rollbackCall", "show", "showEvent", "replay", "olderFragment", "drawHistory", "drawOpening", "streamBootChanged", "drawUsage", "drawSessionElapsed", "applyTheme", "showMatch"];
 const app = names.map(extract).join("\n\n");
+const moreHandler = source.match(/\$\("more"\)\.addEventListener\("click", \(\) => \{[\s\S]*?^\}\);/m)?.[0];
+if (!moreHandler) throw new Error("Missing session menu click handler");
+const indexFixture = `const actualIndex = ${JSON.stringify(indexHtml)};`;
+const densityMarkup = indexHtml.match(/<div id="trace-density"[\s\S]*?<\/div>/)?.[0] || "";
 
 // All UI not under test is stubbed; the DOM, events, fragment, selectors, disclosure
 // behavior, and layout are Chromium's. Text pacing/Markdown are synchronous stubs.
 const harness = String.raw`
 const log = document.getElementById("log");
 const $ = id => document.getElementById(id);
-globalThis.traceDisclosure = TraceDisclosure.create(log, $("trace-density"));
+globalThis.traceDisclosure = TraceDisclosure.create(log);
 let view;
 const finder = { ranges: [], at: -1 };
 const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
 const duration = TraceView.duration;
 const icon = () => document.createElementNS("http://www.w3.org/2000/svg", "svg");
 const nearBottom = () => true, toBottom = () => {}, syncLatest = () => {};
+const unreadRow = () => false;
 const atWork = state => Boolean(state && (state.busy || state.elsewhere));
 const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "assistant", "context_edit", "turn_end", "interrupt", "retry_end", "transport_fallback"]);
 const FOLDS_LIVE = new Set(["model_call", "tool_start", "tool_end", "context_edit"]);
@@ -52,13 +58,12 @@ const retryState = ev => { view.retry = ev; };
 const setState = state => { view.state = state; };
 const removeWaiting = () => {}, setChanges = () => {}, syncOutbox = () => {}, announce = () => {}, ended = () => {};
 const settle = f => f(), userNode = ev => el("div", "you", ev.text), clipTitle = text => text;
-function drawHistory(history, busy) {
-  const fragment = document.createDocumentFragment();
-  replay(history, busy, fragment);
-  log.replaceChildren(fragment);
-}
+const backlog = { at: -1 };
+const setWorking = () => {}, findAgain = () => {}, welcome = () => el("div", "welcome");
 function reset() {
+  document.querySelectorAll(".pop").forEach(p => { p._cleanup?.(); p.remove(); });
   log.replaceChildren();
+  globalThis.traceDisclosure?.reset();
   view = { replaying: false, replayRoot: null, group: null, text: null, tool: null,
     traceThoughtOpen: false, traceWhitespace: "", callNodes: new Set(), paced: new Set(),
     lastSeq: null, userMessages: new Set(), sent: [], waiting: [], state: null, retry: null, clock: 0 };
@@ -947,7 +952,7 @@ test('Enter and Space operate the standalone tool disclosure', async () => {
 });
 
 test('trace density controls preserve live and nested tool disclosure states', async () => {
-  const controls = $('trace-density');
+  view.session = 'a'; view.state = {title: 'A'};
   const completed = document.createElement('details');
   completed.className = 'trace-card'; completed.open = true;
   const completedBody = document.createElement('div'); completedBody.className = 'trace-body';
@@ -958,17 +963,69 @@ test('trace density controls preserve live and nested tool disclosure states', a
   const liveWork = document.createElement('div'); liveWork.className = 'work live'; runningBody.append(liveWork);
   running.append(document.createElement('summary'), runningBody); log.append(completed, running);
   await new Promise(requestAnimationFrame);
-  check(!controls.hidden, 'two cards show density controls');
-  controls.querySelector('[data-trace-density="collapsed-completed"]').click();
+  $('more').click();
+  [...document.querySelectorAll('.pop button')].find(b => b.textContent.trim() === 'Collapse completed traces').click();
   await new Promise(requestAnimationFrame);
   check(!completed.open && running.open, 'collapse keeps live card open');
   check(completedStep.open, 'collapse does not change nested tool disclosure');
   completed.open = true;
   await new Promise(requestAnimationFrame);
   check(completed.open, 'manual card reopen wins over ordinary sync');
-  controls.querySelector('[data-trace-density="expanded"]').click();
+  $('more').click();
+  [...document.querySelectorAll('.pop button')].find(b => b.textContent.trim() === 'Expand traces').click();
   await new Promise(requestAnimationFrame);
   check(completed.open && running.open, 'expand opens every card');
+});
+
+test('density menu actions follow the two-card threshold', async () => {
+  view.session = 'a'; view.state = {title: 'A'};
+  const card = () => { const node = document.createElement('details'); node.className = 'trace-card'; return node; };
+  const a = card(), b = card();
+  const checkMenu = expected => {
+    $('more').click();
+    const labels = [...document.querySelectorAll('.pop button')].map(b => b.textContent.trim());
+    for (const label of ['Expand traces', 'Collapse completed traces']) eq(labels.includes(label), expected, label + ' threshold');
+    closeMenus();
+  };
+  checkMenu(false);
+  log.append(a); await new Promise(requestAnimationFrame); checkMenu(false);
+  log.append(b); await new Promise(requestAnimationFrame); checkMenu(true);
+  b.remove(); await new Promise(requestAnimationFrame); checkMenu(false);
+});
+
+test('density mode resets when changing session history', async () => {
+  const card = () => { const node = document.createElement('details'); node.className = 'trace-card'; node.open = true; return node; };
+  const a = card(), b = card(); log.append(a, b);
+  traceDisclosure.setMode('collapsed-completed');
+  check(!a.open && !b.open, 'old session collapsed');
+  drawHistory([], false);
+  const next = card(), next2 = card(); log.append(next, next2);
+  await new Promise(requestAnimationFrame);
+  eq(traceDisclosure.mode, 'auto', 'new session starts in auto mode');
+  check(next.open && next2.open, 'old session mode does not affect new cards');
+});
+
+test('density actions are in the top-right session menu, not the main page', async () => {
+  const actual = new DOMParser().parseFromString(actualIndex, 'text/html');
+  const pageButtons = [...actual.querySelectorAll('main button')];
+  check(!actual.querySelector('main [data-trace-density], main #trace-density'), 'no density controls in actual main page');
+  check(!pageButtons.some(b => /^(Expand traces|Collapse completed traces)$/.test(b.textContent.trim())), 'no density action buttons in actual main page');
+  view.session = 'session-a'; view.state = { title: 'A' };
+  const card = () => { const node = document.createElement('details'); node.className = 'trace-card'; node.open = true; return node; };
+  const a = card(), b = card(); log.append(a, b);
+  await new Promise(requestAnimationFrame);
+  $('more').click();
+  const menu = document.querySelector('.pop[role="menu"]');
+  check(menu && view.menuFrom === $('more'), 'top-right session menu opens');
+  const collapse = [...menu.querySelectorAll('button')].find(b => b.textContent.trim() === 'Collapse completed traces');
+  check(collapse, 'menu contains collapse action');
+  collapse.click(); await new Promise(requestAnimationFrame);
+  check(!a.open && !b.open, 'menu collapse affects completed cards');
+  $('more').click();
+  const expanded = [...document.querySelectorAll('.pop button')].find(b => b.textContent.trim() === 'Expand traces');
+  check(expanded, 'menu contains expand action');
+  expanded.click(); await new Promise(requestAnimationFrame);
+  check(a.open && b.open, 'menu expand opens cards');
 });
 
 test('showMatch opens every closed ancestor of a command output match', () => {
@@ -1072,7 +1129,7 @@ async function main() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "freehand-trace-browser-"));
   try {
     const fixture = path.join(dir, "trace.html");
-    const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css.replace(/<\/style/gi, "<\\/style")}</style></head><body><header id="head"><button id="menu"></button><div class="head-context"><span id="crumb"></span><div class="title-capsule"><h1 id="title" tabindex="0">Conversation</h1><span id="session-elapsed" hidden></span></div></div><div class="head-tools"><button id="more"></button></div></header><main><div id="trace-density" class="trace-density" aria-controls="log" hidden><button data-trace-density="expanded">Expand traces</button><button data-trace-density="collapsed-completed">Collapse completed traces</button></div><div id="log"></div></main><input id="findtext"><span id="findcount"></span><pre id="results">NOT_RUN</pre><script>${(traceView + "\n" + traceDisclosure + "\n" + harness + "\n" + app + "\n" + i18n + "\n" + tests).replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
+    const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css.replace(/<\/style/gi, "<\\/style")}</style></head><body><header id="head"><button id="menu"></button><div class="head-context"><span id="crumb"></span><div class="title-capsule"><h1 id="title" tabindex="0">Conversation</h1><span id="session-elapsed" hidden></span></div></div><div class="head-tools"><button id="more"></button></div></header><main>${densityMarkup}<div id="log"></div></main><input id="findtext"><span id="findcount"></span><pre id="results">NOT_RUN</pre><script>${(traceView + "\n" + traceDisclosure + "\n" + harness + "\n" + indexFixture + "\n" + app + "\n" + moreHandler + "\n" + i18n + "\n" + tests).replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
     // Chrome has a minimum outer window width, so use a real 320px iframe viewport.
     const escaped = html.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
     fs.writeFileSync(fixture, `<!doctype html><html><body><pre id="results">NOT_RUN</pre><iframe style="border:0;width:320px;height:800px" srcdoc="${escaped}"></iframe></body></html>`);

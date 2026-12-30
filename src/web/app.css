@@ -554,14 +554,6 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 .step > summary > .trace-icon { width: 16px; height: 16px; align-self: center; }
 .step > summary > .trace-view { font-size: 12px; align-self: center; }
 
-/* Session-local controls for the density of grouped trace cards. */
-.trace-density { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 0 8px; }
-.trace-density button { appearance: none; border: 1px solid var(--hair); border-radius: 999px; background: var(--raised);
-  color: var(--soft); cursor: pointer; font: inherit; font-size: 12px; line-height: 1.2; padding: 6px 10px; }
-.trace-density button:hover { color: var(--ink); border-color: var(--muted); }
-.trace-density button:focus-visible { outline: 2px solid var(--violet); outline-offset: 2px; }
-@media (max-width: 480px) { .trace-density button { flex: 1 1 auto; min-width: 0; } }
-
 /* A continuous work segment keeps the existing step disclosures inside a themed card. */
 .trace-card {
   min-width: 0; max-width: 100%; margin: 10px 0; border: 1px solid var(--trace-border);
