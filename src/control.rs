@@ -396,9 +396,16 @@ fn history_each_records(
                 }));
                 if !queued {
                     current_turn_id = e.get("turn_id").and_then(Value::as_str).map(str::to_string);
+                    copy_optional_fields(e, &mut entry, &["turn_id"]);
                     entry.insert("n".into(), json!(asked)); // which of the person's messages this is: what a rewind names
                     asked += 1;
                 }
+                push!(entry);
+            }
+            "judge_decision" => {
+                let mut entry = e.clone();
+                entry.shift_remove("kind");
+                entry.insert("type".into(), json!("judge_decision"));
                 push!(entry);
             }
             "turn_summary" => {
@@ -1204,10 +1211,12 @@ struct State {
     /// Live tool output keyed by call_id, retained until tool_end so a cancelled
     /// end event can carry the output already shown to the interface.
     tool_output: HashMap<String, String>,
-    /// Current attempt's visible thought metadata, captured with the SSE seq.
-    /// Thought content is never copied into this snapshot.
+    /// Current attempt's thought text and metadata, captured with the SSE seq.
+    /// Whitespace-only entries let a reconnect retain an unfinished prefix.
     thought_traces: Vec<Map<String, Value>>,
     pending_turn_summary: Option<Value>,
+    // Offset and message number of a live user echo awaiting its journal ID.
+    pending_turn_identity: Option<(u64, i64)>,
     transport_notice: Option<Map<String, Value>>,
     seq: i64,
     /// Event envelope: the last model-call turn seen, stamped onto events
@@ -1249,6 +1258,7 @@ struct OpeningSnapshot {
     said: String,
     seq: i64,
     thoughts: Vec<Map<String, Value>>,
+    pending_user: Option<Map<String, Value>>,
 }
 
 struct Inner {
@@ -1279,6 +1289,16 @@ impl Inner {
     }
 
     fn emit(&self, mut event: Map<String, Value>) {
+        let pending_identity = if event.get("type").and_then(Value::as_str) == Some("user")
+            && !truthy(event.get("queued"))
+        {
+            event
+                .get("n")
+                .and_then(Value::as_i64)
+                .map(|n| (self.journal_size(), n))
+        } else {
+            None
+        };
         if event.get("type").and_then(Value::as_str) == Some("turn_end") {
             let summary = { self.state().pending_turn_summary.take() };
             if let Some(summary) = summary {
@@ -1318,8 +1338,9 @@ impl Inner {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            if kind == "user" {
+            if kind == "user" && !truthy(event.get("queued")) {
                 state.pending_turn_summary = None;
+                state.pending_turn_identity = pending_identity;
             }
             if kind == "retry" {
                 state.retry = Some(event.clone());
@@ -1352,12 +1373,14 @@ impl Inner {
                     let found = state.thought_traces.iter().position(|entry| {
                         entry.get("thought_id").and_then(Value::as_str) == Some(id)
                     });
-                    let visible = kind == "reasoning"
+                    // Retain even an all-whitespace prefix at the snapshot cursor;
+                    // clients buffer it without creating a visible thought row.
+                    let has_delta = kind == "reasoning"
                         && event
                             .get("delta")
                             .and_then(Value::as_str)
-                            .is_some_and(|text| !text.trim().is_empty());
-                    if found.is_some() || visible {
+                            .is_some_and(|s| !s.is_empty());
+                    if found.is_some() || has_delta {
                         let index = found.unwrap_or_else(|| {
                             state.thought_traces.push(obj(json!({"thought_id": id})));
                             state.thought_traces.len() - 1
@@ -1367,6 +1390,26 @@ impl Inner {
                             &mut state.thought_traces[index],
                             &["started_at_ms", "ended_at_ms", "thought_done"],
                         );
+                        if kind == "reasoning" {
+                            if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                                let entry = &mut state.thought_traces[index];
+                                let mut text = entry
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                text.push_str(delta);
+                                entry.insert("text".into(), Value::String(text));
+                            }
+                        }
+                        if event.get("thought_done") == Some(&Value::Bool(true))
+                            && state.thought_traces[index]
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .is_none_or(|text| text.trim().is_empty())
+                        {
+                            state.thought_traces.remove(index);
+                        }
                     }
                 }
             }
@@ -1481,26 +1524,76 @@ impl Inner {
         false
     }
 
+    fn user_written(&self, start: u64, size: u64) -> bool {
+        use std::io::{BufRead, BufReader, Seek, SeekFrom};
+        if size <= start {
+            return false;
+        }
+        let Ok(mut file) = std::fs::File::open(self.dir.join("log").join("journal.jsonl")) else {
+            return false;
+        };
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return false;
+        }
+        let mut reader = BufReader::new(file.take(size - start));
+        loop {
+            let mut line = Vec::new();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => return false,
+                Ok(_) if line.last() != Some(&b'\n') => return false,
+                Ok(_) => {}
+            }
+            if let Ok(record) = serde_json::from_slice::<Value>(&line) {
+                if record.get("kind").and_then(Value::as_str) == Some("user")
+                    && !truthy(record.get("queued"))
+                    && !truthy(record.get("context_only"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
     /// The (said, seq) to open with, once the journal stood still while the
     /// history was read: a reply that moved from the live buffer into the
     /// journal during the read is in the history, not repeated in `said`.
     fn opening_said(&self, size: u64) -> Option<OpeningSnapshot> {
-        let (mut said, start, seq, thoughts) = {
+        let (mut said, start, seq, thoughts, pending_user) = {
             let state = self.state();
+            let pending_user = state.pending_turn_identity.and_then(|(offset, n)| {
+                state
+                    .buffer
+                    .iter()
+                    .rev()
+                    .find(|event| {
+                        event.get("type").and_then(Value::as_str) == Some("user")
+                            && !truthy(event.get("queued"))
+                            && event.get("n").and_then(Value::as_i64) == Some(n)
+                    })
+                    .cloned()
+                    .map(|user| (offset, user))
+            });
             (
                 state.said.clone(),
                 state.reply_start,
                 state.seq,
                 state.thought_traces.clone(),
+                pending_user,
             )
         };
         if !said.is_empty() && self.reply_written(start, size) {
             said = String::new();
         }
+        // Other journal records may precede the user record (for example,
+        // notes flushed by the agent). Only omit the echo once the user itself
+        // is present in the history represented by this snapshot.
+        let pending_user = pending_user
+            .and_then(|(offset, user)| (!self.user_written(offset, size)).then_some(user));
         (size == self.journal_size()).then_some(OpeningSnapshot {
             said,
             seq,
             thoughts,
+            pending_user,
         })
     }
 
@@ -1584,9 +1677,58 @@ impl Inner {
         }
     }
 
+    // The immediate user echo precedes Agent::submit, which assigns the real
+    // turn ID in the journal. Resolve only the first user record written after
+    // that echo, never from a late judge's ID or the latest visible turn.
+    fn publish_turn_identity(&self) {
+        use std::io::{BufRead, BufReader, Seek, SeekFrom};
+        let Some(pending @ (offset, n)) = self.state().pending_turn_identity else {
+            return;
+        };
+        let Ok(mut file) = std::fs::File::open(self.dir.join("log").join("journal.jsonl")) else {
+            return;
+        };
+        if file.seek(SeekFrom::Start(offset)).is_err() {
+            return;
+        }
+        let id = BufReader::new(file)
+            .lines()
+            .map_while(Result::ok)
+            .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+            .find(|record| {
+                record.get("kind").and_then(Value::as_str) == Some("user")
+                    && !truthy(record.get("queued"))
+                    && !truthy(record.get("context_only"))
+            })
+            .and_then(|record| {
+                record
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+            });
+        let Some(id) = id else { return };
+        {
+            let mut state = self.state();
+            if state.pending_turn_identity != Some(pending) {
+                return;
+            }
+            state.pending_turn_identity = None;
+        }
+        self.emit(obj(json!({"type": "turn_identity", "n": n, "turn_id": id})));
+    }
+
     fn observe(&self, kind: &str, data: &Value) {
+        if matches!(kind, "judge_decision" | "model_call" | "turn_summary") {
+            self.publish_turn_identity();
+        }
         let data = data.as_object().cloned().unwrap_or_default();
         match kind {
+            "judge_decision" => {
+                let mut event = data;
+                event.insert("type".into(), json!("judge_decision"));
+                self.emit(event);
+            }
             "turn_summary" => {
                 self.state().pending_turn_summary = data.get("turn_summary").cloned();
             }
@@ -2086,6 +2228,7 @@ impl Controller {
                 tool_output: HashMap::new(),
                 thought_traces: Vec::new(),
                 pending_turn_summary: None,
+                pending_turn_identity: None,
                 transport_notice: None,
                 seq: 0,
                 last_turn: None,
@@ -3217,6 +3360,11 @@ impl Controller {
             };
             let elapsed = session_elapsed(&self.inner.dir);
             if let Some(snapshot) = self.inner.opening_said(size) {
+                if let Some(user) = snapshot.pending_user {
+                    if let Some(rows) = page.get_mut("history").and_then(Value::as_array_mut) {
+                        rows.push(Value::Object(user));
+                    }
+                }
                 page.insert("said".into(), json!(snapshot.said));
                 page.insert("seq".into(), json!(snapshot.seq));
                 page.insert("boot".into(), json!(self.inner.shared.boot()));
@@ -5399,6 +5547,201 @@ mod tests {
     }
 
     #[test]
+    fn opening_snapshot_retains_user_echo_before_journal_write() {
+        let root = temp_root("user-before-journal");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+        ctl.emit(obj(json!({"type":"user", "text":"new", "n":0})));
+        let opened = ctl.opening_history(true).unwrap();
+        assert_eq!(
+            opened["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["type"] == "user")
+                .count(),
+            1
+        );
+        append_journal(ctl.dir(), &[json!({"kind":"progress_reminder", "count":1})]);
+        let opened = ctl.opening_history(true).unwrap();
+        assert_eq!(
+            opened["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["type"] == "user")
+                .count(),
+            1
+        );
+        append_journal(
+            ctl.dir(),
+            &[json!({"kind":"user", "text":"new", "turn_id":"new"})],
+        );
+        let opened = ctl.opening_history(true).unwrap();
+        let users: Vec<_> = opened["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["type"] == "user")
+            .collect();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0]["turn_id"], "new");
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_turn_identity_uses_its_user_journal_record_not_a_late_decision() {
+        let root = temp_root("judge-live-identity");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+        append_journal(
+            ctl.dir(),
+            &[json!({"kind":"user", "text":"previous", "turn_id":"old"})],
+        );
+        ctl.emit(obj(json!({"type":"user", "text":"new", "n":1})));
+        // A decision can arrive before the new user is journaled: it must not
+        // provide or consume the identity of the new turn.
+        ctl.inner.observe(
+            "judge_decision",
+            &json!({"judge_id":"late", "turn_id":"old", "decision":"old"}),
+        );
+        assert!(!ctl
+            .replay_after(0)
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "turn_identity"));
+        append_journal(
+            ctl.dir(),
+            &[json!({"kind":"user", "text":"new", "turn_id":"new"})],
+        );
+        ctl.inner.observe(
+            "judge_decision",
+            &json!({"judge_id":"j2", "turn_id":"new", "decision":"new"}),
+        );
+        let events = ctl.replay_after(0).unwrap();
+        let identity = events
+            .iter()
+            .position(|e| e["type"] == "turn_identity")
+            .unwrap();
+        let decision = events
+            .iter()
+            .position(|e| e.get("judge_id") == Some(&json!("j2")))
+            .unwrap();
+        assert!(identity < decision);
+        assert_eq!(events[identity]["n"], 1);
+        assert_eq!(events[identity]["turn_id"], "new");
+        let seq = events[identity]["seq"].as_i64().unwrap();
+        assert_eq!(ctl.replay_after(seq - 1).unwrap()[0]["turn_id"], "new");
+        assert_eq!(
+            history(ctl.dir()).iter().find(|e| e["n"] == 1).unwrap()["turn_id"],
+            "new"
+        );
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn judge_decisions_survive_live_replay_history_and_pagination() {
+        let root = temp_root("judge-history");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+        let first = json!({"turn_id":"t1", "judge_id":"j1", "turn":1,
+            "decision":"completion", "backend":"jev:model", "mode":"shadow",
+            "applied":false, "probability":{"done":0.91}, "verdict":{"done":"yes"}});
+        let second = json!({"turn_id":"t2", "judge_id":"j2", "turn":2,
+            "decision":"continue", "backend":"jev:model", "mode":"active",
+            "applied":true, "probability":{"safe":0.98}, "verdict":{"safe":"yes"}});
+        ctl.inner.observe("judge_decision", &first);
+        let events = ctl.replay_after(0).unwrap();
+        let event = events
+            .iter()
+            .find(|e| e["type"] == "judge_decision")
+            .unwrap();
+        assert_eq!(event["probability"], first["probability"]);
+        assert_eq!(event["verdict"], first["verdict"]);
+        assert_eq!(event["applied"], false);
+        append_journal(
+            ctl.dir(),
+            &[
+                json!({"kind":"user", "text":"first", "turn_id":"t1"}),
+                {
+                    let mut e = first.clone();
+                    e["kind"] = json!("judge_decision");
+                    e
+                },
+                json!({"kind":"assistant", "text":"one"}),
+                json!({"kind":"user", "text":"second", "turn_id":"t2"}),
+                {
+                    let mut e = second.clone();
+                    e["kind"] = json!("judge_decision");
+                    e
+                },
+                json!({"kind":"assistant", "text":"two"}),
+            ],
+        );
+        let rows = history(ctl.dir());
+        let decisions: Vec<_> = rows
+            .iter()
+            .filter(|e| e["type"] == "judge_decision")
+            .collect();
+        assert_eq!(decisions.len(), 2);
+        assert_eq!(decisions[0]["turn_id"], "t1");
+        assert_eq!(decisions[1]["probability"], second["probability"]);
+        assert_eq!(decisions[1]["applied"], true);
+        let snapshot = ctl.opening_history(false).unwrap();
+        assert_eq!(
+            snapshot["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["type"] == "judge_decision")
+                .count(),
+            2
+        );
+        let page = ctl.opening_history(true).unwrap();
+        assert_eq!(
+            page["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["type"] == "judge_decision")
+                .count(),
+            2
+        );
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn history_keeps_tool_before_its_judge_decision_and_pairs_the_result() {
+        let root = temp_root("judge-tool-order");
+        let output = root.join("output.txt");
+        std::fs::write(&output, "result").unwrap();
+        append_journal(
+            &root,
+            &[
+                json!({"kind":"user", "text":"go", "turn_id":"t1"}),
+                json!({"kind":"tool_call", "tool":"bash", "args":"{}", "call_id":"c1"}),
+                json!({"kind":"judge_decision", "turn_id":"t1", "judge_id":"j1", "decision":"test_log", "mode":"shadow"}),
+                json!({"kind":"tool_result", "tool":"bash", "call_id":"c1", "output":output.to_string_lossy(), "exit_code":0}),
+            ],
+        );
+        let shown = history(&root);
+        assert_eq!(
+            shown
+                .iter()
+                .map(|row| row["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["user", "tool", "judge_decision"]
+        );
+        assert_eq!(shown[1]["call_id"], "c1");
+        assert_eq!(shown[1]["output"], "result");
+        assert_eq!(shown[1]["done"], true);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn history_projects_trace_fields_and_keeps_old_tool_records_compatible() {
         let root = temp_root("history-trace");
         append_journal(
@@ -5910,7 +6253,12 @@ mod tests {
             }),
         );
         let empty = ctl.opening_history(true).unwrap();
-        assert_eq!(empty["thought_traces"], json!([]));
+        assert_eq!(
+            empty["thought_traces"],
+            json!([
+                {"thought_id":"empty", "started_at_ms":1, "text":"   "}
+            ])
+        );
         ctl.inner.observe(
             "stream",
             &json!({
@@ -5921,9 +6269,12 @@ mod tests {
         let active = ctl.opening_history(true).unwrap();
         assert_eq!(
             active["thought_traces"],
-            json!([{"thought_id":"t1", "started_at_ms":10}])
+            json!([
+                {"thought_id":"empty", "started_at_ms":1, "text":"   "},
+                {"thought_id":"t1", "started_at_ms":10, "text":"private text"}
+            ])
         );
-        assert!(!active["thought_traces"]
+        assert!(active["thought_traces"]
             .to_string()
             .contains("private text"));
         let cursor = active["seq"].as_i64().unwrap();
@@ -5942,10 +6293,89 @@ mod tests {
         let done = ctl.opening_history(true).unwrap();
         assert_eq!(
             done["thought_traces"],
-            json!([{
-                "thought_id":"t1", "started_at_ms":10, "ended_at_ms":20, "thought_done":true
-            }])
+            json!([
+                {"thought_id":"empty", "started_at_ms":1, "text":"   "},
+                {"thought_id":"t1", "started_at_ms":10, "ended_at_ms":20, "thought_done":true, "text":"private text"}
+            ])
         );
+        ctl.emit(obj(json!({"type":"retry", "attempt":1})));
+        assert_eq!(
+            ctl.opening_history(true).unwrap()["thought_traces"],
+            json!([])
+        );
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn thought_prefixes_survive_snapshots_and_match_history() {
+        let root = temp_root("thought-prefixes");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+        ctl.inner.observe("model_call", &json!({"turn": 1}));
+        let delta = |id: &str, text: &str| {
+            ctl.inner.observe(
+                "stream",
+                &json!({
+                    "event": "response.reasoning_summary_text.delta", "data": {"delta": text},
+                    "thought_id": id, "started_at_ms": 10
+                }),
+            )
+        };
+        delta("a", " \n");
+        delta("b", "\t");
+        let before = ctl.opening_history(true).unwrap();
+        assert_eq!(
+            before["thought_traces"],
+            json!([
+                {"thought_id":"a", "started_at_ms":10, "text":" \n"},
+                {"thought_id":"b", "started_at_ms":10, "text":"\t"}
+            ])
+        );
+        let cursor = before["seq"].as_i64().unwrap();
+        delta("a", "Alpha");
+        delta("b", "  ");
+        delta("a", " ");
+        delta("b", "Beta\n");
+        let replay = ctl.replay_after(cursor).unwrap();
+        assert_eq!(
+            replay
+                .iter()
+                .map(|e| e["delta"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["Alpha", "  ", " ", "Beta\n"]
+        );
+        let active = ctl.opening_history(true).unwrap();
+        assert_eq!(
+            active["thought_traces"],
+            json!([
+                {"thought_id":"a", "started_at_ms":10, "text":" \nAlpha "},
+                {"thought_id":"b", "started_at_ms":10, "text":"\t  Beta\n"}
+            ])
+        );
+        append_journal(
+            &root,
+            &[
+                json!({"kind":"reasoning", "thought_id":"a", "text":" \nAlpha "}),
+                json!({"kind":"reasoning", "thought_id":"b", "text":"\t  Beta\n"}),
+            ],
+        );
+        let history = history(&root);
+        for (i, expected) in [" \nAlpha ", "\t  Beta\n"].iter().enumerate() {
+            assert_eq!(history[i]["text"], *expected);
+            assert_eq!(active["thought_traces"][i]["text"], *expected);
+        }
+        delta("blank", "   ");
+        ctl.inner.observe(
+            "stream",
+            &json!({"event":"response.reasoning_summary_part.done",
+            "data":{}, "thought_id":"blank", "thought_done":true}),
+        );
+        assert!(ctl.opening_history(true).unwrap()["thought_traces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["thought_id"] != "blank"));
         ctl.emit(obj(json!({"type":"retry", "attempt":1})));
         assert_eq!(
             ctl.opening_history(true).unwrap()["thought_traces"],

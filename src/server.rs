@@ -4991,6 +4991,56 @@ mod tests {
     }
 
     #[test]
+    fn judge_decisions_reach_sse_and_expired_cursor_snapshots() {
+        use std::io::Write;
+        let fx = fixture("judge-http");
+        let sid = fx.create_session();
+        let ctl = fx.server.hub().controller(&sid).unwrap();
+        let log = ctl.dir().join("log");
+        std::fs::create_dir_all(&log).unwrap();
+        let decision = json!({"kind":"judge_decision", "judge_id":"j1", "turn_id":"t1",
+            "decision":"completion", "backend":"jev:model", "mode":"shadow", "applied":false,
+            "probability":{"done":0.93}, "verdict":{"done":"yes"}});
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log.join("journal.jsonl"))
+            .unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"kind":"user", "text":"hello", "turn_id":"t1"})
+        )
+        .unwrap();
+        writeln!(file, "{decision}").unwrap();
+        drop(file);
+        let mut event = decision.clone();
+        event.as_object_mut().unwrap().shift_remove("kind");
+        event["type"] = json!("judge_decision");
+        ctl.emit(event.as_object().unwrap().clone());
+        let live = read_events(
+            &fx,
+            &format!("/api/sessions/{sid}/events?after=0"),
+            "judge_decision",
+        );
+        assert!(live.contains("\"probability\":{\"done\":0.93}"), "{live}");
+        assert!(live.contains("\"mode\":\"shadow\""), "{live}");
+        for _ in 0..505 {
+            ctl.emit(obj(json!({"type":"block_end"})));
+        }
+        let resumed = read_events(
+            &fx,
+            &format!("/api/sessions/{sid}/events?after=0"),
+            "snapshot",
+        );
+        assert!(resumed.contains("\"judge_id\":\"j1\""), "{resumed}");
+        assert!(
+            resumed.contains("\"verdict\":{\"done\":\"yes\"}"),
+            "{resumed}"
+        );
+    }
+
+    #[test]
     fn opening_a_session_returns_said_and_seq_and_expired_sse_snapshots() {
         // Upstream 4eab151.
         let fx = fixture("opening-said");
@@ -5583,8 +5633,25 @@ mod tests {
         ] {
             assert!(text.contains(needle), "missing {needle} in:\n{text}");
         }
+        let identity: Value = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|event| event["type"] == "turn_identity")
+            .expect("the live user is associated with its journal turn");
         fx.wait_idle(&sid);
         let (_, body) = fx.get(&format!("/api/sessions/{sid}"));
+        let user = body["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["type"] == "user")
+            .unwrap();
+        assert_eq!(identity["n"], user["n"]);
+        assert_eq!(identity["turn_id"], user["turn_id"]);
+        assert!(identity["turn_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()));
         assert_eq!(body["state"]["busy"], json!(false));
         assert!(body["history"]
             .as_array()

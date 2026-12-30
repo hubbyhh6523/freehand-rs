@@ -2447,7 +2447,99 @@ impl Agent {
         }
         rec.insert("decision".into(), json!(decision));
         rec.extend(fields);
-        judge::append(&self.log_dir, &Value::Object(rec));
+        judge::append(&self.log_dir, &Value::Object(rec.clone()));
+
+        // The ledger may contain prompts, tool output, or memory contents. Publish only
+        // the decision metadata, and only while there is a user-facing turn to own it.
+        if let Some(turn) = self.ui_turn.as_ref() {
+            let mut display = Map::new();
+            for key in [
+                "decision",
+                "backend",
+                "probability",
+                "verdict",
+                "applied",
+                "mode",
+                "turn",
+                "n",
+            ] {
+                if let Some(value) = rec.get(key) {
+                    display.insert(key.into(), value.clone());
+                }
+            }
+            // Outcomes are static rule labels, not arbitrary ledger content.
+            if let Some(outcome) = rec.get("outcome").and_then(Value::as_str) {
+                if matches!(
+                    outcome,
+                    "applied"
+                        | "would-fold"
+                        | "would-capture"
+                        | "would-recall"
+                        | "would-record"
+                        | "would-nudge"
+                        | "would-continue"
+                        | "would-forget"
+                        | "would-suggest"
+                        | "end"
+                        | "done"
+                        | "kept"
+                        | "skip"
+                        | "skipped"
+                        | "duplicate"
+                        | "no-candidates"
+                        | "unsupported-log"
+                        | "below-floor"
+                        | "below-usage-threshold"
+                        | "no-context-window"
+                        | "below-threshold"
+                        | "below-growth-step"
+                        | "suppressed-reminder-interval"
+                        | "archive-failed"
+                ) {
+                    display.insert("outcome".into(), json!(outcome));
+                }
+            }
+            for key in ["calls", "answers"] {
+                if let Some(value) = rec.get(key) {
+                    let project = |item: &Value| {
+                        let mut fields = Map::new();
+                        if let Some(item) = item.as_object() {
+                            for field in [
+                                "call_id",
+                                "probability",
+                                "p",
+                                "verdict",
+                                "decision",
+                                "choice",
+                            ] {
+                                if let Some(value) = item.get(field) {
+                                    fields.insert(field.into(), value.clone());
+                                }
+                            }
+                        }
+                        Value::Object(fields)
+                    };
+                    let projected = match value {
+                        Value::Array(items) => Value::Array(items.iter().map(project).collect()),
+                        Value::Object(items) => Value::Object(
+                            items
+                                .iter()
+                                .map(|(id, item)| (id.clone(), project(item)))
+                                .collect(),
+                        ),
+                        _ => continue,
+                    };
+                    display.insert(key.into(), projected);
+                }
+            }
+            display.insert("turn_id".into(), json!(turn.id));
+            display.insert(
+                "judge_id".into(),
+                json!(format!("{}:{}", self.shared.boot(), rec["eseq"])),
+            );
+            self.journal("judge_decision", display.clone());
+            self.observe("judge_decision", Value::Object(display));
+        }
     }
 
     // ---- control from another thread (interactive UI) ------------------------------------------------------------ //
@@ -12079,6 +12171,101 @@ mod tests {
     }
 
     #[test]
+    fn judge_decisions_publish_sanitized_metadata_and_preserve_ledger() {
+        let (h, _) = session("judge-wire", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.ui_turn = Some(UiTurnTrace {
+            id: "turn-1".into(),
+            started: Instant::now(),
+            attempts: 0,
+            failed: false,
+            samples: vec![],
+        });
+        agent.meta.insert("turn".into(), json!(7));
+        *agent.shared.req.lock().unwrap() = Some(2);
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let received = events.clone();
+        agent.set_observer(Some(Box::new(move |kind, data| {
+            if kind == "judge_decision" {
+                received.lock().unwrap().push(data.clone());
+            }
+        })));
+        agent.judge_record(judge::FORGET, obj(json!({
+            "backend":"jev:model", "mode":"shadow", "applied":false,
+            "calls":[{"call_id":"c1", "probability":0.12, "verdict":"no", "decision":"shrink", "call":"secret tool output"}],
+            "prompt":"secret prompt"
+        })));
+        let ledger = judge_records(&h);
+        assert_eq!(ledger.len(), 1);
+        assert_eq!(ledger[0]["prompt"], "secret prompt");
+        assert_eq!(ledger[0]["calls"][0]["call"], "secret tool output");
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event["turn_id"], "turn-1");
+        assert_eq!(event["turn"], 7);
+        assert_eq!(event["n"], 2);
+        assert_eq!(event["calls"][0]["probability"], 0.12);
+        assert_eq!(event["calls"][0]["verdict"], "no");
+        assert!(!event.to_string().contains("secret"));
+        let journal = crate::export::journal(&h);
+        let saved = journal
+            .iter()
+            .find(|row| row["kind"] == "judge_decision")
+            .unwrap();
+        assert_eq!(saved["judge_id"], event["judge_id"]);
+        assert!(!saved.to_string().contains("secret"));
+        let _ = std::fs::remove_dir_all(h.parent().unwrap());
+    }
+
+    #[test]
+    fn judge_outcomes_project_real_rules_and_shadow_without_ledger_secrets() {
+        let (h, _) = session("judge-outcomes", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.ui_turn = Some(UiTurnTrace {
+            id: "turn-outcome".into(),
+            started: Instant::now(),
+            attempts: 0,
+            failed: false,
+            samples: vec![],
+        });
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let received = events.clone();
+        agent.set_observer(Some(Box::new(move |kind, data| {
+            if kind == "judge_decision" {
+                received.lock().unwrap().push(data.clone());
+            }
+        })));
+        let output = format!("Tests: 2 passed, 2 total\n{}", "Progress: 20%\n".repeat(40));
+        let fold = judge::test_log(judge::Mode::Shadow, "npm test", &output, "/tmp/o.txt").unwrap();
+        let end = judge::continuation(judge::Mode::Active, "Fix it", "Done.", 0, 2, true).unwrap();
+        agent.judge_record(judge::TEST_LOG, obj(json!({"backend":"rules", "mode":"shadow", "outcome":fold.outcome, "applied":fold.applied})));
+        agent.judge_record(judge::CONTINUE, obj(json!({"backend":"rules", "mode":"active", "outcome":end.outcome, "applied":end.applied})));
+        agent.judge_record("memory-capture", obj(json!({"backend":"jev:model", "mode":"shadow", "outcome":"would-capture", "applied":false, "verdict":"yes", "prompt":"secret"})));
+        agent.judge_record("untrusted", obj(json!({"outcome":"secret arbitrary text"})));
+        agent.judge_record("untrusted", obj(json!({"outcome":{"secret":"payload"}})));
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0]["outcome"], "would-fold");
+        assert_eq!(events[1]["outcome"], "end");
+        assert_eq!(events[2]["outcome"], "would-capture");
+        assert_eq!(events[2]["verdict"], "yes");
+        assert_eq!(events[2]["applied"], false);
+        assert!(events[3].get("outcome").is_none());
+        assert!(events[4].get("outcome").is_none());
+        assert!(!events
+            .iter()
+            .any(|event| event.to_string().contains("secret")));
+        let journal = crate::export::journal(&h);
+        assert!(journal.iter().any(|row| row["outcome"] == "would-fold"));
+        assert!(!journal.iter().any(|row| row.to_string().contains("secret")));
+        assert_eq!(judge_records(&h)[3]["outcome"], "secret arbitrary text");
+        let _ = std::fs::remove_dir_all(h.parent().unwrap());
+    }
+
+    #[test]
     fn event_envelope_aligns_journal_judge_and_calltrace() {
         let (h, _work) = session("envelope", json!({}));
         let mut agent = agent_at(&h);
@@ -14549,6 +14736,45 @@ wait"#;
     }
 
     #[test]
+    fn tool_boundary_unknown_is_recorded_and_does_not_leak_between_calls() {
+        let (h, _) = session("tool-boundary-unknown", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let observed = events.clone();
+        agent.set_observer(Some(Box::new(move |kind, data| {
+            observed
+                .lock()
+                .unwrap()
+                .push((kind.to_string(), data.clone()));
+        })));
+        agent.shared.begin_tool_trace();
+        assert_eq!(agent.shared.tool_state(), ToolState::Unknown);
+        agent.finish_tool_boundary(
+            Some("spawn_subagent"),
+            &json!({}),
+            Some("success"),
+            ToolState::Unknown,
+        );
+        let records = tool_boundary_records(&h);
+        let end = records
+            .iter()
+            .find(|v| v["kind"] == "trace_tool_end")
+            .unwrap();
+        assert_eq!(end["tool_state"], "unknown");
+        assert_eq!(end["output"], "success");
+        let events = events.lock().unwrap();
+        let end_event = events.iter().find(|(kind, _)| kind == "tool_end").unwrap();
+        assert_eq!(end_event.1["tool_state"], "unknown");
+        drop(events);
+        agent.shared.begin_tool_trace();
+        agent.shared.set_tool_state(ToolState::Success);
+        agent.shared.finish_tool_trace();
+        agent.shared.begin_tool_trace();
+        assert_eq!(agent.shared.tool_state(), ToolState::Unknown);
+    }
+
+    #[test]
     fn tool_boundary_journal_output_is_bounded_and_unicode_safe() {
         let (h, _) = session("tool-boundary-output-clip", json!({}));
         let mut agent = agent_at(&h);
@@ -16031,6 +16257,69 @@ wait"#;
             }
         });
         (format!("http://{addr}/v1/systemone"), received)
+    }
+
+    #[tokio::test]
+    async fn jev_shadow_and_active_turns_publish_the_ledger_decisions() {
+        for mode in ["shadow", "active"] {
+            let answer =
+                json!({"answers": {"claims_done":{"noul":0.96}, "needs_check":{"noul":0.93}}});
+            let (url, received) = mock_judge_server(vec![answer.clone(), answer]).await;
+            let (h, _) = session(
+                &format!("jev-wire-{mode}"),
+                json!({
+                    "shell":"bash", "judge": {"modes": {judge::COMPLETION:mode},
+                    "backend":{"type":"jev", "base_url":url, "api_key_env":null, "timeout_ms":3000}}
+                }),
+            );
+            let mut agent = agent_at(&h);
+            let (_script, sent) = scripted(
+                &mut agent,
+                vec![
+                    Ok(call_bash("c1", "printf hello > made.txt")),
+                    Ok(say("Done. Created made.txt.")),
+                    Ok(say("Verified: ran the check.")),
+                ],
+            );
+            let published = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let events = published.clone();
+            agent.set_observer(Some(Box::new(move |kind, data| {
+                if kind == "judge_decision" {
+                    events.lock().unwrap().push(data.clone());
+                }
+            })));
+            agent.start().unwrap();
+            let (status, _) = agent
+                .submit("Create the file", vec![], true, true)
+                .await
+                .unwrap();
+            assert_eq!(status, "replied");
+            let ledger = judge_records(&h);
+            let events = published.lock().unwrap();
+            let history = crate::control::history(&h);
+            assert_eq!(events.len(), ledger.len());
+            assert_eq!(events.len(), if mode == "active" { 2 } else { 1 });
+            assert_eq!(
+                sent.lock().unwrap().len(),
+                if mode == "active" { 3 } else { 2 }
+            );
+            assert_eq!(received.lock().unwrap().len(), events.len());
+            for (event, record) in events.iter().zip(&ledger) {
+                assert_eq!(event["decision"], record["decision"]);
+                assert_eq!(event["backend"], "jev:jev-latest");
+                assert_eq!(event["probability"], record["probability"]);
+                assert_eq!(event["verdict"], record["verdict"]);
+                assert_eq!(event["mode"], mode);
+                assert_eq!(event["applied"], record["applied"]);
+                assert!(history
+                    .iter()
+                    .any(|row| row.get("judge_id") == event.get("judge_id")));
+            }
+            assert_eq!(ledger[0]["applied"], mode == "active");
+            assert_eq!(ledger[0]["probability"]["claims_done"], 0.96);
+            assert_eq!(ledger[0]["verdict"]["needs_check"], "yes");
+            let _ = std::fs::remove_dir_all(h.parent().unwrap());
+        }
     }
 
     #[tokio::test]

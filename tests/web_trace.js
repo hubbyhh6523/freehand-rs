@@ -140,13 +140,13 @@ function setup() {
   const renderThought = context.TraceView.renderThought;
   context.TraceView.renderThought = (row, model, ...args) => {
     thoughtModels.push(model);
-    assert.deepEqual(Object.keys(model).filter(key => !["done", "startedAtMs", "endedAtMs"].includes(key)), [],
-      "thought render model must contain public metadata only");
+    assert.deepEqual(Object.keys(model).filter(key => !["done", "startedAtMs", "endedAtMs", "text"].includes(key)), [],
+      "thought render model contains supported fields");
     return renderThought(row, model, ...args);
   };
   // The extracted app functions share the production formatter.
   context.duration = context.TraceView.duration;
-  const names = ["group", "traceId", "traceTime", "traceMetadata", "traceThought", "traceEndThought", "traceTool", "traceUpdate", "endGroup", "step", "toolDescription", "addTool", "endTool", "rollbackCall"];
+  const names = ["group", "traceId", "traceTime", "traceMetadata", "traceThought", "bindTurnIdentity", "traceJudge", "flushPendingJudges", "traceEndThought", "traceTool", "traceUpdate", "endGroup", "step", "toolDescription", "addTool", "endTool", "rollbackCall"];
   vm.runInContext(names.map(extract).join("\n\n"), context, { filename: "app.js" });
   return { ...context, view, log, thoughtModels, summaryThoughtModels, rawTraceView: { summaryModel, renderThought } };
 }
@@ -173,7 +173,7 @@ test("TraceView summary models cover empty, live, statuses and recorded spans", 
   const { rawTraceView } = setup();
   const model = (live, items) => JSON.parse(JSON.stringify(rawTraceView.summaryModel({ live, items })));
   const empty = { shouldWrapCard: false, live: false, thoughtCount: 0,
-    hasObservedThought: false, toolCount: 0, failedCount: 0, stoppedCount: 0, elapsedMs: null };
+    hasObservedThought: false, toolCount: 0, judgeCount: 0, failedCount: 0, stoppedCount: 0, elapsedMs: null };
   assert.deepEqual(model(false, []), empty);
   assert.deepEqual(model(true, []), { ...empty, live: true });
   const items = [
@@ -183,7 +183,7 @@ test("TraceView summary models cover empty, live, statuses and recorded spans", 
     { kind: "tool", stopped: true, startedAtMs: 2000, endedAtMs: 3000 },
   ];
   const expected = { shouldWrapCard: true, live: false, thoughtCount: 2, hasObservedThought: true,
-    toolCount: 2, failedCount: 1, stoppedCount: 1, elapsedMs: 4000 };
+    toolCount: 2, judgeCount: 0, failedCount: 1, stoppedCount: 1, elapsedMs: 4000 };
   assert.deepEqual(model(false, items), expected);
   assert.deepEqual(model(true, items), { ...expected, live: true, elapsedMs: null });
   assert.equal(model(false, [items[0]]).shouldWrapCard, false);
@@ -213,25 +213,20 @@ test("TraceView usage only reports valid fields and marks incomplete usage parti
     [`↑ ${Number.MAX_SAFE_INTEGER.toLocaleString()}`]);
 });
 
-test("thought render model contains only public metadata", () => {
+test("thought body is disclosed as text and metadata-only rows remain status-only", () => {
   const app = setup();
-  app.traceThought({ thought_id: "private", delta: "SECRET_MODEL_BODY", text: "SECRET_MODEL_TEXT",
-    started_at_ms: 0, ended_at_ms: 1000, thought_done: true });
-  app.traceThought({ delta: "SECRET_SECOND_BODY", started_at_ms: 1000 });
-  if (source.includes("TraceView.summaryModel")) {
-    assert.ok(app.summaryThoughtModels.length, "app passes thought models to TraceView.summaryModel");
-    assert.doesNotMatch(JSON.stringify(app.summaryThoughtModels), /SECRET_/);
-  }
-  if (source.includes("TraceView.renderThought")) {
-    assert.ok(app.thoughtModels.length, "app passes a model to TraceView.renderThought");
-    assert.doesNotMatch(JSON.stringify(app.thoughtModels), /SECRET_MODEL_/);
-  }
-  assert.doesNotMatch(snapshot(app.log), /SECRET_/);
-  // Even an unexpected body field must never be rendered by the module itself.
-  const row = new Element("div");
-  const el = (tag, cls, text) => { const node = new Element(tag); node.className = cls || ""; if (text !== undefined) node.textContent = text; return node; };
-  app.rawTraceView.renderThought(row, { done: true, startedAtMs: 0, endedAtMs: 0, text: "SECRET_DIRECT_BODY" }, el, () => el("svg"));
-  assert.doesNotMatch(snapshot(row), /SECRET_DIRECT_BODY/);
+  app.traceThought({ thought_id: "a", delta: "<img src=x>", started_at_ms: 1 });
+  const row = thoughts(app.log)[0];
+  assert.equal(row.querySelector(".trace-thought-content").textContent, "<img src=x>");
+  assert.equal(row.querySelector("details").open, false);
+  row.querySelector("details").open = true;
+  app.traceThought({ thought_id: "a", delta: " next" });
+  assert.equal(row.querySelector(".trace-thought-content").textContent, "<img src=x> next");
+  assert.equal(row.querySelector("details").open, true);
+  app.traceThought({ thought_id: "a", text: "restored", snapshot: true });
+  assert.equal(row.querySelector(".trace-thought-content").textContent, "restored");
+  app.traceThought({ thought_id: "b", snapshot: true });
+  assert.equal(thoughts(app.log)[1].querySelector("details"), null);
 });
 
 test("consecutive thought chunks share one block, never expose text, and end starts a new block", () => {
@@ -356,7 +351,7 @@ test("identified thoughts deduplicate and complete without exposing content", ()
   assert.doesNotMatch(summary(cards(app.log)[0]), /observed/);
   app.endGroup();
   assert.match(summary(cards(app.log)[0]), /4s/);
-  assert.doesNotMatch(snapshot(app.log), /secret/);
+  assert.match(snapshot(app.log), /secret/);
 });
 
 test("elapsed is hidden for incomplete timestamps and uses span rather than summed durations", () => {
@@ -404,7 +399,7 @@ test("blank identified completion cannot create a thought row", () => {
   app.traceThought({ thought_id: "seen", thought_done: true, ended_at_ms: 10 });
   assert.equal(thoughts(app.log).length, 1);
   assert.equal(thoughts(app.log)[0].ended_at_ms, 10);
-  assert.doesNotMatch(snapshot(app.log), /private/);
+  assert.match(snapshot(app.log), /private/);
 });
 
 test("tool status keeps exit detail and identifies the duration clock", () => {
@@ -422,7 +417,7 @@ test("snapshot metadata deduplicates a thought and remains eligible for rollback
   app.traceThought({ thought_id: "snapshot", started_at_ms: 1, snapshot: true });
   app.traceThought({ thought_id: "snapshot", delta: "private", ended_at_ms: 10, thought_done: true });
   assert.equal(thoughts(app.log).length, 1);
-  assert.doesNotMatch(snapshot(app.log), /private/);
+  assert.match(snapshot(app.log), /private/);
   app.rollbackCall();
   assert.equal(thoughts(app.log).length, 0);
 });
@@ -471,7 +466,7 @@ test("structured summary tracks live, semantic counts, elapsed and repeated upda
   assert.equal(header.querySelector(".trace-live-dot"), null);
   assert.equal(header.querySelector(".trace-live-label"), null, "ended summary has no running state");
   assert.match(header.querySelector(".trace-elapsed").textContent, /4s/);
-  assert.doesNotMatch(snapshot(app.log), /PRIVATE_SUMMARY/);
+  assert.match(snapshot(app.log), /PRIVATE_SUMMARY/);
 });
 
 test("thought chrome handles dynamic completion, zero and invalid durations without leaking bodies", () => {
@@ -496,7 +491,7 @@ test("thought chrome handles dynamic completion, zero and invalid durations with
     app.traceThought({ thought_id: id, delta: "SECRET_INVALID", started_at_ms: start, ended_at_ms: end, thought_done: true });
     assert.equal(thoughts(app.log).at(-1).querySelector(".trace-thought-duration"), null, id);
   }
-  assert.doesNotMatch(snapshot(app.log), /SECRET_/);
+  assert.match(snapshot(app.log), /SECRET_/);
 });
 
 test("tool trace states expose status and retain meaningful exit detail", () => {
@@ -527,14 +522,14 @@ test("closing a reasoning segment completes every unfinished identified and lega
   for (const row of rows) {
     assert.equal(row.dataset.traceState, "completed");
     assert.match(row.querySelector(".trace-thought-state").textContent, /completed/);
-    assert.doesNotMatch(row.textContent, /running|private/);
+    assert.doesNotMatch(row.querySelector(".trace-thought-state").textContent, /running/);
   }
   app.traceThought({ thought_id: "last", delta: "private last" });
   const last = thoughts(app.log).at(-1);
   assert.equal(last.dataset.traceState, "running");
   app.endGroup();
   assert.equal(last.dataset.traceState, "completed");
-  assert.doesNotMatch(last.textContent, /running|private/);
+  assert.doesNotMatch(last.querySelector(".trace-thought-state").textContent, /running/);
 });
 
 test("legacy success is inferred only for a confirmed bash exit zero", () => {
@@ -576,4 +571,113 @@ test("TraceDisclosure resolves density without changing trace data", () => {
   assert.equal(TraceDisclosure.resolveDisclosure({ mode: "collapsed-completed", live: true, defaultOpen: false }), false);
   assert.equal(TraceDisclosure.resolveDisclosure({ mode: "collapsed-completed", live: false, manualOpen: true, defaultOpen: false }), true);
   assert.equal(TraceDisclosure.resolveDisclosure({ mode: "expanded", live: false, manualOpen: false, defaultOpen: true }), false);
+});
+
+
+test("judge rows stay with their turn, deduplicate, and disclose probability", () => {
+  const app = setup();
+  app.view.traceTurnId = "t1";
+  app.traceJudge({judge_id:"j1", turn_id:"t1", decision:"completion", backend:"jev:model",
+    mode:"shadow", applied:false, probability:{done:0.91}, verdict:{done:"yes"}});
+  app.traceJudge({judge_id:"j1", turn_id:"t1", decision:"completion"});
+  assert.equal(cards(app.log).length, 1);
+  const first = app.log.querySelector(".trace-judge");
+  assert.equal(app.log.querySelectorAll(".trace-judge").length, 1);
+  assert.match(first.querySelector("summary").textContent, /completion.*jev:model.*yes.*shadow.*false/);
+  assert.match(first.querySelector(".trace-judge-content").textContent, /0\.91.*yes/);
+  assert.equal(first.querySelector("details").open, false);
+  first.querySelector("details").open = true;
+  app.endGroup();
+  app.view.traceTurnId = "t2";
+  app.view.traceTurnGroup = null;
+  app.traceJudge({judge_id:"j2", turn_id:"t2", decision:"continue", backend:"jev:model", mode:"active", applied:true,
+    calls:[{call_id:"c",probability:0.2,verdict:"no"}]});
+  app.traceJudge({judge_id:"j3", turn_id:"t1", decision:"late", backend:"jev:model", mode:"shadow", applied:false});
+  assert.equal(cards(app.log).length, 2);
+  assert.equal(cards(app.log)[0].querySelectorAll(".trace-judge").length, 2);
+  assert.equal(cards(app.log)[1].querySelectorAll(".trace-judge").length, 1);
+  assert.equal(first.querySelector("details").open, true);
+  assert.match(cards(app.log)[1].textContent, /0\.2.*no/);
+});
+
+
+test("rollback keeps judge decisions even if the current thought is removed", () => {
+  const app = setup();
+  app.view.traceTurnId = "t1";
+  app.traceThought({thought_id:"th", delta:"thinking"});
+  app.traceJudge({judge_id:"j1",turn_id:"t1",decision:"completion",backend:"jev:model",mode:"shadow",applied:false});
+  app.rollbackCall();
+  assert.equal(app.log.querySelectorAll(".trace-judge").length, 1);
+  assert.equal(cards(app.log).length, 1);
+});
+
+
+test("rollback clears every removed group reference before retry and late decisions", () => {
+  const app = setup();
+  app.view.traceTurnId = "t1";
+  app.traceThought({thought_id:"th", delta:"thinking"});
+  const removed = app.view.traceTurnGroup;
+  app.view.judgeTurnGroups = new Map([["t1", removed], ["alias", removed]]);
+  app.rollbackCall();
+  assert.equal(app.view.traceTurnGroup, null);
+  assert.equal(app.view.judgeTurnGroups.size, 0);
+  app.traceJudge({judge_id:"j1", turn_id:"t1", decision:"test-log", backend:"rules", mode:"shadow", applied:false, outcome:"would-fold"});
+  app.traceJudge({judge_id:"j1", turn_id:"t1", outcome:"would-fold"});
+  assert.equal(app.log.querySelectorAll(".trace-judge").length, 1);
+  assert.match(app.log.textContent, /outcome: would-fold/);
+  assert.notEqual(app.view.traceTurnGroup, removed);
+});
+
+test("unknown late judge waits for its turn instead of joining the current turn", () => {
+  const app = setup();
+  app.view.traceTurnId = null;
+  app.traceJudge({judge_id:"late", turn_id:"old", decision:"completion", backend:"jev:model", mode:"shadow", applied:false, probability:0.9, verdict:"yes"});
+  assert.equal(cards(app.log).length, 0);
+  assert.equal(app.view.pendingJudges.get("old").length, 1);
+  app.view.traceTurnId = "current";
+  app.traceJudge({judge_id:"now", turn_id:"current", decision:"continue"});
+  assert.equal(cards(app.log).length, 1);
+  assert.doesNotMatch(cards(app.log)[0].textContent, /completion/);
+  app.endGroup();
+  app.view.traceTurnId = "old";
+  app.view.traceTurnGroup = null;
+  app.flushPendingJudges("old");
+  assert.equal(cards(app.log).length, 2);
+  assert.match(cards(app.log)[1].textContent, /completion.*jev:model.*yes.*shadow.*false/);
+  app.traceJudge({judge_id:"late", turn_id:"old", decision:"completion"});
+  assert.equal(app.log.querySelectorAll(".trace-judge").length, 2);
+});
+
+
+test("turn identity binds a live echo without adopting an unknown late judge", () => {
+  const app = setup();
+  const first = app.add(app.el("div", "you"));
+  app.view.turnNumbers = new Map([[0, first]]);
+  app.view.traceTurnNumber = 0;
+  app.view.traceTurnId = null;
+  app.traceJudge({judge_id:"old", turn_id:"old-turn", decision:"old"});
+  app.bindTurnIdentity(0, "actual-turn");
+  app.traceJudge({judge_id:"now", turn_id:"actual-turn", decision:"current"});
+  assert.equal(app.view.traceTurnId, "actual-turn");
+  assert.equal(app.view.pendingJudges.get("old-turn").length, 1);
+  assert.match(cards(app.log)[0].textContent, /current/);
+  assert.doesNotMatch(cards(app.log)[0].textContent, /old/);
+  app.endGroup();
+  const older = app.add(app.el("div", "you"));
+  app.view.turnNumbers.set(1, older);
+  app.bindTurnIdentity(1, "old-turn");
+  assert.match(app.view.judgeTurnGroups.get("old-turn").textContent, /old/);
+  assert.equal(app.view.traceTurnId, "actual-turn");
+});
+
+
+test("judge without a turn is shown separately rather than guessed", () => {
+  const app = setup();
+  app.view.traceTurnId = "current";
+  app.traceJudge({judge_id:"current-judge", turn_id:"current", decision:"current"});
+  app.traceJudge({judge_id:"unknown", decision:"legacy", backend:"rules", mode:"shadow", applied:false});
+  assert.equal(cards(app.log).length, 2);
+  assert.doesNotMatch(cards(app.log)[0].textContent, /legacy/);
+  assert.match(cards(app.log)[1].textContent, /legacy.*rules.*shadow.*false/);
+  assert.match(app.log.textContent, /unknown turn/);
 });

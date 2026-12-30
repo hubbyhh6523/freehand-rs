@@ -15,6 +15,7 @@
     "hello",
     "idle",
     "interrupt",
+    "judge_decision",
     "model_call",
     "queue_changed",
     "reasoning",
@@ -35,6 +36,7 @@
     "tool_start",
     "transport_fallback",
     "turn_end",
+    "turn_identity",
     "unqueued",
     "user"
   ],
@@ -96,6 +98,7 @@
     "tokens_before",
     "tool_state",
     "turn",
+    "turn_id",
     "turn_summary",
     "type",
     "viewed",

@@ -728,7 +728,8 @@ def extract_js():
 # (input_text, function_call, ...) never enter the set:
 # - typed event constructions `obj(json!({"type": "...", ...}))` in
 #   control.rs / server.rs: the type value plus the object's top-level keys;
-# - `.insert("field", ...)` on event-shaped receivers (event/entry/last/
+# - `.insert("type", json!("..."))` and `.insert("field", ...)` on
+#   event-shaped receivers (event/entry/last/
 #   idle/stopped/hello/ordered) in the same two files;
 # - agent.rs `observe("retry"|"transport_fallback", json!({...}))` payloads,
 #   which control.rs extends verbatim into the emitted event;
@@ -792,6 +793,24 @@ def _json_top_keys(body):
     return keys
 
 
+def _sse_inserted_types(raw):
+    """Literal event types assigned to event-shaped maps, not provider maps."""
+    pattern = re.compile(
+        r'\b(?:%s)\.insert\(\s*"type"\.into\(\),\s*json!\(\s*"([a-z_][a-z0-9_]*)"\s*\)' % "|".join(_SSE_INSERT_RECEIVERS)
+    )
+    return set(pattern.findall(blank_test_mods_raw(raw)))
+
+
+def _sse_optional_copy_fields(raw):
+    """Fields explicitly copied onto event-shaped maps, including history rows."""
+    pattern = re.compile(
+        r'\bcopy_optional_fields\(\s*\w+\s*,\s*&mut\s+(?:%s)\s*,\s*&\s*\[([^]]*)\]\s*,?\s*\)' % "|".join(_SSE_INSERT_RECEIVERS),
+        re.DOTALL,
+    )
+    return {field for m in pattern.finditer(blank_test_mods_raw(raw))
+            for field in re.findall(r'"([a-z_][a-z0-9_]*)"', m.group(1))}
+
+
 def extract_sse():
     rust_types, rust_fields = set(), set(_SSE_ENVELOPE_FIELDS)
     for fname in ("control.rs", "server.rs"):
@@ -808,6 +827,11 @@ def extract_sse():
             r"\b(?:%s)\.insert\(\"([a-z_][a-z0-9_]*)\"" % "|".join(_SSE_INSERT_RECEIVERS)
         )
         rust_fields.update(insert.findall(raw))
+        # Some events are built by extending an existing payload rather than
+        # an obj(json!(...)) literal. Only inspect event-shaped receivers and
+        # literal type values, not arbitrary internal maps.
+        rust_types.update(_sse_inserted_types(raw))
+        rust_fields.update(_sse_optional_copy_fields(raw))
     agent = blank_test_mods_raw((SRC / "agent.rs").read_text(encoding="utf-8"))
     for m in re.finditer(
         r'observe\(\s*"(?:retry|transport_fallback)"\s*,\s*&?json!\(\{', agent

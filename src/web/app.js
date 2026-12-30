@@ -892,6 +892,7 @@ function group() {
     box.open = true;
     box.append(el("summary"));
     view.group = add(box);
+    view.traceTurnGroup = box;
   }
   return view.group;
 }
@@ -911,7 +912,7 @@ function traceThought(data = {}) {
   view.traceThoughtIds ||= new Map();
   let row = id && view.traceThoughtIds.get(id);
   if (row && !row.parentNode) { view.traceThoughtIds.delete(id); row = null; }
-  if (!row && !id && view.traceThoughtOpen) row = view.traceThoughtRow;
+  if (!row && !id && view.traceThoughtOpen && !view.traceThoughtRow?.dataset.traceIdentified) row = view.traceThoughtRow;
   // Completion metadata alone is not evidence that any thought text was observed.
   if (!row && data.thought_done && !data.snapshot && !String(data.delta || data.text || "").trim()) return;
   if (!row) {
@@ -925,9 +926,12 @@ function traceThought(data = {}) {
   if (data.snapshot && !view.replaying) view.callNodes?.add(row);
   traceMetadata(row, data);
   row.traceDone ||= Boolean(data.thought_done);
-  // Thought content stays in the event handler; the view receives public metadata only.
+  const body = [data.text, data.content].find(value => typeof value === "string");
+  if (data.snapshot && body !== undefined) row.traceText = body;
+  else if (typeof data.delta === "string") row.traceText = (row.traceText || "") + data.delta;
+  else if (body !== undefined) row.traceText = body;
   TraceView.renderThought(row, { done: row.traceDone, startedAtMs: traceTime(row.started_at_ms),
-    endedAtMs: traceTime(row.ended_at_ms) }, el, icon);
+    endedAtMs: traceTime(row.ended_at_ms), text: row.traceText || "" }, el, icon);
   if (!row.traceDone) {
     view.traceThoughtOpen = true;
     view.traceThoughtRow = row;
@@ -936,6 +940,73 @@ function traceThought(data = {}) {
     view.traceThoughtRow = null;
   }
   traceUpdate(row.closest(".work"));
+}
+
+// Associate a journal turn ID with the already displayed user, never with a
+// different current turn. The binding may arrive after a reconnect.
+function bindTurnIdentity(n, turn) {
+  turn = traceId(turn);
+  if (!turn || !Number.isSafeInteger(n)) return;
+  view.turnAnchors ||= new Map();
+  view.turnNumbers ||= new Map();
+  view.judgeTurnGroups ||= new Map();
+  const anchor = view.turnNumbers.get(n);
+  if (!anchor) return;
+  view.turnAnchors.set(turn, anchor);
+  if (view.traceTurnNumber === n) {
+    view.traceTurnId = turn;
+    if (view.traceTurnGroup) view.judgeTurnGroups.set(turn, view.traceTurnGroup);
+  }
+  flushPendingJudges(turn);
+}
+
+function traceJudge(data) {
+  const id = traceId(data.judge_id);
+  view.judgeIds ||= new Set();
+  if (id && view.judgeIds.has(id)) return;
+  const turn = traceId(data.turn_id);
+  view.judgeTurnGroups ||= new Map();
+  let box = turn && view.judgeTurnGroups.get(turn);
+  if (!turn) {
+    // Legacy or malformed records cannot be assigned to any particular turn.
+    // Show them separately instead of silently attributing them to this one.
+    box = el("details", "work");
+    box.append(el("summary"));
+    add(el("div", "note", "Decision with unknown turn"));
+    add(box);
+  } else if (!box && view.traceTurnId === turn) {
+    box = view.traceTurnGroup || group();
+    view.judgeTurnGroups.set(turn, box);
+  }
+  if (!box && turn) {
+    const anchor = view.turnAnchors?.get(turn);
+    if (anchor?.parentNode) {
+      box = el("details", "work");
+      box.append(el("summary"));
+      anchor.after(box);
+      view.judgeTurnGroups.set(turn, box);
+    }
+  }
+  // A decision for a turn not yet loaded cannot safely be attached to the
+  // current turn. Retain it until the corresponding user arrives in history.
+  if (!box && turn) {
+    view.pendingJudges ||= new Map();
+    const pending = view.pendingJudges.get(turn) || [];
+    if (!id || !pending.some(item => traceId(item.judge_id) === id)) pending.push(data);
+    view.pendingJudges.set(turn, pending);
+    return;
+  }
+  if (!box) return;
+  if (id) view.judgeIds.add(id);
+  add(TraceView.renderJudge(data, el), box);
+  traceUpdate(box);
+}
+
+function flushPendingJudges(turn) {
+  const pending = turn && view.pendingJudges?.get(turn);
+  if (!pending) return;
+  view.pendingJudges.delete(turn);
+  for (const event of pending) traceJudge(event);
 }
 
 function traceEndThought() {
@@ -1195,14 +1266,19 @@ function rollbackCall() {
   }
   for (const group of groups) {
     traceUpdate(group);
-    if (!group.querySelector(".trace-thought, [data-trace-kind=tool], .step")) {
+    if (!group.querySelector(".trace-thought, [data-trace-kind=tool], [data-trace-kind=judge], .step")) {
       if (view.group === group) view.group = null;
+      if (view.traceTurnGroup === group) view.traceTurnGroup = null;
+      for (const [turn, box] of view.judgeTurnGroups || []) {
+        if (box === group) view.judgeTurnGroups.delete(turn);
+      }
       group.remove();
     }
   }
   // Removed call nodes must not cause retained rows to be completed on rollback.
   view.traceThoughtOpen = false;
   view.traceThoughtRow = null;
+  view.traceThoughtPrefixes = new Map();
   view.traceWhitespace = "";
   view.callNodes = new Set();
   if (view.text) view.text.node.remove();
@@ -1862,7 +1938,10 @@ function show(ev) {
     const key = !ev.queued && Number.isSafeInteger(ev.n) ? `turn:${ev.n}`
       : Number.isSafeInteger(ev.seq) ? `event:${ev.seq}` : null;
     if (key !== null) {
-      if (view.userMessages.has(key)) return;
+      if (view.userMessages.has(key)) {
+        if (!ev.queued) bindTurnIdentity(ev.n, ev.turn_id);
+        return;
+      }
       view.userMessages.add(key);
     }
   }
@@ -1910,6 +1989,11 @@ function showEvent(ev) {
       if (ev.problem) notice(ev.problem);           // a model chosen mid-turn that could not be set
       break;
     case "user":
+      if (!ev.queued) {
+        view.traceTurnId = traceId(ev.turn_id);
+        view.traceTurnNumber = Number.isSafeInteger(ev.n) ? ev.n : null;
+        view.traceTurnGroup = null;
+      }
       if (!view.replaying) log.querySelector(".welcome")?.remove();
       closeBlocks();
       endGroup();
@@ -1935,6 +2019,11 @@ function showEvent(ev) {
       view.sent.push(ev.text);
       const mine = add(userNode(ev));
       mine.dataset.at = view.clock;
+      if (!ev.queued && Number.isSafeInteger(ev.n)) {
+        view.turnNumbers ||= new Map();
+        view.turnNumbers.set(ev.n, mine);
+        bindTurnIdentity(ev.n, ev.turn_id);
+      }
       if (!view.replaying) {                          // just sent: it settles into place; history is simply there
         mine.classList.add("fresh");
         setTimeout(() => mine.classList.remove("fresh"), 400);
@@ -1997,8 +2086,15 @@ function showEvent(ev) {
       toBottom();
       break;
     }
+    case "turn_identity":
+      bindTurnIdentity(ev.n, ev.turn_id);
+      break;
+    case "judge_decision":
+      traceJudge(ev);
+      break;
     case "model_call":
       traceEndThought();
+      view.traceThoughtPrefixes?.clear();
       view.traceWhitespace = "";
       view.callNodes = new Set();
       view.retry = null;
@@ -2035,9 +2131,24 @@ function showEvent(ev) {
       add(sayNode((view.traceWhitespace || "") + ev.text, ev.cut ? "say cut" : "say"));
       view.traceWhitespace = "";
       break;
-    case "reasoning":
-      if (String(ev.delta || "").trim()) { view.traceWhitespace = ""; if (view.text) closeBlocks(); traceThought(ev); } else if (ev.thought_done && (view.traceThoughtOpen || traceId(ev.thought_id))) traceThought(ev);
+    case "reasoning": {
+      const id = traceId(ev.thought_id), delta = typeof ev.delta === "string" ? ev.delta : "";
+      view.traceThoughtPrefixes ||= new Map();
+      const row = id ? view.traceThoughtIds?.get(id) : (view.traceThoughtOpen && !view.traceThoughtRow?.dataset.traceIdentified && view.traceThoughtRow);
+      const pending = view.traceThoughtPrefixes.get(id);
+      if (!row?.parentNode && !delta.trim()) {
+        if (delta) view.traceThoughtPrefixes.set(id, { ...pending, ...ev, delta: (pending?.delta || "") + delta });
+        if (ev.thought_done) view.traceThoughtPrefixes.delete(id);
+        break;
+      }
+      if (delta || ev.thought_done) {
+        view.traceWhitespace = "";
+        if (view.text) closeBlocks();
+        traceThought({ ...pending, ...ev, delta: (pending?.delta || "") + delta });
+        view.traceThoughtPrefixes.delete(id);
+      }
       break;
+    }
     case "thought":
       if (String(ev.text || "").trim()) {
         view.traceWhitespace = "";
@@ -2048,7 +2159,10 @@ function showEvent(ev) {
     case "block_end":
       // Only the explicit summary-part metadata closes a thought; other
       // block_end events must keep the same Markdown node across text items.
-      if (ev.thought_done && traceId(ev.thought_id)) traceThought(ev);
+      if (ev.thought_done && traceId(ev.thought_id)) {
+        view.traceThoughtPrefixes?.delete(traceId(ev.thought_id));
+        traceThought(ev);
+      }
       if (view.text) {
         view.text.node.dataset.raw = view.text.raw;
         closePaced(view.text);
@@ -2195,6 +2309,7 @@ function showEvent(ev) {
       setState(ev.state);
       break;
     case "interrupt":
+      view.traceThoughtPrefixes?.clear();
       closeBlocks();
       endGroup();
       view.traceWhitespace = "";
@@ -2217,6 +2332,7 @@ function showEvent(ev) {
       working("thinking");
       break;
     case "turn_end": {
+      view.traceThoughtPrefixes?.clear();
       if (ev.state && !view.replaying) setState(ev.state);
       if (["error", "stopped_usage_limit", "stopped_refusal", "context_full"].includes(ev.status)) rollbackCall();
       view.callNodes = new Set();
@@ -2324,10 +2440,12 @@ function withLinks(node, text) {
   return node;
 }
 
-function replay(history, busy, root, usageIds = []) {
+function replay(history, busy, root, usageIds = [], judgeIds = []) {
   Object.assign(view, { replayRoot: root, replaying: true, replayBusy: busy, retry: null, callNodes: new Set(), text: null,
-    tool: null, group: null, traceThoughtOpen: false, traceThoughtRow: null, traceThoughtIds: new Map(), traceToolIds: new Map(), traceActiveTools: new Set(), traceOutputSeqs: new Set(), traceWhitespace: "", editing: null, workDescription: "", paced: new Set(), userMessages: new Set(),
-    sent: [], asked: null, clock: 0, usageIds: new Set(usageIds) });
+    tool: null, group: null, traceThoughtOpen: false, traceThoughtRow: null, traceThoughtIds: new Map(), traceThoughtPrefixes: new Map(), traceToolIds: new Map(), traceActiveTools: new Set(), traceOutputSeqs: new Set(), traceWhitespace: "", editing: null, workDescription: "", paced: new Set(), userMessages: new Set(),
+    sent: [], asked: null, clock: 0, usageIds: new Set(usageIds), judgeIds: new Set(judgeIds),
+    judgeTurnGroups: new Map(), pendingJudges: new Map(), turnAnchors: new Map(), turnNumbers: new Map(),
+    traceTurnId: null, traceTurnNumber: null, traceTurnGroup: null });
   try {
     for (const ev of history) show(ev);
     closeBlocks();
@@ -2385,12 +2503,38 @@ function olderFragment(history) {
   try {
     view.state = view.sentPics = null;
     // Seed a separate set before replay so an overlapping page cannot duplicate live usage rows.
-    replay(history, false, fragment, live.usageIds || []);
+    replay(history, false, fragment, live.usageIds || [], live.judgeIds || []);
     fragment.querySelectorAll(".again").forEach((b) => b.remove());
     live.sent = view.sent.concat(live.sent);
     for (const key of view.userMessages) live.userMessages.add(key);
     live.usageIds ||= new Set();
     for (const id of view.usageIds) live.usageIds.add(id);
+    live.judgeIds ||= new Set();
+    for (const id of view.judgeIds) live.judgeIds.add(id);
+    live.judgeTurnGroups ||= new Map();
+    for (const [id, box] of view.judgeTurnGroups) {
+      if (!live.judgeTurnGroups.has(id)) live.judgeTurnGroups.set(id, box);
+    }
+    live.turnAnchors ||= new Map();
+    for (const [id, anchor] of view.turnAnchors) live.turnAnchors.set(id, anchor);
+    live.turnNumbers ||= new Map();
+    for (const [n, anchor] of view.turnNumbers) live.turnNumbers.set(n, anchor);
+    live.pendingJudges ||= new Map();
+    for (const [id, pending] of view.pendingJudges) {
+      const existing = live.pendingJudges.get(id) || [];
+      live.pendingJudges.set(id, existing.concat(pending));
+    }
+    for (const [id, pending] of live.pendingJudges) {
+      if (!view.turnAnchors.has(id)) continue;
+      view.pendingJudges.set(id, pending);
+      flushPendingJudges(id);
+      live.pendingJudges.delete(id);
+      if (view.judgeTurnGroups.has(id)) live.judgeTurnGroups.set(id, view.judgeTurnGroups.get(id));
+      for (const event of pending) {
+        const judgeId = traceId(event.judge_id);
+        if (judgeId && view.judgeIds.has(judgeId)) live.judgeIds.add(judgeId);
+      }
+    }
   } finally {
     Object.assign(view, live);
   }
@@ -4137,8 +4281,10 @@ function clearSession(loading = false) {
   drawSessionElapsed(null);
   clearTimeout(view.retryTimer);
   Object.assign(view, { retry: null, callNodes: new Set(), session: null,
-    text: null, tool: null, group: null, traceThoughtOpen: false, traceThoughtRow: null, traceThoughtIds: new Map(), traceToolIds: new Map(), traceActiveTools: new Set(), traceOutputSeqs: new Set(), traceWhitespace: "", waiting: [],
-                       userMessages: new Set(), sent: [], workDescription: "" });
+    text: null, tool: null, group: null, traceThoughtOpen: false, traceThoughtRow: null, traceThoughtIds: new Map(), traceThoughtPrefixes: new Map(), traceToolIds: new Map(), traceActiveTools: new Set(), traceOutputSeqs: new Set(), traceWhitespace: "", waiting: [],
+                       userMessages: new Set(), sent: [], workDescription: "", judgeIds: new Set(),
+                       judgeTurnGroups: new Map(), pendingJudges: new Map(), turnAnchors: new Map(), turnNumbers: new Map(),
+    traceTurnId: null, traceTurnNumber: null, traceTurnGroup: null });
   bringDraft();
   setWorking(false);
   closeDrawer();
@@ -4158,7 +4304,7 @@ function drawOpening(data) {
   drawSessionElapsed(data.session_elapsed);
   drawHistory(data.history, atWork(data.state), data.older, data.previews);
   setState(data.state);
-  // The optional snapshot contains only IDs already observed with non-empty text, never the text itself.
+  // Restore in-flight thoughts; older servers may supply metadata only.
   if (Array.isArray(data.thought_traces)) {
     for (const thought of data.thought_traces) {
       if (!thought || typeof thought !== "object" || !traceId(thought.thought_id)) continue;
@@ -4166,9 +4312,16 @@ function drawOpening(data) {
       // however, an empty body is not evidence of a thought.
       const bodies = ["text", "delta", "content"].filter((key) => Object.hasOwn(thought, key));
       if (bodies.length && !bodies.some((key) => typeof thought[key] === "string" && thought[key].trim())
-        && !view.traceThoughtIds?.get(thought.thought_id)?.parentNode) continue;
+        && !view.traceThoughtIds?.get(thought.thought_id)?.parentNode) {
+        const prefix = [thought.text, thought.delta, thought.content].find((value) => typeof value === "string");
+        if (prefix && !thought.thought_done) {
+          view.traceThoughtPrefixes ||= new Map();
+          view.traceThoughtPrefixes.set(thought.thought_id, { ...thought, delta: prefix });
+        }
+        continue;
+      }
       log.querySelector(".welcome")?.remove();
-      traceThought({ thought_id: thought.thought_id, started_at_ms: thought.started_at_ms,
+      traceThought({ ...thought, thought_id: thought.thought_id, started_at_ms: thought.started_at_ms,
         ended_at_ms: thought.ended_at_ms, thought_done: thought.thought_done, snapshot: true });
     }
     // An idle snapshot cannot leave newly restored thoughts or their group live.

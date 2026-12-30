@@ -4,7 +4,7 @@ import unittest
 
 sys.dont_write_bytecode = True
 
-from check_boundaries import compare_layers, module_edges, strip_rust
+from check_boundaries import _sse_inserted_types, _sse_optional_copy_fields, compare_layers, module_edges, strip_rust
 
 
 class LayerTests(unittest.TestCase):
@@ -158,6 +158,37 @@ class LayerTests(unittest.TestCase):
                 self.assertEqual(
                     len(compare_layers({"edges": [["workbench_host", target]]})), 1
                 )
+
+
+class SseExtractionTests(unittest.TestCase):
+    def test_event_type_insert_is_detected_without_provider_or_test_types(self):
+        source = r'''
+fn make_event() {
+    event.insert("type".into(), json!("judge_decision"));
+    entry.insert("type".into(), json!("history_decision"));
+    provider.insert("type".into(), json!("input_text"));
+    event.insert("type".into(), dynamic);
+}
+#[cfg(test)]
+mod tests {
+    fn test_only() { event.insert("type".into(), json!("test_type")); }
+}
+'''
+        self.assertEqual(_sse_inserted_types(source), {"judge_decision", "history_decision"})
+
+    def test_optional_event_fields_are_detected_without_unrelated_maps(self):
+        source = r'''
+fn emit() {
+    copy_optional_fields(e, &mut entry, &["turn_id"]);
+    copy_optional_fields(data, &mut event, &["call_id", "thought_id"]);
+    copy_optional_fields(data, &mut provider, &["provider_secret"]);
+}
+#[cfg(test)]
+mod tests {
+    fn t() { copy_optional_fields(e, &mut event, &["test_only"]); }
+}
+'''
+        self.assertEqual(_sse_optional_copy_fields(source), {"turn_id", "call_id", "thought_id"})
 
 
 if __name__ == "__main__":

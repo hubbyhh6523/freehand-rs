@@ -408,6 +408,7 @@ fn mark_tool_source(tool: &mut Map<String, Value>) {
                 | "step"
                 | "turn_end"
                 | "turn_summary"
+                | "judge_decision"
                 | "compaction"
                 | "compaction_failed"
         )
@@ -473,6 +474,15 @@ fn timeline_raw(events: Vec<Value>, known: &mut LazyKnown) -> Vec<Value> {
             }
         }
         match kind {
+            "judge_decision" => {
+                // A test-log verdict can arrive before its tool result. Keep the
+                // call ahead of the verdict while leaving it available for pairing.
+                if let Some(p) = pending.take() {
+                    pending_index = Some(out.len());
+                    push_tool(&mut out, &mut by_id, p);
+                }
+                out.push(Value::Object(ev));
+            }
             "turn_summary" => out.push(entry(vec![
                 ("kind", Value::String("turn_summary".into())),
                 ("turn_summary", get_or_null(&ev, "turn_summary")),
@@ -3539,6 +3549,47 @@ mod tests {
             &mut LazyKnown::new(&dir),
             0,
         );
+        assert!(legacy[0].get("tool_state").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn timeline_tool_state_snapshots_preserve_unknown_and_explicit_terminal_states() {
+        let dir = tempdir("trace-state-snapshots");
+        let call =
+            json!({"kind":"tool_call", "tool":"spawn_subagent", "args":"{}", "call_id":"child"});
+        let result = json!({"kind":"tool_result", "tool":"spawn_subagent", "call_id":"child", "output":"success"});
+        for events in [vec![call.clone()], vec![call.clone(), result.clone()]] {
+            let entries = timeline_events(events, &mut LazyKnown::new(&dir), 0);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["tool_state"], "unknown");
+            assert!(entries[0].get("ended_at_ms").is_none());
+            assert!(entries[0].get("duration_ms").is_none());
+        }
+        for state in ["unknown", "success", "failed", "timed_out", "cancelled"] {
+            let entries = timeline_events(
+                vec![
+                    call.clone(),
+                    result.clone(),
+                    json!({"kind":"trace_tool_end", "tool":"spawn_subagent", "call_id":"child", "tool_state":state, "ended_at_ms":20, "duration_ms":5}),
+                ],
+                &mut LazyKnown::new(&dir),
+                0,
+            );
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["tool_state"], state);
+            assert_eq!(entries[0]["ended_at_ms"], 20);
+            assert_eq!(entries[0]["duration_ms"], 5);
+        }
+        let legacy = timeline_events(
+            vec![
+                json!({"kind":"tool_call", "tool":"spawn_subagent", "args":"{}"}),
+                json!({"kind":"tool_result", "tool":"spawn_subagent", "output":"success"}),
+            ],
+            &mut LazyKnown::new(&dir),
+            0,
+        );
+        assert_eq!(legacy.len(), 1);
         assert!(legacy[0].get("tool_state").is_none());
         let _ = std::fs::remove_dir_all(dir);
     }

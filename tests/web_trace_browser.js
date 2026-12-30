@@ -23,7 +23,7 @@ function extract(name) {
   if (!match) throw new Error(`Missing function ${name} in src/web/app.js`);
   return match[0];
 }
-const names = ["add", "closeBlocks", "group", "traceId", "traceTime", "traceMetadata", "traceThought", "traceEndThought", "traceTool", "traceUpdate",
+const names = ["add", "closeBlocks", "group", "traceId", "traceTime", "traceMetadata", "traceThought", "traceJudge", "bindTurnIdentity", "flushPendingJudges", "traceEndThought", "traceTool", "traceUpdate",
   "closeMenus", "sameMenu", "toggleMenuClosed", "leaveMenu", "watchMenu", "growFrom", "popMenu", "sessionMenu", "endGroup", "step", "toolDescription", "addTool", "endTool", "activeTool", "rollbackCall", "show", "showEvent", "replay", "olderFragment", "drawHistory", "drawOpening", "streamBootChanged", "drawUsage", "drawSessionElapsed", "applyTheme", "showMatch"];
 const app = names.map(extract).join("\n\n");
 const moreHandler = source.match(/\$\("more"\)\.addEventListener\("click", \(\) => \{[\s\S]*?^\}\);/m)?.[0];
@@ -133,6 +133,69 @@ test('TraceView global renders public chrome in the browser', () => {
   eq(TraceView.renderUsage([], el), undefined, 'no empty row');
 });
 
+test('real thought text is collapsed by default and toggles visibly, while empty thoughts stay absent', () => {
+  show({type:'reasoning', thought_id:'real-thought', delta:'The model considered this.'});
+  const row = log.querySelector('.trace-thought');
+  check(row, 'thought row rendered');
+  const details = row.querySelector('.trace-thought-details');
+  check(details, 'thought正文 uses a disclosure');
+  eq(details.open, false, 'thought正文 is collapsed by default');
+  const content = row.querySelector('.trace-thought-content');
+  eq(content.textContent, 'The model considered this.', 'thought正文 is visible in the DOM');
+  details.querySelector('summary').click();
+  eq(details.open, true, 'thought正文 expands on click');
+  check(row.textContent.includes('The model considered this.'), 'expanded thought正文 is visible');
+  details.querySelector('summary').click();
+  eq(details.open, false, 'thought正文 collapses on click');
+  show({type:'reasoning', thought_id:'empty-thought', thought_done:true, delta:''});
+  check(!view.traceThoughtIds.has('empty-thought'), 'empty thought does not fabricate a row');
+  eq(log.querySelectorAll('.trace-thought').length, 1, 'empty thought leaves observed rows unchanged');
+});
+
+test('real SSE user events keep late judge decisions on their original turn', () => {
+  showEvent({type:'user', text:'first request', n:0, turn_id:'turn-one'});
+  showEvent({type:'model_call', turn_id:'turn-one'});
+  showEvent({type:'user', text:'second request', n:1, turn_id:'turn-two'});
+  showEvent({type:'model_call', turn_id:'turn-two'});
+  showEvent({type:'judge_decision', judge_id:'late-one', turn_id:'turn-one', decision:'completion',
+    backend:'judge:first', mode:'shadow', applied:false, verdict:{done:'yes'}});
+  showEvent({type:'judge_decision', judge_id:'late-two', turn_id:'turn-two', decision:'continue',
+    backend:'judge:second', mode:'active', applied:true, verdict:{done:'no'}});
+  const users = log.querySelectorAll('.you');
+  eq(users.length, 2, 'both SSE user events rendered');
+  const cards = log.querySelectorAll('.trace-card');
+  eq(cards.length, 2, 'two user turns have separate trace cards');
+  count(cards[0], '.trace-judge', 1);
+  count(cards[1], '.trace-judge', 1);
+  check(cards[0].textContent.includes('late-one') || cards[0].textContent.includes('judge:first'), 'late first judge is on first turn');
+  check(!cards[0].textContent.includes('judge:second'), 'second judge is not on first turn');
+  check(cards[1].textContent.includes('judge:second'), 'second judge is on second turn');
+  showEvent({type:'judge_decision', judge_id:'late-one-again', turn_id:'turn-one', decision:'late',
+    backend:'judge:first', mode:'shadow', applied:false, verdict:{done:'yes'}});
+  count(cards[0], '.trace-judge', 2);
+  count(cards[1], '.trace-judge', 1);
+});
+
+test('judge decisions replay and resume on the correct trace card', () => {
+  const one = {type:'judge_decision',judge_id:'j1',turn_id:'t1',decision:'completion',backend:'jev:model',
+    mode:'shadow',applied:false,probability:{done:0.91},verdict:{done:'yes'}};
+  const two = {type:'judge_decision',judge_id:'j2',turn_id:'t2',decision:'continue',backend:'jev:model',
+    mode:'active',applied:true,calls:[{call_id:'c1',probability:0.2,verdict:'no'}]};
+  const history = [{type:'user',text:'one',n:0,turn_id:'t1'},one,{type:'assistant',text:'first'},
+    {type:'user',text:'two',n:1,turn_id:'t2'},two];
+  drawOpening({history,state:{busy:true}});
+  count(log,'.trace-card',2); count(log,'.trace-judge',2);
+  const cards = log.querySelectorAll('.trace-card');
+  check(cards[0].textContent.includes('0.91') && cards[0].textContent.includes('shadow'), 'first turn metadata');
+  check(cards[1].textContent.includes('0.2') && cards[1].textContent.includes('active'), 'second turn metadata');
+  const detail = cards[0].querySelector('.trace-judge-details');
+  eq(detail.open,false,'probability initially collapsed'); detail.open = true;
+  show(one); count(log,'.trace-judge',2);
+  show({...one,judge_id:'j3',decision:'late'});
+  count(cards[0],'.trace-judge',2); count(cards[1],'.trace-judge',1);
+  eq(detail.open,true,'dedupe and updates preserve disclosure');
+});
+
 test('historical, snapshot and duplicate live usage share one row', () => {
   const s = {turn_id:'same',usage_complete:true,usage:{fresh_input:8,output:4,cache_read:2,cache_write:0,reasoning:1}};
   drawOpening({history:[{type:'assistant',text:'Answer',turn_summary:s}],
@@ -237,7 +300,8 @@ test('summary exposes live dot and semantic colors in both themes', () => {
   endGroup();
   count(head, '.trace-live-dot', 0);
   check(head.querySelector('.trace-elapsed').textContent.includes('3s'), 'completed elapsed span');
-  check(!log.outerHTML.includes('PRIVATE_COLORS'), 'thought body absent from DOM');
+  check(log.textContent.includes('PRIVATE_COLORS'), 'thought body is present in DOM');
+  check([...log.querySelectorAll('.trace-thought-details')].every(details => !details.open), 'thought body starts collapsed');
 });
 
 test('empty title capsule, partial badge and rename focus remain usable at 320px', () => {
@@ -283,7 +347,8 @@ test('dynamic thought and semantic badges translate both ways without translatin
   eq(row.querySelector('.trace-thought-duration').title,'耗时根据服务器墙钟时间戳估算；时钟变化可能影响结果。','thought duration tooltip translated');
   eq(log.querySelectorAll('.tool-output')[0].textContent,'Thinking','command output not translated');
   eq(log.querySelectorAll('.tool-output')[1].textContent,'running','other command output not translated');
-  check(!log.outerHTML.includes('PRIVATE_I18N'),'thought content not leaked');
+  check(row.querySelector('.trace-thought-content').textContent.includes('PRIVATE_I18N'),'thought content is rendered');
+  eq(row.querySelector('.trace-thought-details').open, false, 'thought content starts collapsed');
   freehandLanguage('en');
   eq(row.querySelector('.trace-thought-state').textContent,' · completed','English completion restored');
   eq(header.querySelector('.trace-failed').textContent,' · 1 failed','English failure restored');
@@ -308,7 +373,8 @@ test('blank completions never create thought rows, but close observed thoughts',
   show({type:'reasoning', thought_id:'seen', thought_done:true});
   count(log, '.trace-thought', 1);
   eq(log.querySelector('.trace-thought').ended_at_ms, 20, 'completion metadata');
-  check(!log.outerHTML.includes('private'), 'private thought text hidden');
+  check(log.querySelector('.trace-thought-content').textContent.includes('private'), 'thought text is rendered');
+  eq(log.querySelector('.trace-thought-details').open, false, 'thought text starts collapsed');
 });
 
 test('terminal tool retains exit detail and user disclosure on duplicate and stale events', () => {
@@ -394,7 +460,7 @@ test('unknown in a closed history is not active but still accepts an identified 
   eq(log.querySelector('.tool-output').textContent, 'complete', 'completion output');
 });
 
-test('thought snapshots accept metadata but reject explicit empty bodies and never expose content', () => {
+test('thought snapshots accept metadata, show real bodies, and reject explicit empty bodies', () => {
   drawOpening({history:[{type:'thought', thought_id:'observed', text:'history secret'}], state:{busy:true},
     thought_traces:[{thought_id:'metadata'}, {thought_id:'body', text:'snapshot secret'},
       {thought_id:'blank', text:'  '}, {thought_id:'empty', delta:''}, {thought_id:'null', content:null},
@@ -402,10 +468,78 @@ test('thought snapshots accept metadata but reject explicit empty bodies and nev
   count(log, '.trace-thought', 3);
   eq(view.traceThoughtIds.get('observed').ended_at_ms, 99, 'empty completion updates observed thought');
   check(!view.traceThoughtIds.has('blank') && !view.traceThoughtIds.has('empty') && !view.traceThoughtIds.has('null'), 'empty body does not create a thought');
-  check(!log.outerHTML.includes('secret'), 'thought bodies never appear');
+  show({type:'reasoning', thought_id:'body', delta:'live snapshot body'});
   show({type:'reasoning', thought_id:'blank', delta:'live secret'});
   count(log, '.trace-thought', 4);
-  check(!log.outerHTML.includes('secret'), 'live body also hidden');
+  const body = view.traceThoughtIds.get('body');
+  check(body.querySelector('.trace-thought-content').textContent.includes('live snapshot body'), 'live snapshot body appears in the DOM');
+  eq(body.querySelector('.trace-thought-details').open, false, 'live snapshot body starts collapsed');
+  const live = view.traceThoughtIds.get('blank');
+  check(live.querySelector('.trace-thought-content').textContent.includes('live secret'), 'live thought body appears in the DOM');
+  eq(live.querySelector('.trace-thought-details').open, false, 'live thought body starts collapsed');
+});
+
+test('interleaved thought prefixes survive snapshots and match live and history text', () => {
+  const content = id => view.traceThoughtIds.get(id).querySelector('.trace-thought-content').textContent;
+  show({type:'reasoning', thought_id:'a', delta:' \n', started_at_ms:10});
+  show({type:'reasoning', thought_id:'b', delta:'\t', started_at_ms:20});
+  count(log, '.trace-thought', 0);
+  show({type:'reasoning', thought_id:'a', delta:'Alpha'});
+  show({type:'reasoning', thought_id:'b', delta:'  '});
+  count(log, '.trace-thought', 1);
+  eq(content('a'), ' \nAlpha', 'live prefix');
+  show({type:'reasoning', thought_id:'a', delta:' '});
+  show({type:'reasoning', thought_id:'b', delta:'Beta\n'});
+  eq(content('a'), ' \nAlpha ', 'live trailing whitespace');
+  eq(content('b'), '\t  Beta\n', 'interleaved prefix');
+  eq(view.traceThoughtIds.get('b').started_at_ms, 20, 'prefix metadata retained');
+  drawOpening({history:[], state:{busy:true}, thought_traces:[
+    {thought_id:'a', text:' \n', started_at_ms:10}, {thought_id:'b', text:'\t', started_at_ms:20}]});
+  count(log, '.trace-thought', 0);
+  show({type:'reasoning', thought_id:'a', delta:'Alpha'});
+  show({type:'reasoning', thought_id:'b', delta:'  '});
+  count(log, '.trace-thought', 1);
+  show({type:'reasoning', thought_id:'a', delta:' '});
+  show({type:'reasoning', thought_id:'b', delta:'Beta\n'});
+  eq(content('a'), ' \nAlpha ', 'snapshot and replay a');
+  eq(content('b'), '\t  Beta\n', 'snapshot and replay b');
+  drawOpening({history:[{type:'thought', thought_id:'a', text:' \nAlpha '},
+    {type:'thought', thought_id:'b', text:'\t  Beta\n'}], state:{busy:false}});
+  eq(content('a'), ' \nAlpha ', 'history a');
+  eq(content('b'), '\t  Beta\n', 'history b');
+});
+
+test('interleaved prefixes survive work boundaries until the call ends', () => {
+  show({type:'reasoning', thought_id:'a', delta:' \n'});
+  show({type:'reasoning', thought_id:'b', delta:'body'});
+  show({type:'tool_start', call_id:'tool', name:'bash', args:{command:'true'}});
+  show({type:'reasoning', thought_id:'a', delta:'Alpha'});
+  eq(view.traceThoughtIds.get('a').traceText, ' \nAlpha', 'tool boundary retains other thought prefix');
+  show({type:'reasoning', thought_id:'c', delta:'\t'});
+  show({type:'turn_end', status:'done'});
+  show({type:'reasoning', thought_id:'c', delta:'fresh'});
+  eq(view.traceThoughtIds.get('c').traceText, 'fresh', 'turn end discards prefix');
+});
+
+test('blank thought prefixes do not create rows or leak across boundaries', () => {
+  show({type:'reasoning', thought_id:'visible', delta:'body'});
+  show({type:'reasoning', thought_id:'blank', delta:' \n'});
+  show({type:'block_end', thought_id:'blank', thought_done:true});
+  count(log, '.trace-thought', 1);
+  show({type:'reasoning', thought_id:'blank', delta:'later'});
+  eq(view.traceThoughtIds.get('blank').traceText, 'later', 'completed blank prefix discarded');
+  show({type:'reasoning', thought_id:'retry', delta:'  '});
+  show({type:'retry'});
+  show({type:'reasoning', thought_id:'retry', delta:'fresh'});
+  eq(view.traceThoughtIds.get('retry').traceText, 'fresh', 'retry clears prefix');
+  show({type:'reasoning', delta:'\n\t'});
+  show({type:'reasoning', delta:'anonymous'});
+  eq(view.traceThoughtRow.traceText, '\n\tanonymous', 'anonymous prefix retained');
+  show({type:'model_call'});
+  show({type:'reasoning', thought_id:'next', delta:'  '});
+  show({type:'model_call'});
+  show({type:'reasoning', thought_id:'next', delta:'new'});
+  eq(view.traceThoughtIds.get('next').traceText, 'new', 'model call clears prefix');
 });
 
 test('busy replay restores every unfinished tool and routes ID-less events only if unique', () => {
@@ -444,7 +578,7 @@ test('duplicate output sequence is ignored without suppressing hello and snapsho
   eq(log.querySelector('.tool-output').textContent, 'new snapshot stream', 'snapshot reset output sequence tracking');
 });
 
-test('snapshot thoughts deduplicate with history and stream, hide content, and roll back on retry', () => {
+test('snapshot thoughts deduplicate with history and stream, keep content collapsed, and roll back on retry', () => {
   drawOpening({history:[{type:'thought', thought_id:'a', text:'history private', started_at_ms:100}],
     state:{busy:true}, thought_traces:[{thought_id:'a', started_at_ms:100},
       {thought_id:'b', started_at_ms:150, ignored:'snapshot private'}, {thought_id:'  '}, null]});
@@ -452,7 +586,8 @@ test('snapshot thoughts deduplicate with history and stream, hide content, and r
   show({type:'reasoning', thought_id:'a', delta:'stream private'});
   show({type:'reasoning', thought_id:'b', thought_done:true, ended_at_ms:250});
   count(log, '.trace-thought', 2);
-  check(!log.outerHTML.includes('private'), 'no snapshot, history or stream thought body');
+  check(log.textContent.includes('history private') && log.textContent.includes('stream private'), 'snapshot, history and stream thought bodies are rendered');
+  check([...log.querySelectorAll('.trace-thought-details')].every(details => !details.open), 'snapshot thought bodies start collapsed');
   show({type:'retry'});
   count(log, '.trace-thought', 0);
   show({type:'reasoning', thought_id:'b', delta:'retry private'});
@@ -497,18 +632,20 @@ test('explicitly completed history is not restored as running', () => {
   check(!view.tool, 'completed history should not become active');
   check(!log.querySelector('.step').classList.contains('running'), 'completed tool not running');
 });
-test('thought completion, deduplication and retry preserve privacy', () => {
+test('thought completion, deduplication and retry preserve visible thought bodies', () => {
   show({type:'reasoning', thought_id:'x', delta:'private secret', started_at_ms:1000});
   show({type:'reasoning', thought_id:'x', thought_done:true, ended_at_ms:2000});
   show({type:'reasoning', thought_id:'x', delta:'more secret'});
   show({type:'reasoning', thought_id:'y', delta:'another secret'});
   count(log, '.trace-thought', 2);
-  check(!log.outerHTML.includes('secret'), 'thought content hidden');
+  check(log.textContent.includes('private secret') && log.textContent.includes('more secret') && log.textContent.includes('another secret'), 'thought content is present');
+  check([...log.querySelectorAll('.trace-thought-details')].every(details => !details.open), 'thought content starts collapsed');
   rollbackCall();
   show({type:'reasoning', thought_id:'x', delta:'retry secret'});
   count(log, '.trace-thought', 1);
+  check(log.textContent.includes('retry secret'), 'retry thought content remains visible');
 });
-test('live reasoning and tools group in order; thinking never leaks', () => {
+test('live reasoning and tools group in order; thinking stays in the trace', () => {
   const secret1 = 'PRIVATE_THOUGHT_alpha_39', secret2 = 'PRIVATE_THOUGHT_beta_72';
   show({type: 'model_call'});
   show({type: 'reasoning', delta: secret1});
@@ -529,8 +666,8 @@ test('live reasoning and tools group in order; thinking never leaks', () => {
   card.querySelector(':scope > summary').click(); check(card.open, 'trace disclosure can be opened');
   card.querySelector('.work').open = true;
   for (const n of card.querySelectorAll('.step')) n.open = true;
-  check(!log.outerHTML.includes('PRIVATE_THOUGHT_'), 'reasoning leaked into serialized DOM');
-  check(!log.textContent.includes('PRIVATE_THOUGHT_'), 'reasoning leaked into text');
+  check(log.textContent.includes('PRIVATE_THOUGHT_'), 'reasoning is rendered in text');
+  check([...log.querySelectorAll('.trace-thought-details')].every(details => !details.open), 'reasoning starts collapsed');
   check(tool.textContent.includes('echo first') && tool.textContent.includes('tool output'), 'tool source/output missing');
 });
 
@@ -616,9 +753,30 @@ test('history replay builds grouped cards inside an actual DocumentFragment', ()
   count(fragment, '.trace-card', 2); eq(fragment.children[1].textContent, 'historical answer', 'replay answer order');
   summary(fragment.querySelectorAll('.trace-card')[0], 'Thinking 1 observed · Tools 1');
   summary(fragment.querySelectorAll('.trace-card')[1], 'Thinking 1 observed · Tools 1 · 1 failed');
-  check(!fragment.textContent.includes('PRIVATE_HISTORY_'), 'history reasoning leaked');
+  check(fragment.textContent.includes('PRIVATE_HISTORY_'), 'history reasoning is rendered');
+  check([...fragment.querySelectorAll('.trace-thought-details')].every(details => !details.open), 'history reasoning starts collapsed');
   log.append(fragment); eq(fragment.childNodes.length, 0, 'append must consume the fragment');
-  count(log, '.trace-card', 2); check(!log.outerHTML.includes('PRIVATE_HISTORY_'), 'history reasoning leaked to DOM');
+  count(log, '.trace-card', 2); check(log.textContent.includes('PRIVATE_HISTORY_'), 'history reasoning is rendered to DOM');
+});
+
+test('rollback removes stale groups and history fragments remain valid judge targets', () => {
+  show({type:'user',text:'live',n:2,turn_id:'live'});
+  show({type:'reasoning',thought_id:'retry',delta:'thinking'});
+  const removed = view.traceTurnGroup;
+  rollbackCall();
+  check(!removed.parentNode && view.traceTurnGroup !== removed, 'removed group is not reused');
+  show({type:'judge_decision',judge_id:'live-j',turn_id:'live',decision:'test-log',backend:'rules',mode:'shadow',applied:false,outcome:'would-fold'});
+  show({type:'judge_decision',judge_id:'live-j',turn_id:'live',decision:'test-log'});
+  count(log,'.trace-judge',1);
+  check(log.textContent.includes('outcome: would-fold'), 'actual shadow outcome is shown');
+  const fragment = olderFragment([{type:'user',text:'old',n:1,turn_id:'old'},
+    {type:'judge_decision',judge_id:'old-j',turn_id:'old',decision:'continue',backend:'rules',mode:'active',applied:false,outcome:'end'}]);
+  count(fragment,'.trace-judge',1);
+  check(!fragment.isConnected && fragment.textContent.includes('outcome: end'), 'offscreen judge is rendered');
+  log.prepend(fragment);
+  show({type:'judge_decision',judge_id:'old-late',turn_id:'old',decision:'capture',backend:'rules',mode:'shadow',applied:false,outcome:'would-capture'});
+  count(log,'.trace-judge',3);
+  check(log.textContent.includes('outcome: would-capture'), 'late judge attaches to historic group');
 });
 
 test('olderFragment replays offscreen without disturbing live state', () => {
@@ -629,7 +787,7 @@ test('olderFragment replays offscreen without disturbing live state', () => {
   check(old instanceof DocumentFragment, 'olderFragment did not return a real fragment');
   count(old, '.trace-card', 1); count(log, '.trace-card', 1);
   check(view.group === liveGroup && view.tool === liveTool && view.callNodes === liveNodes, 'older replay changed live state');
-  check(!old.textContent.includes('PRIVATE_OLDER'), 'older reasoning leaked');
+  check(old.textContent.includes('PRIVATE_OLDER'), 'older reasoning is rendered');
   log.prepend(old); check(log.firstElementChild.textContent.includes('older command'), 'older fragment order');
   end(); check(!liveTool.box.classList.contains('running'), 'live tool still works after older replay');
 });
@@ -653,7 +811,7 @@ test('rollback on retry removes only current call and reverts card', () => {
   count(log, '.trace-card', 0); count(log, '.trace-thought', 0); count(log, '.work', 1);
   check(log.contains(retained), 'rollback removed a previously completed tool');
   eq(view.traceWhitespace, '', 'rollback clears buffered whitespace');
-  check(!log.outerHTML.includes('PRIVATE_ROLLBACK'), 'rolled back reasoning leaked');
+  check(!log.textContent.includes('PRIVATE_ROLLBACK'), 'rolled back reasoning is removed');
   show({type:'reasoning',delta:'new attempt'}); count(log, '.trace-card', 1);
 });
 
@@ -680,7 +838,8 @@ test('320px layout contains expanded long trace content', () => {
     const r = n.getBoundingClientRect();
     check(r.left >= frame.left - 1 && r.right <= frame.right + 1, selector+' extends beyond viewport: '+r.left+'..'+r.right);
   }
-  check(!log.outerHTML.includes('PRIVATE_LAYOUT'), 'layout reasoning leaked');
+  check(log.textContent.includes('PRIVATE_LAYOUT'), 'layout reasoning is rendered');
+  eq(log.querySelector('.trace-thought-details').open, false, 'layout reasoning starts collapsed');
 });
 
 
@@ -715,7 +874,8 @@ test('legacy thoughts and unfinished reasoning close at real event boundaries', 
     eq(row.dataset.traceState, 'completed', 'tool boundary completes reasoning without thought_done');
     check(!row.textContent.includes('running'), 'completed thought is not running');
   }
-  check(!log.textContent.includes('PRIVATE_'), 'thought bodies remain private');
+  check(log.textContent.includes('PRIVATE_'), 'thought bodies are rendered');
+  check([...log.querySelectorAll('.trace-thought-details')].every(details => !details.open), 'thought bodies start collapsed');
   reset();
   const fragment = document.createDocumentFragment();
   replay([{type:'thought', text:'PRIVATE_HISTORY'},

@@ -580,13 +580,21 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 .trace-card > summary:focus-visible, .trace-card .step > summary:focus-visible,
 .trace-card .trace-view:focus-visible { outline: 2px solid var(--violet); outline-offset: -2px; border-radius: 6px; }
 .trace-body { min-width: 0; max-width: 100%; padding: 4px 14px 12px; border-top: 1px solid var(--trace-border); }
-.trace-thought { display: flex; align-items: center; flex-wrap: wrap; gap: 0 4px; min-width: 0; max-width: 100%;
+.trace-thought { min-width: 0; max-width: 100%;
                  padding: 8px 0; color: var(--soft); font-size: 13px; overflow-wrap: anywhere; }
+.trace-thought-details { width: 100%; min-width: 0; }
+.trace-thought-header { display: flex; align-items: center; flex-wrap: wrap; gap: 0 4px; }
+summary.trace-thought-header { cursor: pointer; }
+.trace-thought-content { margin: 8px 0 0 24px; font: inherit; color: var(--soft); }
 .trace-thought-icon { flex: none; width: 16px; height: 16px; margin-right: 4px; color: var(--violet); }
 .trace-thought-label { font-weight: 500; }
 .trace-thought-state, .trace-thought-duration { color: var(--muted); font-size: 12px; }
 .trace-thought-duration { font-variant-numeric: tabular-nums; }
-.trace-thought:is([data-trace-done="true"], [data-trace-state="completed"]) .trace-thought-icon { color: var(--muted); }
+.trace-thought:is([data-trace-done="true"], [data-trace-state="completed"]) .trace-thought-details { width: 100%; min-width: 0; }
+.trace-thought-header { display: flex; align-items: center; flex-wrap: wrap; gap: 0 4px; }
+summary.trace-thought-header { cursor: pointer; }
+.trace-thought-content { margin: 8px 0 0 24px; font: inherit; color: var(--soft); }
+.trace-thought-icon { color: var(--muted); }
 .trace-thought pre { max-width: 100%; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .trace-thought img { max-width: 100%; height: auto; }
 .trace-card .work { margin: 0; }
@@ -1934,3 +1942,7 @@ dialog.settings .connections-panel .connection-model-row .wb-field input { width
     width: 0; flex: 1; min-width: 0;
   }
 }
+
+.trace-judge { min-width: 0; padding: 8px 0; font-size: 13px; overflow-wrap: anywhere; }
+.trace-judge-summary { cursor: pointer; color: var(--soft); }
+.trace-judge-content { margin: 8px 0 0 20px; color: var(--muted); white-space: pre-wrap; font-variant-numeric: tabular-nums; }
