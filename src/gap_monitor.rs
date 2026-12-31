@@ -97,9 +97,36 @@ impl BoundCall {
     /// The trigger time must be captured at the actual timeout, not receipt.
     /// This async method must run outside the bash cleanup path. The result is
     /// a local receipt only; missing delivery and process crashes remain unknown.
-    pub(crate) async fn observe(self, triggered: Instant) -> Result<(), MonitorError> {
+    pub(crate) fn trigger(self, triggered: Instant) -> Result<ScheduledCall, MonitorError> {
         self.service
             .record(self.event, Slot::Timeout, State::Unknown)?;
+        Ok(ScheduledCall {
+            service: self.service,
+            event: self.event,
+            triggered,
+        })
+    }
+
+    pub(crate) async fn observe(self, triggered: Instant) -> Result<(), MonitorError> {
+        self.trigger(triggered)?.deliver().await
+    }
+}
+
+/// A timeout receipt has been durably accepted; future windows are delivered
+/// independently of the caller's process and must not block its acknowledgement.
+pub(crate) struct ScheduledCall {
+    service: RegisteredService,
+    event: Id,
+    triggered: Instant,
+}
+
+impl ScheduledCall {
+    pub(crate) async fn deliver(self) -> Result<(), MonitorError> {
+        let Self {
+            service,
+            event,
+            triggered,
+        } = self;
         for (target, slot) in [
             (Duration::from_secs(1), Slot::AtOneSecond),
             (Duration::from_secs(10), Slot::AtTenSeconds),
@@ -118,7 +145,7 @@ impl BoundCall {
             } else {
                 let result = tokio::time::timeout_at(
                     tokio::time::Instant::from_std(end_window),
-                    gap_probe::probe(&self.service.endpoint, &self.service.instance_hex),
+                    gap_probe::probe(&service.endpoint, &service.instance_hex),
                 )
                 .await;
                 if matches!(result, Ok(ProbeResult::Healthy)) && Instant::now() <= end_window {
@@ -127,7 +154,7 @@ impl BoundCall {
                     State::Unknown
                 }
             };
-            self.service.record(self.event, slot, state)?;
+            service.record(event, slot, state)?;
         }
         Ok(())
     }
