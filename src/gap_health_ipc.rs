@@ -29,9 +29,15 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 enum Request {
     Register {
         endpoint: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_token: Option<String>,
     },
     Baseline {
         instance_id: String,
+    },
+    Timeout {
+        call_token: String,
+        triggered_at_boot_nanos: u64,
     },
     Observe {
         instance_id: String,
@@ -91,16 +97,19 @@ impl Response {
 
 struct PendingRegistration {
     service: RegisteredService,
+    call_token: Option<String>,
 }
 
 struct BoundBaseline {
     call: BoundCall,
     boot_nanos: u64,
+    call_token: Option<String>,
 }
 
 struct MonitorState {
     registrations: HashMap<String, PendingRegistration>,
     bound: HashMap<String, BoundBaseline>,
+    tokens: HashMap<String, String>,
 }
 
 impl MonitorState {
@@ -108,6 +117,7 @@ impl MonitorState {
         Self {
             registrations: HashMap::new(),
             bound: HashMap::new(),
+            tokens: HashMap::new(),
         }
     }
 }
@@ -121,11 +131,16 @@ fn valid_id(id: &str) -> bool {
 
 fn request_allowed(request: &Request) -> bool {
     match request {
-        Request::Register { endpoint } => {
-            !endpoint.is_empty()
+        Request::Register {
+            endpoint,
+            call_token,
+        } => {
+            call_token.as_deref().is_none_or(valid_id)
+                && !endpoint.is_empty()
                 && endpoint.len() <= MAX_ENDPOINT_BYTES
                 && crate::gap_probe::endpoint_allowed(endpoint)
         }
+        Request::Timeout { call_token, .. } => valid_id(call_token),
         Request::Baseline { instance_id } | Request::Observe { instance_id, .. } => {
             valid_id(instance_id)
         }
@@ -136,7 +151,7 @@ fn request_allowed(request: &Request) -> bool {
 /// the whole boot.  There is deliberately no wall-clock fallback: a fallback
 /// cannot prove that a baseline preceded a trigger.
 #[cfg(target_os = "linux")]
-fn boot_nanos_now() -> Option<u64> {
+pub(crate) fn boot_nanos_now() -> Option<u64> {
     let mut timestamp = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -154,7 +169,7 @@ fn boot_nanos_now() -> Option<u64> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn boot_nanos_now() -> Option<u64> {
+pub(crate) fn boot_nanos_now() -> Option<u64> {
     None
 }
 
@@ -182,17 +197,51 @@ async fn handle_request(
     if !request_allowed(&request) {
         return Response::error("invalid_request");
     }
+    // Translate token triggers into the existing single-use ordered observe path.
+    let request = match request {
+        Request::Timeout {
+            call_token,
+            triggered_at_boot_nanos,
+        } => {
+            let Some(instance_id) = state.tokens.get(&call_token).cloned() else {
+                return Response::error("unknown_call");
+            };
+            Request::Observe {
+                instance_id,
+                triggered_at_unix_nanos: 0,
+                triggered_at_boot_nanos: Some(triggered_at_boot_nanos),
+            }
+        }
+        other => other,
+    };
     match request {
-        Request::Register { endpoint } => {
-            if state.registrations.len() >= MAX_PENDING_REGISTRATIONS {
+        Request::Timeout { .. } => unreachable!(),
+        Request::Register {
+            endpoint,
+            call_token,
+        } => {
+            if state.registrations.len() + state.bound.len() >= MAX_PENDING_REGISTRATIONS {
                 return Response::error("too_many_registrations");
+            }
+            if call_token
+                .as_ref()
+                .is_some_and(|token| state.tokens.contains_key(token))
+            {
+                return Response::error("duplicate_call");
             }
             match RegisteredService::register(endpoint, log_directory.to_path_buf()) {
                 Ok(service) => {
                     let id = service.instance_id().to_owned();
-                    state
-                        .registrations
-                        .insert(id.clone(), PendingRegistration { service });
+                    if let Some(token) = &call_token {
+                        state.tokens.insert(token.clone(), id.clone());
+                    }
+                    state.registrations.insert(
+                        id.clone(),
+                        PendingRegistration {
+                            service,
+                            call_token,
+                        },
+                    );
                     Response::registered(id)
                 }
                 Err(_) => Response::error("registration_failed"),
@@ -204,16 +253,23 @@ async fn handle_request(
                 // treated as eligible, even if an old receipt log exists.
                 return Response::error("unknown_instance");
             };
+            if let Some(token) = &pending.call_token {
+                state.tokens.remove(token);
+            }
             match pending.service.baseline().await {
                 Ok(bound) => {
                     let Some(boot_nanos) = boot_nanos_now() else {
                         return Response::error("baseline_unknown");
                     };
+                    if let Some(token) = &pending.call_token {
+                        state.tokens.insert(token.clone(), instance_id.clone());
+                    }
                     state.bound.insert(
                         instance_id,
                         BoundBaseline {
                             call: bound,
                             boot_nanos,
+                            call_token: pending.call_token,
                         },
                     );
                     Response::ok("baseline_confirmed")
@@ -229,6 +285,9 @@ async fn handle_request(
             let Some(bound) = state.bound.remove(&instance_id) else {
                 return Response::error("unknown_instance");
             };
+            if let Some(token) = &bound.call_token {
+                state.tokens.remove(token);
+            }
             let Some(triggered_boot_nanos) = triggered_at_boot_nanos else {
                 // Old wall-clock-only requests cannot establish ordering.
                 return Response::error("unknown");
@@ -575,7 +634,14 @@ pub(crate) fn cli(args: &[String]) -> i32 {
                 usage();
                 return 2;
             };
-            match client_request(Path::new(&socket), &Request::Register { endpoint }) {
+            let call_token = std::env::var("FREEHAND_HEALTH_CALL_TOKEN").ok();
+            match client_request(
+                Path::new(&socket),
+                &Request::Register {
+                    endpoint,
+                    call_token,
+                },
+            ) {
                 Ok(response) => print_response(response),
                 Err(_) => 2,
             }
@@ -714,6 +780,7 @@ mod tests {
             let registered = handle_request(
                 Request::Register {
                     endpoint: format!("http://{}/health", listener.local_addr().unwrap()),
+                    call_token: None,
                 },
                 &mut state,
                 &dir,
@@ -810,15 +877,19 @@ mod tests {
     fn registration_is_loopback_only() {
         assert!(request_allowed(&Request::Register {
             endpoint: "http://127.0.0.1:1234/health".to_owned(),
+            call_token: None,
         }));
         assert!(request_allowed(&Request::Register {
             endpoint: "http://[::1]:1234/health".to_owned(),
+            call_token: None,
         }));
         assert!(!request_allowed(&Request::Register {
             endpoint: "http://example.com:1234/health".to_owned(),
+            call_token: None,
         }));
         assert!(!request_allowed(&Request::Register {
             endpoint: "https://127.0.0.1:1234/health".to_owned(),
+            call_token: None,
         }));
     }
 
