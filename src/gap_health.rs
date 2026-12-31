@@ -282,7 +282,7 @@ impl Monitor {
         delivery: Delivery,
     ) -> Result<(), Error> {
         self.check_time(now)?;
-        now.checked_add(60_000).ok_or(Error::TimeOverflow)?;
+        now.checked_add(72_000).ok_or(Error::TimeOverflow)?;
         let e = self.events.get_mut(&event).ok_or(Error::UnknownEvent)?;
         if e.timeout.is_some() {
             return Err(Error::TimeoutAlreadyRecorded);
@@ -824,6 +824,16 @@ mod tests {
         );
         assert_eq!((r.joint.denominator(), r.joint.unknown), (0, 1));
     }
+    #[test]
+    fn timeout_rejects_overflow_at_end_of_last_window() {
+        let mut m = setup();
+        m.register_event(e(1), s(1), i(1), 4).unwrap();
+        assert_eq!(
+            m.timeout(e(1), u64::MAX - 71_999, Delivery::Confirmed),
+            Err(Error::TimeOverflow)
+        );
+    }
+
     #[test]
     fn point_window_is_inclusive_and_outside_is_unknown() {
         for (point, early, start, end, late) in [
