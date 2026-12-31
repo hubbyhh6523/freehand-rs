@@ -31,8 +31,8 @@ use crate::calltrace::{trace_dir, Trace};
 use crate::compaction;
 use crate::forget;
 use crate::gap_metrics::{
-    AliasEvent, AliasFamily, AliasOutcome, AliasSource, Delivery, GapMetrics, Observation,
-    OutputEvent,
+    AliasEvent, AliasFamily, AliasOutcome, AliasSource, CleanupStatus, Delivery, GapMetrics,
+    Observation, OutputEvent, TimeoutEvent, TimeoutPlatform,
 };
 use crate::handoff;
 use crate::imagefiles;
@@ -10708,6 +10708,16 @@ impl Agent {
                 None => {
                     let now = Instant::now();
                     if now >= deadline && !killed {
+                        GapMetrics::from_env().record_timeout(TimeoutEvent {
+                            platform: if cfg!(target_os = "linux") {
+                                TimeoutPlatform::Linux
+                            } else if cfg!(windows) {
+                                TimeoutPlatform::Windows
+                            } else {
+                                TimeoutPlatform::Other
+                            },
+                            cleanup_status: CleanupStatus::Unknown,
+                        });
                         if refresh.take().is_some() {
                             self.last_wire = None;
                         }
@@ -14917,6 +14927,87 @@ wait"#;
                 }
             }
         }
+    }
+
+    // A child test process isolates the opt-in environment from unrelated tests.
+    #[cfg(unix)]
+    #[test]
+    fn gap_real_bash_output_and_timeout_events() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "FREEHAND_GAP_OUTPUT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = temp_dir("gap-output-isolated");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let path = dir.join("events.jsonl");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "agent::tests::gap_real_bash_output_and_timeout_events",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("FREEHAND_GAP_METRICS_FILE", &path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        let path = PathBuf::from(std::env::var_os("FREEHAND_GAP_METRICS_FILE").unwrap());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (h, _) = session("gap-output-live", json!({"shell":"bash", "tool_output_max_chars": 100}));
+            let mut agent = agent_at(&h);
+            agent.start().unwrap();
+            let empty = agent.tool_bash(&obj(json!({"command":"true"})), 1).await.unwrap();
+            assert!(empty.starts_with("[exit 0"), "{empty}");
+            let command = "head -c 4000001 /dev/zero | tr '\\000' x";
+            let output = agent.tool_bash(&obj(json!({"command":command})), 2).await.unwrap();
+            assert!(output.contains("omitted"), "{output}");
+            let saved = std::fs::read(agent.out_path(2)).unwrap();
+            assert_eq!(saved.len(), format!("$ {command}\n").len() + 4_000_001);
+            assert!(saved.ends_with(&[b'x'; 100]));
+        let log_command = "npm() { :; }; printf 'Tests: 2 passed, 2 total\\n'; i=0; while [ $i -lt 40 ]; do i=$((i+1)); echo \"Progress: $i%\"; done; npm test";
+            for (index, mode) in ["off", "shadow", "active"].into_iter().enumerate() {
+                let (h, _) = session("gap-output-judge", json!({"shell":"bash", "tool_output_max_chars": 100000, "judge":{"modes":{judge::TEST_LOG:mode}}}));
+                let mut agent = agent_at(&h);
+                agent.start().unwrap();
+                let output = agent.tool_bash(&obj(json!({"command":log_command,"description":"test"})), index + 3).await.unwrap();
+                assert!(!output.contains('\r'));
+                assert_eq!(output.contains("[test-log:"), mode == "active", "{mode}: {output}");
+                let archive = std::fs::read_to_string(agent.out_path(index + 3)).unwrap();
+                assert!(archive.contains("Progress: 40%"));
+            }
+            let result = agent.tool_bash(&obj(json!({"command":"sleep 3", "timeout_s":1})), 6).await.unwrap();
+            assert!(result.to_lowercase().contains("timeout") || result.to_lowercase().contains("timed out"), "{result}");
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        for secret in [
+            "head -c",
+            "sleep 3",
+            "Progress",
+            "4000001",
+            path.to_str().unwrap(),
+        ] {
+            assert!(
+                !text.contains(secret),
+                "sensitive content persisted: {text}"
+            );
+        }
+        let report = crate::gap_metrics::report(&text);
+        assert_eq!(report.corrupt_lines, 0);
+        assert_eq!(report.output.total, 6);
+        assert_eq!(report.output.byte_cap.yes, 1);
+        assert_eq!(report.output.char_truncated.yes, 1);
+        assert_eq!(report.output.truncated_total, 1);
+        assert_eq!(report.output.judge_omitted.yes, 1);
+        assert_eq!(report.output.delivery_unknown, 6);
+        assert_eq!(report.timeouts.triggered, 1);
+        assert_eq!(report.timeouts.cleanup_unknown, 1);
     }
 
     struct GapAliasMetricsEnv {

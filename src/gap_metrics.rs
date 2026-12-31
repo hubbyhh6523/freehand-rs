@@ -70,6 +70,29 @@ pub(crate) struct OutputEvent {
     pub(crate) delivery: Delivery,
 }
 
+/// Operating system at the timeout trigger; no process identity is retained.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TimeoutPlatform {
+    Linux,
+    Windows,
+    Other,
+}
+
+/// Cleanup is intentionally not inferred by the timeout recorder.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CleanupStatus {
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TimeoutEvent {
+    pub(crate) platform: TimeoutPlatform,
+    pub(crate) cleanup_status: CleanupStatus,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(
     tag = "kind",
@@ -80,6 +103,7 @@ pub(crate) struct OutputEvent {
 enum Event {
     Alias(AliasEvent),
     Output(OutputEvent),
+    Timeout(TimeoutEvent),
 }
 
 /// A disabled instance performs no filesystem access. Failures are deliberately
@@ -106,6 +130,9 @@ impl GapMetrics {
     }
     pub(crate) fn record_output(&self, event: OutputEvent) {
         self.record(Event::Output(event));
+    }
+    pub(crate) fn record_timeout(&self, event: TimeoutEvent) {
+        self.record(Event::Timeout(event));
     }
     fn record(&self, event: Event) {
         let Some(path) = &self.path else { return };
@@ -158,7 +185,7 @@ fn append(path: &Path, line: &[u8]) -> std::io::Result<()> {
     }
     let root = unsafe {
         libc::open(
-            b"/\0".as_ptr().cast(),
+            c"/".as_ptr().cast(),
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
         )
     };
@@ -255,9 +282,9 @@ fn append(path: &Path, line: &[u8]) -> std::io::Result<()> {
     if metadata
         .len()
         .checked_add(line.len() as u64)
-        .map_or(true, |n| n > MAX_BYTES)
+        .is_none_or(|n| n > MAX_BYTES)
     {
-        return Err(Error::new(ErrorKind::Other, "metrics file full"));
+        return Err(Error::other("metrics file full"));
     }
     // One write keeps a bounded JSONL event whole when several processes
     // append concurrently.  Do not retry: this path is deliberately best
@@ -360,6 +387,28 @@ impl ObservationCounts {
     }
 }
 #[derive(Debug, Default, Serialize, PartialEq, Eq)]
+pub(crate) struct TimeoutCounts {
+    pub(crate) triggered: u64,
+    pub(crate) linux: u64,
+    pub(crate) windows: u64,
+    pub(crate) other: u64,
+    pub(crate) cleanup_unknown: u64,
+}
+impl TimeoutCounts {
+    fn add(&mut self, event: TimeoutEvent) {
+        self.triggered += 1;
+        match event.platform {
+            TimeoutPlatform::Linux => self.linux += 1,
+            TimeoutPlatform::Windows => self.windows += 1,
+            TimeoutPlatform::Other => self.other += 1,
+        }
+        match event.cleanup_status {
+            CleanupStatus::Unknown => self.cleanup_unknown += 1,
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, PartialEq, Eq)]
 pub(crate) struct OutputCounts {
     pub(crate) total: u64,
     /// Recorded results with either confirmed byte or character truncation, counted once.
@@ -410,6 +459,7 @@ pub(crate) struct GapReport {
     pub(crate) timeout_seconds: AliasCounts,
     pub(crate) timeout_underscore_seconds: AliasCounts,
     pub(crate) output: OutputCounts,
+    pub(crate) timeouts: TimeoutCounts,
     pub(crate) corrupt_lines: u64,
     /// The input was larger than the bounded report reader accepted.
     pub(crate) input_truncated: bool,
@@ -432,6 +482,7 @@ impl Default for GapReport {
             timeout_seconds: AliasCounts::default(),
             timeout_underscore_seconds: AliasCounts::default(),
             output: OutputCounts::default(),
+            timeouts: TimeoutCounts::default(),
             corrupt_lines: 0,
             input_truncated: false,
             globally_missing_lines: 0,
@@ -483,7 +534,12 @@ pub(crate) fn report_json(jsonl: &str) -> serde_json::Value {
         "alias_by_source": { "cmd": summary(&r.cmd), "script": summary(&r.script),
             "timeout": summary(&r.timeout_source), "timeout_seconds": summary(&r.timeout_seconds),
             "timeout_underscore_seconds": summary(&r.timeout_underscore_seconds) },
-        "output": output
+        "output": output,
+        "timeouts": {
+            "triggered": r.timeouts.triggered,
+            "by_platform": { "linux": r.timeouts.linux, "windows": r.timeouts.windows, "other": r.timeouts.other },
+            "cleanup_status": { "unknown": r.timeouts.cleanup_unknown }
+        }
     })
 }
 
@@ -540,6 +596,7 @@ pub(crate) fn report(jsonl: &str) -> GapReport {
                 }
                 .add(e.outcome);
             }
+            Ok(Event::Timeout(e)) => r.timeouts.add(e),
             Ok(Event::Output(e)) => {
                 let o = &mut r.output;
                 o.total += 1;
@@ -680,6 +737,39 @@ mod tests {
         assert!(r.global_completeness_unknown);
         assert_eq!(r.corrupt_lines, 0);
     }
+    #[cfg(unix)]
+    #[test]
+    fn records_bash_timeout_without_raw_details_and_reports_it_separately() {
+        let t = TempDir::new();
+        let path = t.file();
+        let metrics = GapMetrics::from_path(Some(path.clone()));
+        metrics.record_timeout(TimeoutEvent {
+            platform: TimeoutPlatform::Linux,
+            cleanup_status: CleanupStatus::Unknown,
+        });
+
+        let text = fs::read_to_string(path).unwrap();
+        assert_eq!(
+            text,
+            "{\"kind\":\"timeout\",\"event\":{\"platform\":\"linux\",\"cleanup_status\":\"unknown\"}}\n"
+        );
+        for raw in ["echo secret", "/private/path", "pid=1234"] {
+            assert!(!text.contains(raw));
+        }
+
+        let r = report(&text);
+        assert_eq!(r.timeouts.triggered, 1);
+        assert_eq!(r.timeouts.linux, 1);
+        assert_eq!(r.timeouts.cleanup_unknown, 1);
+        assert_eq!(r.command.recorded(), 0);
+        assert_eq!(r.output.total, 0);
+        let json = report_json(&text);
+        assert_eq!(json["timeouts"]["triggered"], 1);
+        assert_eq!(json["timeouts"]["by_platform"]["linux"], 1);
+        assert_eq!(json["timeouts"]["cleanup_status"]["unknown"], 1);
+        assert!(json["timeouts"]["failure_rate"].is_null());
+    }
+
     #[test]
     fn reports_unknown_zero_denominator_and_corruption() {
         let r = report(concat!(
@@ -804,7 +894,7 @@ mod tests {
     fn bounded_report_marks_input_loss_without_parsing_a_partial_line() {
         let mut text = String::with_capacity(MAX_REPORT_BYTES + 8);
         text.push_str("{broken\n");
-        text.extend(std::iter::repeat('x').take(MAX_REPORT_BYTES + 1));
+        text.extend(std::iter::repeat_n('x', MAX_REPORT_BYTES + 1));
         let r = report(&text);
         assert!(r.input_truncated);
         assert!(r.global_missing_unknown);
