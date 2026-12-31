@@ -1,5 +1,6 @@
 [package]
 name = "freehand"
+default-run = "freehand"
 version = "0.1.6"
 edition = "2021"
 license = "MIT"

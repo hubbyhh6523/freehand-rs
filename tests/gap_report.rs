@@ -1,0 +1,229 @@
+use serde_json::{json, Value};
+use std::io::Write;
+use std::process::{Command, ExitStatus, Stdio};
+
+struct Run {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn run(input: &[u8], args: &[&str]) -> Run {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_freehand-gap-report"))
+        .args(args)
+        // The report is a pure stdin-to-stdout tool.  Clearing the inherited
+        // environment makes that property part of the integration test.
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn freehand-gap-report");
+    let result = child.stdin.take().expect("child stdin").write_all(input);
+    if let Err(error) = result {
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::BrokenPipe,
+            "write report input: {error}"
+        );
+    }
+    let output = child.wait_with_output().expect("wait for report");
+    Run {
+        status: output.status,
+        stdout: output.stdout,
+        stderr: output.stderr,
+    }
+}
+
+fn report(input: &[u8]) -> (Run, Value) {
+    let run = run(input, &[]);
+    assert!(
+        run.status.success(),
+        "report failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let value = serde_json::from_slice(&run.stdout).expect("valid report JSON");
+    (run, value)
+}
+
+fn assert_does_not_leak(run: &Run, secret: &str) {
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        !stdout.contains(secret),
+        "secret leaked to stdout: {stdout}"
+    );
+    assert!(
+        !stderr.contains(secret),
+        "secret leaked to stderr: {stderr}"
+    );
+}
+
+#[test]
+fn normal_jsonl_has_exact_counts() {
+    let input = concat!(
+        r#"{"kind":"alias","event":{"family":"command","source":"cmd","outcome":"equal"}}"#,
+        "\n",
+        r#"{"kind":"alias","event":{"family":"command","source":"script","outcome":"unequal_dispatched"}}"#,
+        "\n",
+        r#"{"kind":"alias","event":{"family":"command","source":"cmd","outcome":"unknown"}}"#,
+        "\n",
+        r#"{"kind":"alias","event":{"family":"timeout","source":"timeout_seconds","outcome":"rejected"}}"#,
+        "\n",
+        r#"{"kind":"alias","event":{"family":"timeout","source":"timeout_underscore_seconds","outcome":"invalid"}}"#,
+        "\n",
+        r#"{"kind":"output","event":{"byte_cap":"yes","char_truncated":"unknown","judge_omitted":"no","delivery":"sent"}}"#,
+        "\n",
+        r#"{"kind":"output","event":{"byte_cap":"no","char_truncated":"no","judge_omitted":"unknown","delivery":"not_sent"}}"#,
+        "\n",
+        r#"{"kind":"timeout","event":{"platform":"linux","cleanup_status":"unknown"}}"#,
+        "\n",
+        r#"{"kind":"timeout","event":{"platform":"windows","cleanup_status":"unknown"}}"#,
+        "\n",
+    );
+    let (run, value) = report(input.as_bytes());
+    assert!(run.stderr.is_empty());
+    assert_eq!(value["schema"], "freehand-gap-report-v1");
+    assert_eq!(value["scope"], "recorded_local_events_only");
+    assert_eq!(value["report"]["corrupt_lines"], 0);
+    assert_eq!(value["report"]["input_truncated"], false);
+
+    assert_eq!(
+        value["report"]["alias_by_family"]["command"]["counts"],
+        json!({
+            "equal": 1, "unequal_dispatched": 1, "rejected": 0,
+            "unknown": 1, "conflict": 0, "invalid": 0,
+            "canonical_override": 0, "canonical_present": 0
+        })
+    );
+    let command = &value["report"]["alias_by_family"]["command"];
+    assert_eq!(command["recorded"], 3);
+    assert_eq!(command["unknown"], 1);
+    assert_eq!(command["observation_sample_denominator"], 3);
+    assert_eq!(command["observation_denominator"], 3);
+    assert_eq!(command["valid_denominator"], 2);
+    assert_eq!(command["failure_rate"], json!(0.5));
+    assert_eq!(command["comparison_coverage"], json!(2.0 / 3.0));
+
+    let timeout = &value["report"]["alias_by_family"]["timeout"];
+    assert_eq!(timeout["counts"]["rejected"], 1);
+    assert_eq!(timeout["counts"]["invalid"], 1);
+    assert_eq!(timeout["recorded"], 2);
+    assert_eq!(timeout["observation_sample_denominator"], 2);
+    assert_eq!(timeout["valid_denominator"], 0);
+    assert!(timeout["failure_rate"].is_null());
+    assert_eq!(timeout["comparison_coverage"], json!(0.0));
+
+    let output = &value["report"]["output"];
+    assert_eq!(output["total"], 2);
+    assert_eq!(output["sent"], 1);
+    assert_eq!(output["not_sent"], 1);
+    assert_eq!(output["truncated_total"], 1);
+    assert_eq!(output["candidates"], 1);
+    assert_eq!(output["reread_unknown"], 1);
+    assert_eq!(output["candidate_unknown"], 0);
+    assert_eq!(output["unknown_observations"], 2);
+    assert_eq!(output["unknown"], 2);
+    assert_eq!(output["byte_cap"]["yes"], 1);
+    assert_eq!(output["byte_cap"]["no"], 1);
+    assert_eq!(output["char_truncated"]["unknown"], 1);
+    assert_eq!(output["judge_omitted"]["unknown"], 1);
+
+    assert_eq!(value["report"]["timeouts"]["triggered"], 2);
+    assert_eq!(value["report"]["timeouts"]["by_platform"]["linux"], 1);
+    assert_eq!(value["report"]["timeouts"]["by_platform"]["windows"], 1);
+    assert_eq!(value["report"]["timeouts"]["cleanup_status"]["unknown"], 2);
+}
+
+#[test]
+fn unknown_values_are_counted_and_na_is_json_null() {
+    let input = concat!(
+        r#"{"kind":"alias","event":{"family":"command","source":"cmd","outcome":"unknown"}}"#,
+        "\n",
+        r#"{"kind":"output","event":{"byte_cap":"unknown","char_truncated":"unknown","judge_omitted":"unknown","delivery":"unknown"}}"#,
+        "\n",
+    );
+    let (_run, value) = report(input.as_bytes());
+    let command = &value["report"]["alias_by_family"]["command"];
+    assert_eq!(command["counts"]["unknown"], 1);
+    assert_eq!(command["unknown"], 1);
+    assert_eq!(command["valid_denominator"], 0);
+    assert!(command["failure_rate"].is_null());
+    assert_eq!(value["report"]["output"]["unknown"], 4);
+    assert_eq!(value["report"]["output"]["delivery_unknown"], 1);
+    assert!(value["report"]["alias_by_source"]["timeout"]["comparison_coverage"].is_null());
+    assert!(value["production_reread_rate"].is_null());
+    assert!(value["service_health_rate"].is_null());
+}
+
+#[test]
+fn corrupt_and_unterminated_lines_are_counted_without_echoing_input() {
+    let secret = "CORRUPT_LINE_SECRET_SHOULD_NOT_APPEAR";
+    let input = format!(
+        concat!(
+            "{{\"kind\":\"alias\",\"event\":{{\"family\":\"command\",\"source\":\"cmd\",\"outcome\":\"equal\"}}}}\n",
+            "{{broken:{}}}\n",
+            "{{\"kind\":\"alias\",\"event\":{{\"family\":\"command\",\"source\":\"cmd\",\"outcome\":\"equal\"}}}}"
+        ), secret
+    );
+    let (run, value) = report(input.as_bytes());
+    assert_eq!(value["report"]["corrupt_lines"], 2);
+    assert_eq!(
+        value["report"]["alias_by_family"]["command"]["counts"]["equal"],
+        1
+    );
+    assert_does_not_leak(&run, secret);
+}
+
+#[test]
+fn unknown_fields_are_rejected_and_never_echoed() {
+    let secret = "UNKNOWN_FIELD_SECRET_SHOULD_NOT_APPEAR";
+    let input = format!(
+        "{{\"kind\":\"alias\",\"event\":{{\"family\":\"command\",\"source\":\"cmd\",\"outcome\":\"equal\",\"unknown_field\":\"{secret}\"}}}}\n"
+    );
+    let (run, value) = report(input.as_bytes());
+    assert_eq!(value["report"]["corrupt_lines"], 1);
+    assert_eq!(value["report"]["alias_by_family"]["command"]["recorded"], 0);
+    assert_does_not_leak(&run, secret);
+}
+
+#[test]
+fn oversized_input_is_truncated_and_only_the_bounded_prefix_is_reported() {
+    let secret = "OVERSIZED_INPUT_SECRET_SHOULD_NOT_APPEAR";
+    let first = br#"{"kind":"alias","event":{"family":"command","source":"cmd","outcome":"equal"}}
+"#;
+    let mut input = first.to_vec();
+    input.extend_from_slice(secret.as_bytes());
+    input.extend(std::iter::repeat_n(b'x', 1024 * 1024 + 100));
+
+    let (run, value) = report(&input);
+    assert_eq!(value["report"]["input_truncated"], true);
+    assert_eq!(
+        value["report"]["alias_by_family"]["command"]["counts"]["equal"],
+        1
+    );
+    assert!(value["report"]["globally_missing_lines"].as_u64().unwrap() >= 1);
+    assert_does_not_leak(&run, secret);
+}
+
+#[test]
+fn non_utf8_stdin_fails_without_echoing_bytes() {
+    let mut input = b"not-json UTF8_SECRET_SHOULD_NOT_APPEAR ".to_vec();
+    input.push(0xff);
+    input.push(b'\n');
+    let run = run(&input, &[]);
+    assert_eq!(run.status.code(), Some(1));
+    assert!(run.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("Cannot read gap observations"));
+    assert_does_not_leak(&run, "UTF8_SECRET_SHOULD_NOT_APPEAR");
+}
+
+#[test]
+fn extra_arguments_are_rejected() {
+    let run = run(b"", &["unexpected"]);
+    assert_eq!(run.status.code(), Some(2));
+    assert!(run.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("Usage: freehand-gap-report < events.jsonl")
+    );
+}
