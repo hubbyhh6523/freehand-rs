@@ -254,3 +254,32 @@ fn archive_report_counts_only_valid_events_without_leaking_tokens() {
     assert!(value["service_health_rate"].is_null());
     assert_does_not_leak(&run, token);
 }
+
+#[test]
+fn archive_report_counts_snapshot_events_without_exposing_ids() {
+    let event_id = serde_json::to_string(&[42u8; 16]).unwrap();
+    let snapshot_id = "a123456789012345678901234567890b";
+    let capture = format!(
+        r#"{{"version":1,"kind":"snapshot_capture","event_id":{event_id},"snapshot_id":"{snapshot_id}","output":{{"byte_cap":"no","char_truncated":"yes","judge_omitted":"no","delivery":"unknown"}},"source_stability":"unknown"}}"#
+    );
+    let read = format!(
+        r#"{{"version":1,"kind":"snapshot_read","event_id":{event_id},"snapshot_id":"{snapshot_id}","outcome":"success"}}"#
+    );
+    let rejected = format!(
+        r#"{{"version":1,"kind":"snapshot_read","event_id":{event_id},"snapshot_id":null,"outcome":"rejected"}}"#
+    );
+    let malformed = read.replace("success", "incorrect");
+    let run = run(
+        format!("{capture}\n{read}\n{read}\n{rejected}\n{malformed}\n").as_bytes(),
+        &["--archive"],
+    );
+    assert!(run.status.success());
+    let result: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(result["snapshot_captures_observed"], 1);
+    assert_eq!(result["snapshot_read_successes_observed"], 2);
+    assert_eq!(result["snapshot_read_rejections_observed"], 1);
+    assert_eq!(result["corrupt_lines"], 1);
+    assert!(result["production_reread_rate"].is_null());
+    assert_does_not_leak(&run, snapshot_id);
+    assert_does_not_leak(&run, &event_id);
+}

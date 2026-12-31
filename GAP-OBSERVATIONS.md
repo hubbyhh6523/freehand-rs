@@ -28,8 +28,17 @@ attempt, not stable file contents, a successfully delivered result or a
 verified read. External writers, background processes, cancellation, lost
 records and restarts make identity or coverage unknown. Use `freehand-gap-report --archive < /absolute/path/to/archive-events.jsonl`
 to count observed event lines without exposing tokens. Repeated lines are not
-deduplicated and counts are not distinct files. This stream has no production
-reread-rate report.
+deduplicated and counts are not distinct files. It also counts observed snapshot
+captures, successful read calls and rejected read calls, but cannot infer a
+read rate or count unobserved reads.
+
+For truncated output up to 4 MB, `read_output_snapshot` accepts `snapshot_id`,
+`offset` and `max_bytes` (1–16384); it returns base64 bytes, the next byte
+offset and EOF. IDs are valid only in the creating Agent and may be evicted.
+The captured copy contains the exact bytes observed at capture, not necessarily
+an atomic view of a concurrently changing file. Files above the 4 MB cap,
+identity mismatches, unsupported platforms or unavailable randomness do not
+produce a snapshot. Existing bash reads remain outside this observation scope.
 
 Both files have a 1 MiB cap and may silently lose events due to contention,
 unsafe paths, I/O failure, process termination or the cap. No collector here can
