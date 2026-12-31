@@ -31,8 +31,8 @@ use crate::calltrace::{trace_dir, Trace};
 use crate::compaction;
 use crate::forget;
 use crate::gap_metrics::{
-    AliasEvent, AliasFamily, AliasOutcome, AliasSource, CleanupStatus, Delivery, GapMetrics,
-    Observation, OutputEvent, TimeoutEvent, TimeoutPlatform,
+    AliasEvent, AliasFamily, AliasOutcome, AliasSource, ArchiveGeneration, ArchiveMetrics,
+    CleanupStatus, Delivery, GapMetrics, Observation, OutputEvent, TimeoutEvent, TimeoutPlatform,
 };
 use crate::handoff;
 use crate::imagefiles;
@@ -10534,6 +10534,14 @@ impl Agent {
         }
         let t1 = Instant::now();
         let (shell, shell_args, _shell_label) = shell_invocation(&self.cfg);
+        // A fresh pseudonym per creation attempt never treats path reuse as
+        // proof of archive identity or immutable content.
+        let archive_metrics = ArchiveMetrics::from_env();
+        let archive_generation = if archive_metrics.enabled() {
+            ArchiveGeneration::new()
+        } else {
+            None
+        };
         let mut file = std::fs::File::create(&outfile)?;
         writeln!(file, "$ {cmd}")?;
         file.flush()?;
@@ -10894,12 +10902,16 @@ impl Agent {
             Observation::No
         };
         let shown = truncate_middle(&text, limit, Some(&outfile.to_string_lossy()));
-        GapMetrics::from_env().record_output(OutputEvent {
+        let output_event = OutputEvent {
             byte_cap,
             char_truncated,
             judge_omitted,
             delivery: Delivery::Unknown,
-        });
+        };
+        GapMetrics::from_env().record_output(output_event);
+        if let Some(generation) = archive_generation {
+            archive_metrics.record(generation, output_event);
+        }
         let tail = if killed {
             #[cfg(target_os = "linux")]
             {

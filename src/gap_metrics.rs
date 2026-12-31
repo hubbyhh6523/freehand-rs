@@ -160,6 +160,66 @@ impl GapMetrics {
     }
 }
 
+/// Optional, separate pseudonymous stream. An ID names one creation attempt,
+/// not immutable bytes: other writers may modify the file at any time.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(transparent)]
+pub(crate) struct ArchiveGeneration([u8; 16]);
+
+impl ArchiveGeneration {
+    pub(crate) fn new() -> Option<Self> {
+        use ring::rand::SecureRandom;
+        let mut bytes = [0; 16];
+        ring::rand::SystemRandom::new().fill(&mut bytes).ok()?;
+        Some(Self(bytes))
+    }
+}
+
+#[derive(Serialize)]
+struct ArchiveGenerationEvent {
+    version: u8,
+    kind: &'static str,
+    generation: ArchiveGeneration,
+    output: OutputEvent,
+    /// This event does not establish a stable archive or a read observation.
+    immutable: Observation,
+}
+
+pub(crate) struct ArchiveMetrics {
+    path: Option<PathBuf>,
+}
+impl ArchiveMetrics {
+    pub(crate) fn from_env() -> Self {
+        let path = std::env::var_os("FREEHAND_GAP_ARCHIVE_FILE").map(PathBuf::from);
+        let legacy = std::env::var_os("FREEHAND_GAP_METRICS_FILE").map(PathBuf::from);
+        Self::from_paths(path, legacy)
+    }
+    fn from_paths(path: Option<PathBuf>, legacy: Option<PathBuf>) -> Self {
+        let path = path.filter(|p| p.is_absolute() && legacy.as_ref() != Some(p));
+        Self { path }
+    }
+    pub(crate) fn enabled(&self) -> bool {
+        self.path.is_some()
+    }
+    pub(crate) fn record(&self, generation: ArchiveGeneration, output: OutputEvent) {
+        let Some(path) = &self.path else { return };
+        let event = ArchiveGenerationEvent {
+            version: 1,
+            kind: "archive_generation",
+            generation,
+            output,
+            immutable: Observation::Unknown,
+        };
+        let Ok(mut line) = serde_json::to_vec(&event) else {
+            return;
+        };
+        line.push(b'\n');
+        if line.len() <= MAX_LINE_BYTES {
+            let _ = append(path, &line);
+        }
+    }
+}
+
 #[cfg(unix)]
 fn append(path: &Path, line: &[u8]) -> std::io::Result<()> {
     use std::ffi::CString;
