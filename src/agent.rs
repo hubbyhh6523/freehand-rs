@@ -15311,6 +15311,24 @@ wait"#;
     #[test]
     fn gap_alias_persisted_event_contains_no_argument_values() {
         use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "FREEHAND_GAP_ALIAS_PERSIST_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "agent::tests::gap_alias_persisted_event_contains_no_argument_values",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let metrics = gap_alias_metrics_env();
         let dir = metrics.path.with_extension("private");
         std::fs::create_dir(&dir).unwrap();
