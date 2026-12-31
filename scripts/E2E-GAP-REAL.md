@@ -1,0 +1,13 @@
+# Real agent / independent monitor end-to-end check
+
+Run on Linux with Python 3 and existing, compatible debug binaries:
+
+```sh
+python3 scripts/e2e_gap_real.py
+```
+
+Optional `FREEHAND_BIN` and `FREEHAND_REPORT_BIN` select existing binaries. This script never invokes Cargo. It creates an owner-only temporary directory and an isolated Freehand home, serves a deterministic OpenAI Chat Completions mock on loopback, and starts the real detached monitor. The real agent executes a bash call that starts its own detached loopback HTTP service, registers it with the monitor, passes the monitor's random instance ID to the service, confirms a real baseline, and then actually times out. It checks that the timed-out shell is gone and the service survives. The same agent creates a truncated output snapshot, reads two bounded pages, and submits a rejected oversized page request. The detached monitor performs actual health probes at 1, 10 and 60 seconds; the test waits for and validates the real report, as well as the archive report. Nothing sends a synthetic timeout or health observation.
+
+The test terminates only the monitor and service it started, checking their private command-line markers; its emergency shell cleanup checks the private Freehand home in `/proc`. Temporary data is deleted. The service and monitor intentionally remain alive until all samples are recorded. The report's coverage and completeness limitations apply: a 1.0 rate here describes only this recorded test event, not continuous health or production health.
+
+Observed during development: an earlier variant used a separate background `sleep` under the timed-out shell. In one real run that child survived as an orphan even though its parent timed out. It was identified by its test-specific environment and killed; the final check uses the shell's foreground sleep and does not claim to verify cleanup of every background descendant. This remains a potential cleanup issue for separate investigation; the Rust implementation was not changed.
