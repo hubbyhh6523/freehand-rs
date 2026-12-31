@@ -11000,7 +11000,7 @@ impl Agent {
             }
             Err(_) => {
                 ArchiveMetrics::from_env()
-                    .record_snapshot_read(id, crate::gap_metrics::SnapshotReadOutcome::Rejected);
+                    .record_snapshot_read(None, crate::gap_metrics::SnapshotReadOutcome::Rejected);
                 self.shared.set_tool_state(ToolState::Failed);
                 Ok("read_output_snapshot: snapshot unavailable or invalid range".to_string())
             }
@@ -15198,9 +15198,13 @@ wait"#;
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(events.len(), 7);
-        assert_ne!(events[0]["generation"], events[1]["generation"]);
-        assert!(events.iter().all(
+        let generations: Vec<_> = events
+            .iter()
+            .filter(|event| event["kind"] == "archive_generation")
+            .collect();
+        assert_eq!(generations.len(), 7);
+        assert_ne!(generations[0]["generation"], generations[1]["generation"]);
+        assert!(generations.iter().all(
             |event| event["immutable"] == "unknown" && event["output"]["delivery"] == "unknown"
         ));
         for secret in [
