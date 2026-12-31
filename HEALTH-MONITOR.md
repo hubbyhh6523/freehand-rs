@@ -42,10 +42,30 @@ persists the timeout as `unknown`, then acknowledges immediately.  The 1s, 10s,
 and 60s windows are scheduled in the detached monitor from the caller's actual
 trigger timestamp, not from receipt time.  A monitor restart forgets all
 in-memory registrations and bindings, so an old ID returns `unknown_instance`;
-missing delivery remains unknown in the existing `gap_delivery` report.
+missing samples on an already recorded timeout remain unknown in the health
+report. A timeout that never reaches the monitor has no receipt and is not
+individually counted: global completeness and overall coverage remain unknown.
 
 Errors are returned as `{"ok":false,"protocol":1,"error":"..."}` with exit
 status 2 from the CLI wrappers.  The monitor never reports an endpoint, probe
 body, log path, PID, or instance ID in health receipts.  This protocol is a
 local identity assertion, not cryptographic authentication of the health
 service; same-user local processes must still be trusted.
+
+## Automatic bash delivery and verification
+
+On Linux, set `FREEHAND_HEALTH_MONITOR_SOCKET` to the private monitor socket
+before starting the agent to opt in. The agent creates a per-bash-call token;
+registration and baseline must occur within that same bash call. Only explicitly
+registered loopback business services are probed. On timeout the agent makes a
+bounded asynchronous delivery attempt; it does not read an acknowledgement.
+A missing receipt therefore does not establish whether delivery was lost or
+whether a persisted timeout's response was lost. Per-event delivery status is
+not currently observable, and no overall health coverage can be inferred.
+
+The boundary baseline includes `agent -> gap_health_ipc` specifically for this
+opt-in per-call token and timeout delivery wiring; probing and durable health
+logging stay in the independent monitor. `scripts/E2E-GAP-REAL.md` documents
+the real agent/monitor verification; `python3 scripts/test_monitor_restart.py`
+checks persisted samples and unknown missing windows after monitor restart.
+These checks use built debug binaries.

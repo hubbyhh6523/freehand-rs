@@ -76,7 +76,7 @@
     ]
   },
   "edges": {
-    "count": 250,
+    "count": 251,
     "pairs": [
       [
         "acp",
@@ -137,6 +137,10 @@
       [
         "agent",
         "forget"
+      ],
+      [
+        "agent",
+        "gap_health_ipc"
       ],
       [
         "agent",
