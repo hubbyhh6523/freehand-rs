@@ -10565,7 +10565,14 @@ impl Agent {
             })
             .collect();
         let mut env = shellenv::filter_env(base_env, self.cfg.get("shell_environment_policy"));
-        env.retain(|(k, _)| k != "FREEHAND_SESSION");
+        // Never inherit a previous call's token, even when monitoring is off.
+        env.retain(|(k, _)| k != "FREEHAND_SESSION" && k != "FREEHAND_HEALTH_CALL_TOKEN");
+        #[cfg(target_os = "linux")]
+        let mut health_call = crate::gap_health_ipc::BashMonitorCall::from_env();
+        #[cfg(target_os = "linux")]
+        if let Some(call) = &health_call {
+            env.push(("FREEHAND_HEALTH_CALL_TOKEN".into(), call.token().into()));
+        }
         env.push((
             "FREEHAND_SESSION".into(),
             self.h.to_string_lossy().into_owned(),
@@ -10761,6 +10768,12 @@ impl Agent {
                 None => {
                     let now = Instant::now();
                     if now >= deadline && !killed {
+                        #[cfg(target_os = "linux")]
+                        if !cancel_killed && !self.shared.is_cancelled() {
+                            if let Some(call) = health_call.take() {
+                                call.on_timeout();
+                            }
+                        }
                         GapMetrics::from_env().record_timeout(TimeoutEvent {
                             platform: if cfg!(target_os = "linux") {
                                 TimeoutPlatform::Linux

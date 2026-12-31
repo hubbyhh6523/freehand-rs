@@ -511,6 +511,61 @@ async fn serve(_socket_path: PathBuf, _log_directory: PathBuf) -> io::Result<()>
     ))
 }
 
+/// Per-bash opt-in. Only the operator-provided monitor socket enables it;
+/// creating a call never registers or probes anything.
+#[cfg(target_os = "linux")]
+pub(crate) struct BashMonitorCall {
+    socket: PathBuf,
+    token: String,
+}
+
+#[cfg(target_os = "linux")]
+impl BashMonitorCall {
+    pub(crate) fn from_socket(socket: PathBuf) -> Option<Self> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        use std::os::unix::ffi::OsStrExt;
+        if !socket.is_absolute() || socket.as_os_str().as_bytes().len() > 100 {
+            return None;
+        }
+        let mut bytes = [0u8; 16];
+        SystemRandom::new().fill(&mut bytes).ok()?;
+        let token = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        Some(Self { socket, token })
+    }
+
+    pub(crate) fn from_env() -> Option<Self> {
+        Self::from_socket(PathBuf::from(std::env::var_os(
+            "FREEHAND_HEALTH_MONITOR_SOCKET",
+        )?))
+    }
+
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Capture the timeout before scheduling any IO. The detached task has a
+    /// bounded lifetime and cannot delay process cleanup or tool completion.
+    pub(crate) fn on_timeout(self) {
+        let Some(triggered_at_boot_nanos) = boot_nanos_now() else {
+            return;
+        };
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let _ = tokio::time::timeout(Duration::from_secs(1), async move {
+                let mut stream = tokio::net::UnixStream::connect(self.socket).await?;
+                let mut bytes = serde_json::to_vec(&Request::Timeout {
+                    call_token: self.token,
+                    triggered_at_boot_nanos,
+                })
+                .map_err(io::Error::other)?;
+                bytes.push(b'\n');
+                stream.write_all(&bytes).await
+            })
+            .await;
+        });
+    }
+}
+
 fn usage() {
     eprintln!(
         "usage: freehand health-monitor <start|register|baseline|observe> ...\n\n\
