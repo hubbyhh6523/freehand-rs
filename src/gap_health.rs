@@ -260,7 +260,7 @@ impl Monitor {
         let registered_target = self
             .instances
             .get(&instance)
-            .map_or(false, |i| i.session == session);
+            .is_some_and(|i| i.session == session);
         self.events.insert(
             event,
             Event {

@@ -213,9 +213,11 @@ impl Assessment {
 }
 
 fn assess(c: Candidate, events: &[Event], stream: Integrity) -> Assessment {
-    let mut a = Assessment::default();
-    a.incomplete = stream != Integrity::Complete || c.window != Integrity::Complete;
-    a.uncovered = c.coverage != Coverage::ControlledComplete;
+    let mut a = Assessment {
+        incomplete: stream != Integrity::Complete || c.window != Integrity::Complete,
+        uncovered: c.coverage != Coverage::ControlledComplete,
+        ..Assessment::default()
+    };
     if c.generation.archive != c.archive {
         a.ambiguous = true;
     }
