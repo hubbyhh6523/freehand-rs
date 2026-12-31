@@ -162,7 +162,7 @@ impl GapMetrics {
 
 /// Optional, separate pseudonymous stream. An ID names one creation attempt,
 /// not immutable bytes: other writers may modify the file at any time.
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(transparent)]
 pub(crate) struct ArchiveGeneration([u8; 16]);
 
@@ -183,6 +183,66 @@ struct ArchiveGenerationEvent {
     output: OutputEvent,
     /// This event does not establish a stable archive or a read observation.
     immutable: Observation,
+}
+
+/// Aggregate the separate archive stream without exposing pseudonymous IDs.
+/// Counts are recorded lines, not unique files or evidence of a reread.
+pub(crate) fn archive_report_json(jsonl: &str) -> serde_json::Value {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct EventV1 {
+        version: u8,
+        kind: String,
+        generation: ArchiveGeneration,
+        output: OutputEvent,
+        immutable: Observation,
+    }
+    let mut end = jsonl.len().min(MAX_REPORT_BYTES);
+    while !jsonl.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = end < jsonl.len();
+    let mut observed = 0u64;
+    let mut corrupt = 0u64;
+    let mut bytes = 0u64;
+    let mut chars = 0u64;
+    let mut judge = 0u64;
+    let mut delivery_unknown = 0u64;
+    for line in jsonl[..end].split_inclusive('\n') {
+        if !line.ends_with('\n') || line.len() > MAX_LINE_BYTES {
+            corrupt += 1;
+            continue;
+        }
+        match serde_json::from_str::<EventV1>(line) {
+            Ok(event)
+                if event.version == 1
+                    && event.kind == "archive_generation"
+                    && event.immutable == Observation::Unknown
+                    && event.output.delivery == Delivery::Unknown =>
+            {
+                let _ = event.generation;
+                observed += 1;
+                bytes += u64::from(event.output.byte_cap == Observation::Yes);
+                chars += u64::from(event.output.char_truncated == Observation::Yes);
+                judge += u64::from(event.output.judge_omitted == Observation::Yes);
+                delivery_unknown += 1;
+            }
+            _ => corrupt += 1,
+        }
+    }
+    serde_json::json!({
+        "scope": "recorded_archive_generation_events_only",
+        "observed_events": observed,
+        "byte_cap_yes": bytes,
+        "char_truncated_yes": chars,
+        "judge_omitted_yes": judge,
+        "delivery_unknown": delivery_unknown,
+        "corrupt_lines": corrupt,
+        "input_truncated": truncated,
+        "global_completeness_unknown": true,
+        "production_reread_rate": null,
+        "service_health_rate": null,
+    })
 }
 
 pub(crate) struct ArchiveMetrics {

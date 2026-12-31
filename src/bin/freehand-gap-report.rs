@@ -10,17 +10,23 @@ use std::io::{self, Read};
 const MAX_INPUT: u64 = 1024 * 1024 + 4;
 
 fn main() {
-    if std::env::args_os().len() != 1 {
-        eprintln!("Usage: freehand-gap-report < events.jsonl");
-        std::process::exit(2);
-    }
-    if let Err(error) = run() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let archive = match args.as_slice() {
+        [] => false,
+        [mode] if mode == "--archive" => true,
+        _ => {
+            eprintln!("Usage: freehand-gap-report < events.jsonl");
+            eprintln!("       freehand-gap-report --archive < archive-events.jsonl");
+            std::process::exit(2);
+        }
+    };
+    if let Err(error) = run(archive) {
         eprintln!("Cannot read gap observations: {error}");
         std::process::exit(1);
     }
 }
 
-fn run() -> io::Result<()> {
+fn run(archive: bool) -> io::Result<()> {
     let mut bytes = Vec::new();
     io::stdin().lock().take(MAX_INPUT).read_to_end(&mut bytes)?;
     // An incomplete UTF-8 sequence at the input limit is truncated, not an
@@ -32,13 +38,17 @@ fn run() -> io::Result<()> {
         }
         Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
     };
-    let output = serde_json::json!({
+    let output = if archive {
+        gap_metrics::archive_report_json(text)
+    } else {
+        serde_json::json!({
         "schema": "freehand-gap-report-v1",
         "scope": "recorded_local_events_only",
         "production_reread_rate": null,
         "service_health_rate": null,
         "report": gap_metrics::report_json(text),
-    });
+        })
+    };
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())
 }
