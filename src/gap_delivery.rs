@@ -124,6 +124,14 @@ pub(crate) fn report_json(input: &[u8]) -> Result<serde_json::Value, DeliveryErr
     let mut points = [(0usize, 0usize, 0usize, 0usize); 3]; // healthy, failed, unknown, censored
     let mut joint = (0usize, 0usize, 0usize);
     for slots in events.values() {
+        if let Some(first) = slots.values().next() {
+            if slots
+                .values()
+                .any(|record| record.instance != first.instance)
+            {
+                return Err(DeliveryError::Conflict);
+            }
+        }
         let Some(timeout) = slots.get(&Slot::Timeout) else {
             continue;
         };

@@ -344,3 +344,20 @@ fn health_report_empty_or_conflicting_records_never_produce_success() {
     assert_eq!(run.status.code(), Some(1));
     assert!(run.stdout.is_empty());
 }
+
+#[test]
+fn health_report_rejects_cross_instance_event_instead_of_inflating_sample() {
+    let row =
+        |slot: &str, instance: u8, state: &str| {
+            json!({
+        "version":1,"event":vec![7;16],"instance":vec![instance;16],"slot":slot,"state":state
+    }).to_string() + "\n"
+        };
+    let input = row("registration", 1, "registered")
+        + &row("baseline", 1, "confirmed_healthy")
+        + &row("timeout", 1, "unknown")
+        + &row("at_one_second", 2, "confirmed_healthy");
+    let result = run(input.as_bytes(), &["--health"]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+}
