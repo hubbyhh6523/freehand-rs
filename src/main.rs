@@ -39,6 +39,8 @@ mod forget;
 #[allow(dead_code)]
 mod gap_metrics;
 #[allow(dead_code)]
+mod gap_reread;
+#[allow(dead_code)]
 mod gitflow;
 #[allow(dead_code)]
 mod handoff;
