@@ -193,11 +193,14 @@ pub(crate) fn accept(directory: &Path, record: Record) -> Result<Receipt, Delive
             .map_err(DeliveryError::Unknown)?;
         let seen = parse_log(&input)?;
         if let Some(existing) = seen.get(&(record.event, record.slot)) {
-            return if *existing == record {
-                Ok(Receipt::AlreadyPresent)
-            } else {
-                Err(DeliveryError::Conflict)
-            };
+            if *existing != record {
+                return Err(DeliveryError::Conflict);
+            }
+            // A previous write may have succeeded before its sync failed or the
+            // caller crashed. Re-sync before confirming a retry as durable.
+            file.sync_all().map_err(DeliveryError::Unknown)?;
+            dir.sync_all().map_err(DeliveryError::Unknown)?;
+            return Ok(Receipt::AlreadyPresent);
         }
         let mut line = serde_json::to_vec(&record).map_err(|_| DeliveryError::Corrupt)?;
         line.push(b'\n');
