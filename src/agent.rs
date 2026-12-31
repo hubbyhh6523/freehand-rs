@@ -1600,14 +1600,42 @@ fn read_bash_output_capped(outfile: &Path) -> Vec<u8> {
     read_bash_output_capped_observed(outfile).0
 }
 
+#[cfg(test)]
 fn read_bash_output_capped_observed(outfile: &Path) -> (Vec<u8>, Observation) {
+    let (data, capped, _) = read_bash_output_capped_with_identity(outfile, None);
+    (data, capped)
+}
+
+fn read_bash_output_capped_with_identity(
+    outfile: &Path,
+    expected: Option<&std::fs::Metadata>,
+) -> (Vec<u8>, Observation, bool) {
     use std::io::{Read, Seek, SeekFrom};
     const LIMIT: u64 = 4_000_000;
     const HALF: u64 = LIMIT / 2;
     let Ok(mut file) = std::fs::File::open(outfile) else {
-        return (Vec::new(), Observation::Unknown);
+        return (Vec::new(), Observation::Unknown, false);
     };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let metadata = file.metadata().ok();
+    #[cfg(unix)]
+    let same_file = {
+        use std::os::unix::fs::MetadataExt;
+        match (expected, metadata.as_ref()) {
+            (Some(before), Some(after)) => {
+                before.is_file()
+                    && after.is_file()
+                    && before.dev() == after.dev()
+                    && before.ino() == after.ino()
+            }
+            _ => false,
+        }
+    };
+    #[cfg(not(unix))]
+    let same_file = {
+        let _ = expected;
+        false
+    };
+    let len = metadata.map(|m| m.len()).unwrap_or(0);
     if len <= LIMIT {
         let mut all = Vec::new();
         let read_ok = file.read_to_end(&mut all).is_ok();
@@ -1618,7 +1646,7 @@ fn read_bash_output_capped_observed(outfile: &Path) -> (Vec<u8>, Observation) {
         } else {
             Observation::Unknown
         };
-        return (cap_bash_output(all, outfile), capped);
+        return (cap_bash_output(all, outfile), capped, same_file && read_ok);
     }
     let mut raw = vec![0u8; HALF as usize];
     if file.read_exact(&mut raw).is_err() {
@@ -1629,9 +1657,9 @@ fn read_bash_output_capped_observed(outfile: &Path) -> (Vec<u8>, Observation) {
                 } else {
                     Observation::No
                 };
-                (cap_bash_output(all, outfile), capped)
+                (cap_bash_output(all, outfile), capped, false)
             }
-            Err(_) => (Vec::new(), Observation::Unknown),
+            Err(_) => (Vec::new(), Observation::Unknown, false),
         };
     }
     raw.extend_from_slice(
@@ -1643,13 +1671,13 @@ fn read_bash_output_capped_observed(outfile: &Path) -> (Vec<u8>, Observation) {
         .as_bytes(),
     );
     if file.seek(SeekFrom::Start(len - HALF)).is_err() {
-        return (raw, Observation::Yes);
+        return (raw, Observation::Yes, false);
     }
     let mut tail = vec![0u8; HALF as usize];
     if file.read_exact(&mut tail).is_ok() {
         raw.extend_from_slice(&tail);
     }
-    (raw, Observation::Yes)
+    (raw, Observation::Yes, false)
 }
 
 fn cap_bash_output(all: Vec<u8>, outfile: &Path) -> Vec<u8> {
@@ -10840,6 +10868,9 @@ impl Agent {
             timeout_cleanup_issues
                 .record_once("procfs visibility throughout cleanup cannot be confirmed");
         }
+        // The output path may later be replaced. Retain the metadata from the
+        // file actually passed to the child; do not infer source stability.
+        let archive_identity = file.metadata().ok();
         drop(file);
         self.check_cancel()?; // cancel() killed it: the turn ends, output is not shown
         self.shared.set_tool_state(if killed {
@@ -10851,7 +10882,8 @@ impl Agent {
         if let Some(hook) = self.post_bash_hook.as_mut() {
             hook(&cmd, rc, dur);
         }
-        let (raw, byte_cap) = read_bash_output_capped_observed(&outfile);
+        let (raw, byte_cap, same_archive) =
+            read_bash_output_capped_with_identity(&outfile, archive_identity.as_ref());
         let full_text = String::from_utf8_lossy(&raw).into_owned();
         let prefix = format!("$ {cmd}\n");
         let text = full_text
@@ -10924,6 +10956,7 @@ impl Agent {
             || char_truncated == Observation::Yes
             || judge_omitted == Observation::Yes)
             && byte_cap == Observation::No
+            && same_archive
         {
             if let Ok(id) = self.output_snapshots.insert(raw) {
                 shown.push_str(&format!(
