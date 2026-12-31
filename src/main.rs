@@ -43,6 +43,8 @@ mod gap_health;
 #[allow(dead_code)]
 mod gap_metrics;
 #[allow(dead_code)]
+mod gap_probe;
+#[allow(dead_code)]
 mod gap_reread;
 #[allow(dead_code)]
 mod gap_snapshot;
