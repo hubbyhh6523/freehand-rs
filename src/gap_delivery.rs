@@ -260,6 +260,47 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
+    fn lock_contention_partial_tail_and_unsafe_files_are_not_acknowledged() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!(
+            "freehand-gap-delivery-boundaries-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(accept(&dir, record()).unwrap(), Receipt::Written);
+        let path = dir.join("health-events.jsonl");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        crate::osutil::lock_file(&file, true, false).unwrap();
+        assert!(matches!(accept(&dir, record()), Err(DeliveryError::Busy)));
+        crate::osutil::unlock_file(&file);
+        drop(file);
+        use std::io::Write as _;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"{partial")
+            .unwrap();
+        assert!(matches!(
+            accept(&dir, record()),
+            Err(DeliveryError::Corrupt)
+        ));
+        std::fs::remove_file(&path).unwrap();
+        let target = dir.join("target");
+        std::fs::write(&target, b"untouched").unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(accept(&dir, record()).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn durable_receipt_is_idempotent_and_rejects_conflicts() {
         use std::os::unix::fs::PermissionsExt;
         let dir =
