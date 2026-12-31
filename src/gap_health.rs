@@ -11,7 +11,7 @@
 //! Three healthy point samples are not evidence of continuous health.
 //!
 //! Times are caller-supplied monotonic milliseconds in one monitor epoch.
-//! A sample must be submitted at its exact logical deadline; late submissions
+//! A sample must be submitted in its approved ±20% window; late submissions
 //! are unknown, not retroactive evidence. Report pending/missing windows and
 //! explicit interruptions rather than extrapolating observations. A real
 //! collector would need approved delivery, clocks, identity, probe and restart
@@ -308,8 +308,8 @@ impl Monitor {
         self.now = now;
         Ok(())
     }
-    /// Accept a verified point observation only at its exact deadline. A first
-    /// late submission marks the window unknown; no later submission can fix it.
+    /// Accept a point observation within ±20% of its target. A first late
+    /// submission marks the window unknown; no later submission can fix it.
     pub fn observe(
         &mut self,
         event: EventToken,
@@ -323,15 +323,17 @@ impl Monitor {
         if t.exclusion.is_some() {
             return Err(Error::IneligibleEvent);
         }
-        let deadline = t.at + point.offset();
-        if now < deadline {
+        let offset = point.offset();
+        let window_start = t.at + offset - offset / 5;
+        let window_end = t.at + offset + offset / 5;
+        if now < window_start {
             return Err(Error::TooEarly);
         }
         let slot = &mut t.points[point.index()];
         if slot.is_some() {
             return Err(Error::AlreadyObserved);
         }
-        let outcome = if now > deadline {
+        let outcome = if now > window_end {
             Outcome::Indeterminate(Indeterminate::Unknown(UnknownReason::Late))
         } else {
             match evidence {
@@ -436,7 +438,7 @@ impl Monitor {
     fn censor_windows(t: &mut Timeout, now: u64, reason: CensorReason) {
         for point in Point::ALL {
             let slot = &mut t.points[point.index()];
-            if slot.is_none() && now <= t.at + point.offset() {
+            if slot.is_none() && now <= t.at + point.offset() + point.offset() / 5 {
                 *slot = Some(Outcome::Indeterminate(Indeterminate::Censored(reason)));
             }
         }
@@ -444,7 +446,7 @@ impl Monitor {
     fn outcome(&self, t: &Timeout, point: Point) -> Outcome {
         t.points[point.index()].unwrap_or_else(|| {
             Outcome::Indeterminate(Indeterminate::Unknown(
-                if self.now > t.at + point.offset() {
+                if self.now > t.at + point.offset() + point.offset() / 5 {
                     UnknownReason::MissingWindow
                 } else {
                     UnknownReason::Pending
@@ -705,7 +707,7 @@ mod tests {
         assert_eq!(report.points[0].health_rate(), None);
         assert_eq!(report.points[0].coverage(), None);
         assert_eq!(
-            m.observe(e(1), Point::OneSecond, 1004, healthy()),
+            m.observe(e(1), Point::OneSecond, 804, healthy()),
             Err(Error::IneligibleEvent)
         );
         assert_eq!(
@@ -823,6 +825,31 @@ mod tests {
         assert_eq!((r.joint.denominator(), r.joint.unknown), (0, 1));
     }
     #[test]
+    fn point_window_is_inclusive_and_outside_is_unknown() {
+        for (point, early, start, end, late) in [
+            (Point::OneSecond, 804, 805, 1205, 1206),
+            (Point::TenSeconds, 8004, 8005, 12005, 12006),
+            (Point::SixtySeconds, 48004, 48005, 72005, 72006),
+        ] {
+            for (at, expected) in [
+                (start, Outcome::Healthy),
+                (end, Outcome::Healthy),
+                (late, u(UnknownReason::Late)),
+            ] {
+                let mut m = setup();
+                m.register_event(e(1), s(1), i(1), 4).unwrap();
+                m.timeout(e(1), 5, Delivery::Confirmed).unwrap();
+                assert_eq!(
+                    m.observe(e(1), point, early, healthy()),
+                    Err(Error::TooEarly)
+                );
+                m.observe(e(1), point, at, healthy()).unwrap();
+                assert_eq!(m.point_outcome(e(1), point), Some(expected));
+            }
+        }
+    }
+
+    #[test]
     fn unknown_censor_late_missing_and_restart_are_not_failure() {
         let mut m = setup();
         m.register_event(e(1), s(1), i(1), 4).unwrap();
@@ -832,7 +859,7 @@ mod tests {
         m.timeout(e(2), 5, Delivery::Confirmed).unwrap();
         m.timeout(e(3), 5, Delivery::Confirmed).unwrap();
         assert_eq!(
-            m.observe(e(1), Point::OneSecond, 1004, healthy()),
+            m.observe(e(1), Point::OneSecond, 804, healthy()),
             Err(Error::TooEarly)
         );
         m.observe(
@@ -853,9 +880,9 @@ mod tests {
             m.point_outcome(e(3), Point::SixtySeconds),
             Some(c(CensorReason::MonitorRestart))
         );
-        m.observe(e(1), Point::TenSeconds, 10006, healthy())
+        m.observe(e(1), Point::TenSeconds, 12006, healthy())
             .unwrap();
-        m.advance(60006).unwrap();
+        m.advance(72006).unwrap();
         assert_eq!(
             m.point_outcome(e(1), Point::OneSecond),
             Some(u(UnknownReason::ProbeFailure))
@@ -1063,7 +1090,7 @@ mod tests {
         assert_eq!(m.advance(1007), Err(Error::EpochClosed));
         assert_eq!(
             m.point_outcome(e(3), Point::OneSecond),
-            Some(u(UnknownReason::MissingWindow))
+            Some(c(CensorReason::MonitorRestart))
         );
         assert_eq!(
             m.point_outcome(e(3), Point::TenSeconds),
