@@ -132,3 +132,78 @@ impl BoundCall {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn matching_baseline_is_recorded_before_a_bound_call() {
+        let dir =
+            std::env::temp_dir().join(format!("freehand-monitor-baseline-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let service = RegisteredService::register(
+            format!("http://{}/health", listener.local_addr().unwrap()),
+            dir.clone(),
+        )
+        .unwrap();
+        let id = service.instance_id().to_owned();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_copy = Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let n = stream.read(&mut request).await.unwrap();
+            seen_copy.lock().unwrap().extend_from_slice(&request[..n]);
+            let body = format!("{{\"instance_id\":\"{id}\"}}");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let _bound = service.baseline().await.unwrap();
+        server.await.unwrap();
+        assert!(seen.lock().unwrap().starts_with(b"GET /health HTTP/1.1"));
+        let text = std::fs::read_to_string(dir.join("health-events.jsonl")).unwrap();
+        let rows: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["slot"], "registration");
+        assert_eq!(rows[1]["slot"], "baseline");
+        assert_eq!(rows[1]["state"], "confirmed_healthy");
+        assert!(!text.contains("/health"));
+        assert!(!text.contains(service.instance_id()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unavailable_baseline_is_never_eligible() {
+        let dir =
+            std::env::temp_dir().join(format!("freehand-monitor-unknown-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let service =
+            RegisteredService::register("http://example.com:80/health".to_string(), dir.clone())
+                .unwrap();
+        assert!(matches!(
+            service.baseline().await,
+            Err(MonitorError::NoBaseline)
+        ));
+        let text = std::fs::read_to_string(dir.join("health-events.jsonl")).unwrap();
+        assert!(text.contains("\"state\":\"unknown\""));
+        assert!(!text.contains("example.com"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
