@@ -15041,6 +15041,7 @@ wait"#;
             let dir = temp_dir("gap-output-isolated");
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
             let path = dir.join("events.jsonl");
+            let archive_path = dir.join("archives.jsonl");
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -15049,6 +15050,7 @@ wait"#;
                 ])
                 .env(CHILD, "1")
                 .env("FREEHAND_GAP_METRICS_FILE", &path)
+                .env("FREEHAND_GAP_ARCHIVE_FILE", &archive_path)
                 .output()
                 .unwrap();
             assert!(
@@ -15067,6 +15069,8 @@ wait"#;
             agent.start().unwrap();
             let empty = agent.tool_bash(&obj(json!({"command":"true"})), 1).await.unwrap();
             assert!(empty.starts_with("[exit 0"), "{empty}");
+            let again = agent.tool_bash(&obj(json!({"command":"true"})), 1).await.unwrap();
+            assert!(again.starts_with("[exit 0"), "{again}");
             let command = "head -c 4000001 /dev/zero | tr '\\000' x";
             let output = agent.tool_bash(&obj(json!({"command":command})), 2).await.unwrap();
             assert!(output.contains("omitted"), "{output}");
@@ -15102,14 +15106,34 @@ wait"#;
         }
         let report = crate::gap_metrics::report(&text);
         assert_eq!(report.corrupt_lines, 0);
-        assert_eq!(report.output.total, 6);
+        assert_eq!(report.output.total, 7);
         assert_eq!(report.output.byte_cap.yes, 1);
         assert_eq!(report.output.char_truncated.yes, 1);
         assert_eq!(report.output.truncated_total, 1);
         assert_eq!(report.output.judge_omitted.yes, 1);
-        assert_eq!(report.output.delivery_unknown, 6);
+        assert_eq!(report.output.delivery_unknown, 7);
         assert_eq!(report.timeouts.triggered, 1);
         assert_eq!(report.timeouts.cleanup_unknown, 1);
+        let archive_path = PathBuf::from(std::env::var_os("FREEHAND_GAP_ARCHIVE_FILE").unwrap());
+        let archive_text = std::fs::read_to_string(&archive_path).unwrap();
+        let events: Vec<Value> = archive_text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 7);
+        assert_ne!(events[0]["generation"], events[1]["generation"]);
+        assert!(events.iter().all(
+            |event| event["immutable"] == "unknown" && event["output"]["delivery"] == "unknown"
+        ));
+        for secret in [
+            "head -c",
+            "sleep 3",
+            "Progress",
+            "4000001",
+            archive_path.to_str().unwrap(),
+        ] {
+            assert!(!archive_text.contains(secret));
+        }
     }
 
     struct GapAliasMetricsEnv {

@@ -195,7 +195,11 @@ impl ArchiveMetrics {
         Self::from_paths(path, legacy)
     }
     fn from_paths(path: Option<PathBuf>, legacy: Option<PathBuf>) -> Self {
-        let path = path.filter(|p| p.is_absolute() && legacy.as_ref() != Some(p));
+        // Separate basenames are required. This also rejects aliases such as
+        // /a/events and /a/./events; append rejects hard links and symlinks.
+        let path = path.filter(|p| {
+            p.is_absolute() && legacy.as_ref().and_then(|l| l.file_name()) != p.file_name()
+        });
         Self { path }
     }
     pub(crate) fn enabled(&self) -> bool {
@@ -747,6 +751,35 @@ mod tests {
             delivery,
         }
     }
+    #[cfg(unix)]
+    #[test]
+    fn archive_events_are_separate_random_and_content_free() {
+        let t = TempDir::new();
+        let old = t.file();
+        assert!(!ArchiveMetrics::from_paths(Some(old.clone()), Some(old.clone())).enabled());
+        let alias = t.0.join(".").join("metrics");
+        assert!(!ArchiveMetrics::from_paths(Some(alias), Some(old)).enabled());
+        assert!(!ArchiveMetrics::from_paths(Some(PathBuf::from("relative")), None).enabled());
+        let path = t.0.join("archives");
+        let m = ArchiveMetrics::from_paths(Some(path.clone()), None);
+        let first = ArchiveGeneration::new().unwrap();
+        let second = ArchiveGeneration::new().unwrap();
+        let event = output(Observation::Yes, Observation::No, Delivery::Unknown);
+        m.record(first, event);
+        m.record(second, event);
+        let text = fs::read_to_string(path).unwrap();
+        let events: Vec<serde_json::Value> = text
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert_ne!(events[0]["generation"], events[1]["generation"]);
+        assert_eq!(events[0]["generation"].as_array().unwrap().len(), 16);
+        assert_eq!(events[0]["immutable"], "unknown");
+        assert_eq!(events[0]["output"]["delivery"], "unknown");
+        assert!(!text.contains(t.0.to_str().unwrap()));
+    }
+
     #[test]
     fn disabled_and_relative_paths_do_nothing() {
         GapMetrics::from_path(None).record_alias(alias(AliasOutcome::Equal));
