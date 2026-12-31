@@ -14936,7 +14936,7 @@ wait"#;
         use crate::gap_reread::{
             self, Candidate, Coverage, Delivery, Event, Fact, Integrity, Read, ReadOutcome, Tokens,
         };
-        use std::io::{Cursor, Read as IoRead};
+        use std::io::Read as IoRead;
 
         let (h, _) = session(
             "gap-reread-controlled",
@@ -14957,8 +14957,8 @@ wait"#;
         assert!(archive.starts_with(format!("$ {command}\nprivate-output-").as_bytes()));
         assert!(archive.ends_with(&[b'x'; 300]));
 
-        // The replay owns an immutable snapshot; no uncontrolled reader is run.
-        // Sent is an explicit simulated premise, not a claim about real delivery.
+        // This sealed test has no other writer or uncontrolled reader. The
+        // simulated send is not a claim about a real model request.
         let mut tokens = Tokens;
         let session = tokens.session();
         let archive_id = tokens.archive();
@@ -14976,7 +14976,7 @@ wait"#;
             window: Integrity::Complete,
             coverage: Coverage::ControlledComplete,
         };
-        let mut reader = Cursor::new(archive.as_slice());
+        let mut reader = std::fs::File::open(agent.out_path(1)).unwrap();
         let mut contents = Vec::new();
         reader.read_to_end(&mut contents).unwrap();
         assert_eq!(contents, archive);
