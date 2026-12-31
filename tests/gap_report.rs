@@ -227,3 +227,30 @@ fn extra_arguments_are_rejected() {
         String::from_utf8_lossy(&run.stderr).contains("Usage: freehand-gap-report < events.jsonl")
     );
 }
+
+#[test]
+fn archive_report_counts_only_valid_events_without_leaking_tokens() {
+    let token = "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]";
+    let valid = format!(
+        r#"{{"version":1,"kind":"archive_generation","generation":{token},"output":{{"byte_cap":"yes","char_truncated":"yes","judge_omitted":"no","delivery":"unknown"}},"immutable":"unknown"}}"#
+    );
+    let bad = valid.replace("archive_generation", "health");
+    let invalid_delivery = valid.replace("\"delivery\":\"unknown\"", "\"delivery\":\"sent\"");
+    let input = format!("{valid}\n{valid}\n{bad}\n{invalid_delivery}\n{{broken");
+    let run = run(input.as_bytes(), &["--archive"]);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let value: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(value["observed_events"], 2);
+    assert_eq!(value["byte_cap_yes"], 2);
+    assert_eq!(value["char_truncated_yes"], 2);
+    assert_eq!(value["delivery_unknown"], 2);
+    assert_eq!(value["corrupt_lines"], 3);
+    assert_eq!(value["global_completeness_unknown"], true);
+    assert!(value["production_reread_rate"].is_null());
+    assert!(value["service_health_rate"].is_null());
+    assert_does_not_leak(&run, token);
+}

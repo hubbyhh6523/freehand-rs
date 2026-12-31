@@ -24,8 +24,10 @@ records and should be handled as sensitive metadata; they are not derived from
 paths, commands, output, PIDs or timestamps. A token denotes a creation
 attempt, not stable file contents, a successfully delivered result or a
 verified read. External writers, background processes, cancellation, lost
-records and restarts make identity or coverage unknown. This stream is not
-accepted by the original report and has no production reread-rate report.
+records and restarts make identity or coverage unknown. Use `freehand-gap-report --archive < /absolute/path/to/archive-events.jsonl`
+to count observed event lines without exposing tokens. Repeated lines are not
+deduplicated and counts are not distinct files. This stream has no production
+reread-rate report.
 
 Both files have a 1 MiB cap and may silently lose events due to contention,
 unsafe paths, I/O failure, process termination or the cap. No collector here can
