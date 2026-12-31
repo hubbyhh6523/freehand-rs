@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/check_boundaries.py --update",
-  "head_at_generation": "f04d699",
+  "head_at_generation": "working-tree: independent health monitor IPC",
   "modules": {
-    "count": 67,
+    "count": 68,
     "names": [
       "acp",
       "acp_mcp",
@@ -24,6 +24,7 @@
       "forget",
       "gap_delivery",
       "gap_health",
+      "gap_health_ipc",
       "gap_metrics",
       "gap_monitor",
       "gap_probe",
@@ -75,7 +76,7 @@
     ]
   },
   "edges": {
-    "count": 248,
+    "count": 250,
     "pairs": [
       [
         "acp",
@@ -452,6 +453,14 @@
       [
         "gap_delivery",
         "osutil"
+      ],
+      [
+        "gap_health_ipc",
+        "gap_monitor"
+      ],
+      [
+        "gap_health_ipc",
+        "gap_probe"
       ],
       [
         "gap_monitor",
@@ -1104,7 +1113,7 @@
   "pub": {
     "item_count": 1765,
     "field_count": 574,
-    "crate_count": 291,
+    "crate_count": 297,
     "by_file": {
       "acp.rs": {
         "item": 13,
@@ -1181,6 +1190,10 @@
       "gap_health.rs": {
         "item": 37,
         "field": 16
+      },
+      "gap_health_ipc.rs": {
+        "item": 0,
+        "field": 0
       },
       "gap_metrics.rs": {
         "item": 0,

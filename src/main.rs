@@ -41,6 +41,8 @@ mod gap_delivery;
 #[allow(dead_code)]
 mod gap_health;
 #[allow(dead_code)]
+mod gap_health_ipc;
+#[allow(dead_code)]
 mod gap_metrics;
 #[allow(dead_code)]
 mod gap_monitor;
@@ -138,5 +140,10 @@ mod wsclient;
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    std::process::exit(cli::main(argv));
+    let code = match argv.first().map(String::as_str) {
+        Some("__health_monitor__") => gap_health_ipc::hidden(&argv[1..]),
+        Some("health-monitor") => gap_health_ipc::cli(&argv[1..]),
+        _ => cli::main(argv),
+    };
+    std::process::exit(code);
 }

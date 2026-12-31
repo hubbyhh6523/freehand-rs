@@ -56,6 +56,10 @@ fn valid_id(id: &str) -> bool {
 // Parse the authority before handing the URL to reqwest. In particular, URL
 // parsers may normalize abbreviated, octal, or integer IPv4 addresses, and
 // may erase an explicit default port; none of these forms is accepted here.
+pub(crate) fn endpoint_allowed(endpoint: &str) -> bool {
+    valid_endpoint(endpoint)
+}
+
 fn valid_endpoint(endpoint: &str) -> bool {
     if endpoint.len() > MAX_URL_LEN {
         return false;
