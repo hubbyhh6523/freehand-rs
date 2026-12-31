@@ -15109,6 +15109,116 @@ wait"#;
         assert_eq!(unknown.eligibility_unknown, 1);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn output_snapshot_tool_records_correlated_reads() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "FREEHAND_SNAPSHOT_TOOL_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = temp_dir("snapshot-tool-isolated");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "agent::tests::output_snapshot_tool_records_correlated_reads",
+                ])
+                .env(CHILD, "1")
+                .env("FREEHAND_GAP_ARCHIVE_FILE", dir.join("snapshots.jsonl"))
+                .env_remove("FREEHAND_GAP_METRICS_FILE")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        let archive_path = PathBuf::from(std::env::var_os("FREEHAND_GAP_ARCHIVE_FILE").unwrap());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (h, _) = session(
+                "snapshot-tool",
+                json!({"shell":"bash", "tool_output_max_chars":60}),
+            );
+            let mut agent = agent_at(&h);
+            agent.start().unwrap();
+            let command = "printf 'SNAPSHOT_PRIVATE_MARKER'; head -c 200 /dev/zero | tr '\\000' x";
+            let displayed = agent
+                .tool_bash(&obj(json!({"command":command})), 1)
+                .await
+                .unwrap();
+            let id = displayed
+                .split("[Captured output snapshot: ")
+                .nth(1)
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap();
+            let first = agent
+                .tool_read_output_snapshot(&obj(
+                    json!({"snapshot_id":id,"offset":0,"max_bytes":32}),
+                ))
+                .unwrap();
+            let first: Value = serde_json::from_str(&first).unwrap();
+            let mut bytes = base64::engine::general_purpose::STANDARD
+                .decode(first["data_base64"].as_str().unwrap())
+                .unwrap();
+            let next = first["next_offset"].as_u64().unwrap();
+            let last = agent
+                .tool_read_output_snapshot(&obj(
+                    json!({"snapshot_id":id,"offset":next,"max_bytes":16384}),
+                ))
+                .unwrap();
+            let last: Value = serde_json::from_str(&last).unwrap();
+            bytes.extend(
+                base64::engine::general_purpose::STANDARD
+                    .decode(last["data_base64"].as_str().unwrap())
+                    .unwrap(),
+            );
+            assert_eq!(bytes, std::fs::read(agent.out_path(1)).unwrap());
+            assert_eq!(last["eof"], true);
+            let bad = agent
+                .tool_read_output_snapshot(&obj(
+                    json!({"snapshot_id":"PRIVATE_INVALID_ID","offset":0,"max_bytes":1}),
+                ))
+                .unwrap();
+            assert!(bad.contains("unavailable"));
+            assert!(agent
+                .tool_read_output_snapshot(&obj(
+                    json!({"snapshot_id":id,"offset":0,"max_bytes":1,"path":"/tmp/no"})
+                ))
+                .unwrap()
+                .contains("invalid range"));
+            let lines = std::fs::read_to_string(&archive_path).unwrap();
+            assert!(!lines.contains("PRIVATE_INVALID_ID"));
+            assert!(!lines.contains("SNAPSHOT_PRIVATE_MARKER"));
+            assert!(!lines.contains(command));
+            let events: Vec<Value> = lines
+                .lines()
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
+            let capture = events
+                .iter()
+                .find(|e| e["kind"] == "snapshot_capture")
+                .unwrap();
+            assert_eq!(capture["snapshot_id"], id);
+            assert_eq!(capture["output"]["char_truncated"], "yes");
+            let reads: Vec<_> = events
+                .iter()
+                .filter(|e| e["kind"] == "snapshot_read")
+                .collect();
+            assert_eq!(reads.len(), 4);
+            assert!(reads[..2]
+                .iter()
+                .all(|e| e["snapshot_id"] == id && e["outcome"] == "success"));
+            assert!(reads[2..]
+                .iter()
+                .all(|e| e["snapshot_id"].is_null() && e["outcome"] == "rejected"));
+        });
+    }
+
     // A child test process isolates the opt-in environment from unrelated tests.
     #[cfg(unix)]
     #[test]
