@@ -18158,6 +18158,27 @@ wait"#;
         assert_eq!(*seen.lock().unwrap(), vec![true, false, true, false]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_source_rejects_path_replacement() {
+        let dir = temp_dir("snapshot-replacement");
+        let path = dir.join("out");
+        std::fs::write(&path, b"original").unwrap();
+        let original = std::fs::File::open(&path).unwrap();
+        let identity = original.metadata().unwrap();
+        let (bytes, cap, same) = read_bash_output_capped_with_identity(&path, Some(&identity));
+        assert_eq!(bytes, b"original");
+        assert_eq!(cap, Observation::No);
+        assert!(same);
+        std::fs::rename(&path, dir.join("old")).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        let (bytes, cap, same) = read_bash_output_capped_with_identity(&path, Some(&identity));
+        assert_eq!(bytes, b"replacement");
+        assert_eq!(cap, Observation::No);
+        assert!(!same);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn read_bash_output_capped_matches_read_then_cap() {
         let dir = std::env::temp_dir().join(format!("freehand-cap-{}", std::process::id()));
