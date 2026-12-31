@@ -283,3 +283,64 @@ fn archive_report_counts_snapshot_events_without_exposing_ids() {
     assert_does_not_leak(&run, snapshot_id);
     assert_does_not_leak(&run, &event_id);
 }
+
+#[test]
+fn health_report_requires_registration_baseline_and_all_joint_points() {
+    fn row(event: u8, instance: u8, slot: &str, state: &str) -> String {
+        json!({"version":1,"event":vec![event;16],"instance":vec![instance;16],"slot":slot,"state":state}).to_string() + "\n"
+    }
+    let mut data = String::new();
+    for event in [1, 2, 3] {
+        data += &row(event, event, "registration", "registered");
+        data += &row(
+            event,
+            event,
+            "baseline",
+            if event == 3 {
+                "unknown"
+            } else {
+                "confirmed_healthy"
+            },
+        );
+        data += &row(event, event, "timeout", "unknown");
+    }
+    data += &row(1, 1, "at_one_second", "confirmed_healthy");
+    data += &row(1, 1, "at_ten_seconds", "confirmed_healthy");
+    data += &row(1, 1, "at_sixty_seconds", "confirmed_healthy");
+    data += &row(2, 2, "at_one_second", "confirmed_healthy");
+    data += &row(2, 2, "at_ten_seconds", "unknown");
+    data += &row(2, 2, "at_sixty_seconds", "censored");
+    data += &row(1, 1, "at_one_second", "confirmed_healthy"); // exact duplicate
+    let run = run(data.as_bytes(), &["--health"]);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let out: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(out["recorded_timeouts"], 3);
+    assert_eq!(out["excluded_missing_registration_or_baseline"], 1);
+    assert_eq!(out["eligible_instances"], 2);
+    assert_eq!(out["at_1s"]["healthy"], 2);
+    assert_eq!(out["at_1s"]["valid_denominator"], 2);
+    assert_eq!(out["at_10s"]["unknown"], 1);
+    assert_eq!(out["at_60s"]["censored"], 1);
+    assert_eq!(out["joint"]["valid_denominator"], 1);
+    assert_eq!(out["joint"]["health_rate"], 1.0);
+    assert_eq!(out["joint"]["unknown"], 1);
+    assert!(out["overall_coverage"].is_null());
+    assert!(!String::from_utf8_lossy(&run.stdout).contains("[1,1,1,1"));
+}
+
+#[test]
+fn health_report_empty_or_conflicting_records_never_produce_success() {
+    let empty = run(b"", &["--health"]);
+    let out: Value = serde_json::from_slice(&empty.stdout).unwrap();
+    assert!(out["at_1s"]["health_rate"].is_null());
+    assert!(out["joint"]["health_rate"].is_null());
+    let a = json!({"version":1,"event":vec![1;16],"instance":vec![2;16],"slot":"timeout","state":"unknown"}).to_string();
+    let b = json!({"version":1,"event":vec![1;16],"instance":vec![3;16],"slot":"timeout","state":"unknown"}).to_string();
+    let run = run(format!("{a}\n{b}\n").as_bytes(), &["--health"]);
+    assert_eq!(run.status.code(), Some(1));
+    assert!(run.stdout.is_empty());
+}
