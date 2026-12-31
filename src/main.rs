@@ -37,6 +37,8 @@ mod fold;
 #[allow(dead_code)]
 mod forget;
 #[allow(dead_code)]
+mod gap_delivery;
+#[allow(dead_code)]
 mod gap_health;
 #[allow(dead_code)]
 mod gap_metrics;
