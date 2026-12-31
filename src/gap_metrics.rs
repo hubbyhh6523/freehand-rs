@@ -232,6 +232,31 @@ pub(crate) fn archive_report_json(jsonl: &str) -> serde_json::Value {
         output: OutputEvent,
         immutable: Observation,
     }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CaptureV1 {
+        version: u8,
+        kind: String,
+        event_id: ArchiveGeneration,
+        snapshot_id: String,
+        output: OutputEvent,
+        source_stability: Observation,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ReadV1 {
+        version: u8,
+        kind: String,
+        event_id: ArchiveGeneration,
+        snapshot_id: Option<String>,
+        outcome: SnapshotReadOutcome,
+    }
+    fn valid_snapshot_id(id: &str) -> bool {
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
     let mut end = jsonl.len().min(MAX_REPORT_BYTES);
     while !jsonl.is_char_boundary(end) {
         end -= 1;
@@ -243,6 +268,9 @@ pub(crate) fn archive_report_json(jsonl: &str) -> serde_json::Value {
     let mut chars = 0u64;
     let mut judge = 0u64;
     let mut delivery_unknown = 0u64;
+    let mut snapshot_captures = 0u64;
+    let mut snapshot_read_success = 0u64;
+    let mut snapshot_read_rejected = 0u64;
     for line in jsonl[..end].split_inclusive('\n') {
         if !line.ends_with('\n') || line.len() > MAX_LINE_BYTES {
             corrupt += 1;
@@ -262,16 +290,49 @@ pub(crate) fn archive_report_json(jsonl: &str) -> serde_json::Value {
                 judge += u64::from(event.output.judge_omitted == Observation::Yes);
                 delivery_unknown += 1;
             }
-            _ => corrupt += 1,
+            _ => {
+                if let Ok(event) = serde_json::from_str::<CaptureV1>(line) {
+                    if event.version == 1
+                        && event.kind == "snapshot_capture"
+                        && valid_snapshot_id(&event.snapshot_id)
+                        && event.source_stability == Observation::Unknown
+                        && event.output.delivery == Delivery::Unknown
+                    {
+                        let _ = event.event_id;
+                        snapshot_captures += 1;
+                        continue;
+                    }
+                }
+                if let Ok(event) = serde_json::from_str::<ReadV1>(line) {
+                    let valid_id = event.snapshot_id.as_deref().is_some_and(valid_snapshot_id);
+                    if event.version == 1
+                        && event.kind == "snapshot_read"
+                        && ((event.outcome == SnapshotReadOutcome::Success && valid_id)
+                            || (event.outcome == SnapshotReadOutcome::Rejected
+                                && event.snapshot_id.is_none()))
+                    {
+                        let _ = event.event_id;
+                        match event.outcome {
+                            SnapshotReadOutcome::Success => snapshot_read_success += 1,
+                            SnapshotReadOutcome::Rejected => snapshot_read_rejected += 1,
+                        }
+                        continue;
+                    }
+                }
+                corrupt += 1;
+            }
         }
     }
     serde_json::json!({
-        "scope": "recorded_archive_generation_events_only",
+        "scope": "recorded_archive_and_snapshot_events_only",
         "observed_events": observed,
         "byte_cap_yes": bytes,
         "char_truncated_yes": chars,
         "judge_omitted_yes": judge,
         "delivery_unknown": delivery_unknown,
+        "snapshot_captures_observed": snapshot_captures,
+        "snapshot_read_successes_observed": snapshot_read_success,
+        "snapshot_read_rejections_observed": snapshot_read_rejected,
         "corrupt_lines": corrupt,
         "input_truncated": truncated,
         "global_completeness_unknown": true,
@@ -298,7 +359,7 @@ struct SnapshotReadEvent<'a> {
     snapshot_id: Option<&'a str>,
     outcome: SnapshotReadOutcome,
 }
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SnapshotReadOutcome {
     Success,
