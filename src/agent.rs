@@ -12739,6 +12739,42 @@ mod tests {
         dir
     }
 
+    fn archive_report(archive: &str) -> Value {
+        use std::io::Write;
+
+        let current = std::env::current_exe().unwrap();
+        let report = std::env::var_os("CARGO_BIN_EXE_freehand-gap-report")
+            .map(PathBuf::from)
+            .or_else(|| {
+                current.ancestors().find_map(|path| {
+                    (path.file_name().and_then(|name| name.to_str()) == Some("debug"))
+                        .then(|| path.join("freehand-gap-report"))
+                })
+            })
+            .expect("locate freehand-gap-report");
+        let mut child = std::process::Command::new(report)
+            .arg("--archive")
+            .env_clear()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(archive.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "gap report failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
     fn usage() -> Value {
         json!({"input_tokens": 1000, "output_tokens": 50,
                "input_tokens_details": {"cached_tokens": 900},
@@ -15166,6 +15202,20 @@ wait"#;
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
+            let archive_text = std::fs::read_to_string(dir.join("snapshots.jsonl")).unwrap();
+            let report = archive_report(&archive_text);
+            assert_eq!(report["snapshot_captures_observed"], 1);
+            assert_eq!(report["snapshot_read_successes_observed"], 2);
+            assert_eq!(report["snapshot_read_rejections_observed"], 2);
+            assert_eq!(report["corrupt_lines"], 0);
+            assert!(report["production_reread_rate"].is_null());
+            for secret in [
+                "PRIVATE_INVALID_ID",
+                "SNAPSHOT_PRIVATE_MARKER",
+                "printf 'SNAPSHOT_PRIVATE_MARKER'",
+            ] {
+                assert!(!report.to_string().contains(secret));
+            }
             std::fs::remove_dir_all(dir).unwrap();
             return;
         }
@@ -15280,6 +15330,16 @@ wait"#;
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
+            let archive_text = std::fs::read_to_string(&archive_path).unwrap();
+            let report = archive_report(&archive_text);
+            assert_eq!(report["observed_events"], 7);
+            assert_eq!(report["byte_cap_yes"], 1);
+            assert_eq!(report["char_truncated_yes"], 1);
+            assert_eq!(report["corrupt_lines"], 0);
+            assert!(report["production_reread_rate"].is_null());
+            for secret in ["head -c", "sleep 3", "Progress", "4000001"] {
+                assert!(!report.to_string().contains(secret));
+            }
             std::fs::remove_dir_all(dir).unwrap();
             return;
         }
