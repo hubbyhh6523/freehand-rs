@@ -48,6 +48,27 @@ pub(crate) struct Record {
     pub(crate) state: State,
 }
 
+impl Record {
+    fn valid(&self) -> bool {
+        if self.version != 1 {
+            return false;
+        }
+        match self.slot {
+            Slot::Registration => self.state == State::Registered,
+            Slot::Baseline => matches!(self.state, State::ConfirmedHealthy | State::Unknown),
+            Slot::Timeout => self.state == State::Unknown,
+            Slot::AtOneSecond | Slot::AtTenSeconds | Slot::AtSixtySeconds => matches!(
+                self.state,
+                State::ConfirmedHealthy
+                    | State::ConfirmedExit
+                    | State::ConfirmedReplacement
+                    | State::Unknown
+                    | State::Censored
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Receipt {
     Written,
@@ -76,7 +97,7 @@ fn parse_log(input: &[u8]) -> Result<BTreeMap<(Id, Slot), Record>, DeliveryError
             return Err(DeliveryError::Corrupt);
         }
         let record: Record = serde_json::from_slice(line).map_err(|_| DeliveryError::Corrupt)?;
-        if record.version != 1 {
+        if !record.valid() {
             return Err(DeliveryError::Corrupt);
         }
         let key = (record.event, record.slot);
@@ -101,7 +122,7 @@ pub(crate) fn accept(directory: &Path, record: Record) -> Result<Receipt, Delive
     use std::os::unix::fs::MetadataExt;
     use std::path::Component;
 
-    if record.version != 1 || !directory.is_absolute() {
+    if !record.valid() || !directory.is_absolute() {
         return Err(DeliveryError::Unsafe);
     }
     let mut parts = directory.components();
@@ -248,8 +269,17 @@ mod tests {
             parse_log(line.trim_end().as_bytes()),
             Err(DeliveryError::Corrupt)
         ));
+        let invalid = Record {
+            state: State::ConfirmedHealthy,
+            ..first
+        };
+        let invalid_line = format!("{}\n", serde_json::to_string(&invalid).unwrap());
+        assert!(matches!(
+            parse_log(invalid_line.as_bytes()),
+            Err(DeliveryError::Corrupt)
+        ));
         let other = Record {
-            state: State::Censored,
+            instance: Id([3; 16]),
             ..first
         };
         let conflict = format!("{line}{}\n", serde_json::to_string(&other).unwrap());
@@ -310,7 +340,7 @@ mod tests {
         assert_eq!(accept(&dir, record()).unwrap(), Receipt::Written);
         assert_eq!(accept(&dir, record()).unwrap(), Receipt::AlreadyPresent);
         let other = Record {
-            state: State::Censored,
+            instance: Id([3; 16]),
             ..record()
         };
         assert!(matches!(accept(&dir, other), Err(DeliveryError::Conflict)));
