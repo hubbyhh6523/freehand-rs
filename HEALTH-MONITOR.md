@@ -29,7 +29,8 @@ baseline:
   -> {"ok":true,"protocol":1,"status":"baseline_confirmed"}
 
 observe:
-  {"op":"observe","instance_id":"<id>","triggered_at_unix_nanos":<i64>}
+  {"op":"observe","instance_id":"<id>","triggered_at_unix_nanos":<i64>,
+   "triggered_at_boot_nanos":<u64>}
   -> {"ok":true,"protocol":1,"status":"scheduled"}
 ```
 
