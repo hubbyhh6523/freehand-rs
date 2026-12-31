@@ -490,8 +490,7 @@ fn same_user(stream: &tokio::net::UnixStream) -> bool {
                 &mut length,
             )
         };
-        return result == 0
-            && unsafe { credentials.assume_init() }.uid == unsafe { libc::geteuid() };
+        result == 0 && unsafe { credentials.assume_init() }.uid == unsafe { libc::geteuid() }
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
@@ -852,7 +851,7 @@ mod tests {
             let server = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = [0; 1024];
-                stream.read(&mut request).await.unwrap();
+                assert!(stream.read(&mut request).await.unwrap() > 0);
                 let body = format!(r#"{{"instance_id":"{server_id}"}}"#);
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

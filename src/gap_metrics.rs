@@ -615,7 +615,7 @@ impl AliasCounts {
     /// None means N/A, not zero percent.
     pub(crate) fn failure_rate(&self) -> Option<f64> {
         let denominator = self.denominator();
-        (denominator != 0).then(|| self.unequal_dispatched as f64 / denominator as f64)
+        (denominator != 0).then_some(self.unequal_dispatched as f64 / denominator as f64)
     }
     pub(crate) fn recorded(&self) -> u64 {
         self.denominator()
