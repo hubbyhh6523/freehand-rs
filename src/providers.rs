@@ -4423,6 +4423,8 @@ async fn post_with(
         },
     };
     let status = response.status().as_u16();
+    crate::gap_metrics::GapMetrics::from_env()
+        .record_http_response(crate::gap_metrics::HttpResponseEvent::observed(status));
     let response_headers = header_pairs(response.headers());
     if status >= options.http_error_from {
         let mut bytes: Vec<u8> = Vec::new();

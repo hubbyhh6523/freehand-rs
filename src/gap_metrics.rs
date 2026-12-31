@@ -104,6 +104,38 @@ enum Event {
     Alias(AliasEvent),
     Output(OutputEvent),
     Timeout(TimeoutEvent),
+    HttpResponse(HttpResponseEvent),
+}
+
+/// An HTTP response was observed by the client. This is not model delivery,
+/// request inclusion, successful completion, or acknowledgement of any result.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HttpResponseEvent {
+    pub(crate) status_class: HttpStatusClass,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HttpStatusClass {
+    Informational,
+    Success,
+    Redirect,
+    ClientError,
+    ServerError,
+    Other,
+}
+impl HttpResponseEvent {
+    pub(crate) fn observed(status: u16) -> Self {
+        let status_class = match status {
+            100..=199 => HttpStatusClass::Informational,
+            200..=299 => HttpStatusClass::Success,
+            300..=399 => HttpStatusClass::Redirect,
+            400..=499 => HttpStatusClass::ClientError,
+            500..=599 => HttpStatusClass::ServerError,
+            _ => HttpStatusClass::Other,
+        };
+        Self { status_class }
+    }
 }
 
 /// A disabled instance performs no filesystem access. Failures are deliberately
@@ -133,6 +165,9 @@ impl GapMetrics {
     }
     pub(crate) fn record_timeout(&self, event: TimeoutEvent) {
         self.record(Event::Timeout(event));
+    }
+    pub(crate) fn record_http_response(&self, event: HttpResponseEvent) {
+        self.record(Event::HttpResponse(event));
     }
     fn record(&self, event: Event) {
         let Some(path) = &self.path else { return };
@@ -584,6 +619,7 @@ pub(crate) struct GapReport {
     pub(crate) timeout_underscore_seconds: AliasCounts,
     pub(crate) output: OutputCounts,
     pub(crate) timeouts: TimeoutCounts,
+    pub(crate) http_responses_observed: u64,
     pub(crate) corrupt_lines: u64,
     /// The input was larger than the bounded report reader accepted.
     pub(crate) input_truncated: bool,
@@ -607,6 +643,7 @@ impl Default for GapReport {
             timeout_underscore_seconds: AliasCounts::default(),
             output: OutputCounts::default(),
             timeouts: TimeoutCounts::default(),
+            http_responses_observed: 0,
             corrupt_lines: 0,
             input_truncated: false,
             globally_missing_lines: 0,
@@ -659,6 +696,7 @@ pub(crate) fn report_json(jsonl: &str) -> serde_json::Value {
             "timeout": summary(&r.timeout_source), "timeout_seconds": summary(&r.timeout_seconds),
             "timeout_underscore_seconds": summary(&r.timeout_underscore_seconds) },
         "output": output,
+        "http_responses_observed": r.http_responses_observed,
         "timeouts": {
             "triggered": r.timeouts.triggered,
             "by_platform": { "linux": r.timeouts.linux, "windows": r.timeouts.windows, "other": r.timeouts.other },
@@ -721,6 +759,7 @@ pub(crate) fn report(jsonl: &str) -> GapReport {
                 .add(e.outcome);
             }
             Ok(Event::Timeout(e)) => r.timeouts.add(e),
+            Ok(Event::HttpResponse(_)) => r.http_responses_observed += 1,
             Ok(Event::Output(e)) => {
                 let o = &mut r.output;
                 o.total += 1;
