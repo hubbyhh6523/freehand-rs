@@ -10919,6 +10919,7 @@ impl Agent {
             Observation::No
         };
         let mut shown = truncate_middle(&text, limit, Some(&outfile.to_string_lossy()));
+        let mut snapshot_id = None;
         if (byte_cap == Observation::Yes
             || char_truncated == Observation::Yes
             || judge_omitted == Observation::Yes)
@@ -10928,6 +10929,7 @@ impl Agent {
                 shown.push_str(&format!(
                     "\n[Captured output snapshot: {id}; use read_output_snapshot.]"
                 ));
+                snapshot_id = Some(id);
             }
         }
         let output_event = OutputEvent {
@@ -10939,6 +10941,9 @@ impl Agent {
         GapMetrics::from_env().record_output(output_event);
         if let Some(generation) = archive_generation {
             archive_metrics.record(generation, output_event);
+        }
+        if let Some(id) = snapshot_id.as_deref() {
+            archive_metrics.record_snapshot(id, output_event);
         }
         let tail = if killed {
             #[cfg(target_os = "linux")]
@@ -10983,6 +10988,8 @@ impl Agent {
         };
         match page {
             Ok(page) => {
+                ArchiveMetrics::from_env()
+                    .record_snapshot_read(id, crate::gap_metrics::SnapshotReadOutcome::Success);
                 let response = json!({
                     "data_base64": base64::engine::general_purpose::STANDARD.encode(page.data),
                     "next_offset": page.next_offset,
@@ -10992,6 +10999,8 @@ impl Agent {
                 Ok(response.to_string())
             }
             Err(_) => {
+                ArchiveMetrics::from_env()
+                    .record_snapshot_read(id, crate::gap_metrics::SnapshotReadOutcome::Rejected);
                 self.shared.set_tool_state(ToolState::Failed);
                 Ok("read_output_snapshot: snapshot unavailable or invalid range".to_string())
             }

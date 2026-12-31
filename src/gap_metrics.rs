@@ -280,6 +280,31 @@ pub(crate) fn archive_report_json(jsonl: &str) -> serde_json::Value {
     })
 }
 
+#[derive(Serialize)]
+struct SnapshotCaptureEvent<'a> {
+    version: u8,
+    kind: &'static str,
+    event_id: ArchiveGeneration,
+    snapshot_id: &'a str,
+    output: OutputEvent,
+    source_stability: Observation,
+}
+
+#[derive(Serialize)]
+struct SnapshotReadEvent<'a> {
+    version: u8,
+    kind: &'static str,
+    event_id: ArchiveGeneration,
+    snapshot_id: Option<&'a str>,
+    outcome: SnapshotReadOutcome,
+}
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SnapshotReadOutcome {
+    Success,
+    Rejected,
+}
+
 pub(crate) struct ArchiveMetrics {
     path: Option<PathBuf>,
 }
@@ -299,6 +324,51 @@ impl ArchiveMetrics {
     }
     pub(crate) fn enabled(&self) -> bool {
         self.path.is_some()
+    }
+    fn append_event(&self, event: &impl Serialize) {
+        let Some(path) = &self.path else { return };
+        let Ok(mut line) = serde_json::to_vec(event) else {
+            return;
+        };
+        line.push(b'\n');
+        if line.len() <= MAX_LINE_BYTES {
+            let _ = append(path, &line);
+        }
+    }
+    pub(crate) fn record_snapshot(&self, id: &str, output: OutputEvent) {
+        let Some(event_id) = ArchiveGeneration::new() else {
+            return;
+        };
+        self.append_event(&SnapshotCaptureEvent {
+            version: 1,
+            kind: "snapshot_capture",
+            event_id,
+            snapshot_id: id,
+            output,
+            source_stability: Observation::Unknown,
+        });
+    }
+    pub(crate) fn record_snapshot_read(&self, id: Option<&str>, outcome: SnapshotReadOutcome) {
+        if !self.enabled() {
+            return;
+        }
+        let Some(event_id) = ArchiveGeneration::new() else {
+            return;
+        };
+        // Never persist arbitrary tool arguments, even on rejected attempts.
+        let id = id.filter(|id| {
+            id.len() == 32
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+        self.append_event(&SnapshotReadEvent {
+            version: 1,
+            kind: "snapshot_read",
+            event_id,
+            snapshot_id: id,
+            outcome,
+        });
     }
     pub(crate) fn record(&self, generation: ArchiveGeneration, output: OutputEvent) {
         let Some(path) = &self.path else { return };
