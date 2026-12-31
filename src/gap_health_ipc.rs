@@ -11,13 +11,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const PROTOCOL_VERSION: u8 = 1;
 const MAX_REQUEST_BYTES: usize = 8 * 1024;
 const MAX_ENDPOINT_BYTES: usize = 1024;
 const MAX_ID_BYTES: usize = 32;
-const MAX_FUTURE_SKEW: Duration = Duration::from_secs(5);
+const MAX_BOOT_TIMESTAMP_AGE: Duration = Duration::from_secs(5);
+const MAX_CLOCK_SAMPLE_SKEW: Duration = Duration::from_millis(1);
 const MAX_PENDING_REGISTRATIONS: usize = 1024;
 
 #[cfg(unix)]
@@ -34,7 +35,12 @@ enum Request {
     },
     Observe {
         instance_id: String,
+        // Kept for wire compatibility, but never used as ordering evidence:
+        // wall clocks can step backwards or forwards independently.
         triggered_at_unix_nanos: i64,
+        // This must be read from Linux CLOCK_BOOTTIME by the trigger caller.
+        // It is the only timestamp accepted for baseline ordering.
+        triggered_at_boot_nanos: Option<u64>,
     },
 }
 
@@ -87,9 +93,14 @@ struct PendingRegistration {
     service: RegisteredService,
 }
 
+struct BoundBaseline {
+    call: BoundCall,
+    boot_nanos: u64,
+}
+
 struct MonitorState {
     registrations: HashMap<String, PendingRegistration>,
-    bound: HashMap<String, BoundCall>,
+    bound: HashMap<String, BoundBaseline>,
 }
 
 impl MonitorState {
@@ -121,26 +132,46 @@ fn request_allowed(request: &Request) -> bool {
     }
 }
 
-fn unix_nanos_now() -> Option<i64> {
-    let duration = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-    i64::try_from(duration.as_nanos()).ok()
-}
-
-/// Convert the caller's wall-clock timestamp to this process's monotonic clock.
-/// The timestamp is captured by the timeout caller, rather than when a later
-/// receipt or probe happens, so all windows remain anchored to the true trigger.
-fn trigger_instant(nanos: i64) -> Option<Instant> {
-    if nanos < 0 {
+/// Read Linux's clock that is monotonic across suspend and has one origin for
+/// the whole boot.  There is deliberately no wall-clock fallback: a fallback
+/// cannot prove that a baseline preceded a trigger.
+#[cfg(target_os = "linux")]
+fn boot_nanos_now() -> Option<u64> {
+    let mut timestamp = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `timestamp` is a valid writable timespec and clock_gettime only
+    // writes that object.
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut timestamp) };
+    if result != 0 || timestamp.tv_sec < 0 || !(0..1_000_000_000).contains(&timestamp.tv_nsec) {
         return None;
     }
-    let event = UNIX_EPOCH.checked_add(Duration::from_nanos(nanos as u64))?;
-    let wall_now = SystemTime::now();
-    let monotonic_now = Instant::now();
-    match event.duration_since(wall_now) {
-        Ok(ahead) if ahead > MAX_FUTURE_SKEW => None,
-        Ok(ahead) => monotonic_now.checked_add(ahead),
-        Err(_) => monotonic_now.checked_sub(wall_now.duration_since(event).ok()?),
+    let seconds = u64::try_from(timestamp.tv_sec).ok()?;
+    seconds
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(timestamp.tv_nsec).ok()?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn boot_nanos_now() -> Option<u64> {
+    None
+}
+
+/// Convert a boot-clock trigger timestamp to this process's `Instant` only
+/// after checking it against the same boot clock. The caller bounds the gap
+/// between the `Instant` and boot-clock samples, including time spent asleep.
+/// The estimate can be earlier than the trigger by at most that sampling gap.
+fn trigger_instant(
+    triggered_boot_nanos: u64,
+    now_boot_nanos: u64,
+    now_instant: Instant,
+) -> Option<Instant> {
+    let age = Duration::from_nanos(now_boot_nanos.checked_sub(triggered_boot_nanos)?);
+    if age > MAX_BOOT_TIMESTAMP_AGE {
+        return None;
     }
+    now_instant.checked_sub(age)
 }
 
 async fn handle_request(
@@ -175,7 +206,16 @@ async fn handle_request(
             };
             match pending.service.baseline().await {
                 Ok(bound) => {
-                    state.bound.insert(instance_id, bound);
+                    let Some(boot_nanos) = boot_nanos_now() else {
+                        return Response::error("baseline_unknown");
+                    };
+                    state.bound.insert(
+                        instance_id,
+                        BoundBaseline {
+                            call: bound,
+                            boot_nanos,
+                        },
+                    );
                     Response::ok("baseline_confirmed")
                 }
                 Err(_) => Response::error("baseline_unknown"),
@@ -183,15 +223,38 @@ async fn handle_request(
         }
         Request::Observe {
             instance_id,
-            triggered_at_unix_nanos,
+            triggered_at_unix_nanos: _,
+            triggered_at_boot_nanos,
         } => {
             let Some(bound) = state.bound.remove(&instance_id) else {
                 return Response::error("unknown_instance");
             };
-            let Some(triggered) = trigger_instant(triggered_at_unix_nanos) else {
-                return Response::error("invalid_trigger_time");
+            let Some(triggered_boot_nanos) = triggered_at_boot_nanos else {
+                // Old wall-clock-only requests cannot establish ordering.
+                return Response::error("unknown");
             };
-            match bound.trigger(triggered) {
+            let Some(before_boot_nanos) = boot_nanos_now() else {
+                return Response::error("unknown");
+            };
+            let now_instant = Instant::now();
+            let Some(now_boot_nanos) = boot_nanos_now() else {
+                return Response::error("unknown");
+            };
+            let Some(sample_gap) = now_boot_nanos.checked_sub(before_boot_nanos) else {
+                return Response::error("unknown");
+            };
+            if Duration::from_nanos(sample_gap) > MAX_CLOCK_SAMPLE_SKEW {
+                return Response::error("unknown");
+            }
+            if triggered_boot_nanos <= bound.boot_nanos {
+                return Response::error("unknown");
+            }
+            let Some(triggered) =
+                trigger_instant(triggered_boot_nanos, now_boot_nanos, now_instant)
+            else {
+                return Response::error("unknown");
+            };
+            match bound.call.trigger(triggered) {
                 Ok(scheduled) => {
                     // The caller receives an acknowledgement without waiting
                     // for any future probe or delivery window.
@@ -395,7 +458,8 @@ fn usage() {
          start --socket PATH --log-dir PATH\n\
          register --socket PATH --endpoint http://127.0.0.1:PORT/health\n\
          baseline --socket PATH --instance-id ID\n\
-         observe --socket PATH --instance-id ID --triggered-at-unix-nanos N"
+         observe --socket PATH --instance-id ID --triggered-at-unix-nanos N \
+         --triggered-at-boot-nanos N"
     );
 }
 
@@ -530,15 +594,18 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             }
         }
         "observe" => {
-            let (Some(socket), Some(instance_id), Some(timestamp)) = (
+            let (Some(socket), Some(instance_id), Some(timestamp), Some(boot_timestamp)) = (
                 value_after(args, "--socket"),
                 value_after(args, "--instance-id"),
                 value_after(args, "--triggered-at-unix-nanos"),
+                value_after(args, "--triggered-at-boot-nanos"),
             ) else {
                 usage();
                 return 2;
             };
-            let Ok(triggered_at_unix_nanos) = timestamp.parse() else {
+            let (Ok(triggered_at_unix_nanos), Ok(triggered_at_boot_nanos)) =
+                (timestamp.parse(), boot_timestamp.parse())
+            else {
                 usage();
                 return 2;
             };
@@ -547,6 +614,7 @@ pub(crate) fn cli(args: &[String]) -> i32 {
                 &Request::Observe {
                     instance_id,
                     triggered_at_unix_nanos,
+                    triggered_at_boot_nanos: Some(triggered_at_boot_nanos),
                 },
             ) {
                 Ok(response) => print_response(response),
@@ -591,18 +659,151 @@ mod tests {
     use super::*;
 
     #[test]
-    fn trigger_timestamp_is_converted_without_receipt_time_drift() {
-        let now = unix_nanos_now().unwrap();
-        let instant = trigger_instant(now).unwrap();
-        assert!(instant.elapsed() < Duration::from_secs(1));
+    fn boot_trigger_conversion_checks_age_and_future() {
+        let now = Instant::now();
+        let boot_now = 10_000_000_000;
+        assert_eq!(trigger_instant(boot_now, boot_now, now), Some(now));
+        assert_eq!(
+            trigger_instant(boot_now - 1_000_000_000, boot_now, now),
+            now.checked_sub(Duration::from_secs(1))
+        );
+        assert!(trigger_instant(boot_now + 1, boot_now, now).is_none());
+        assert!(trigger_instant(boot_now - 5_000_000_001, boot_now, now).is_none());
+        assert_eq!(
+            trigger_instant(boot_now - 5_000_000_000, boot_now, now),
+            now.checked_sub(MAX_BOOT_TIMESTAMP_AGE)
+        );
     }
 
     #[test]
-    fn future_trigger_is_rejected() {
-        let now = unix_nanos_now().unwrap();
-        let future =
-            now + i64::try_from((MAX_FUTURE_SKEW + Duration::from_secs(1)).as_nanos()).unwrap();
-        assert!(trigger_instant(future).is_none());
+    fn legacy_wire_request_has_no_boot_timestamp() {
+        let request: Request = serde_json::from_str(
+            r#"{"op":"observe","instance_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","triggered_at_unix_nanos":1}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            request,
+            Request::Observe {
+                triggered_at_boot_nanos: None,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn observe_requires_fresh_trigger_after_baseline_and_consumes_binding() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        for case in ["legacy", "equal", "earlier", "stale", "future", "valid"] {
+            // A stale post-baseline timestamp is impossible in the first six
+            // seconds after boot; the conversion unit test covers it anyway.
+            if case == "stale" && boot_nanos_now().unwrap() <= 6_000_000_000 {
+                continue;
+            }
+            let dir = std::env::temp_dir().join(format!(
+                "freehand-ipc-observe-{}-{case}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut state = MonitorState::new();
+            let registered = handle_request(
+                Request::Register {
+                    endpoint: format!("http://{}/health", listener.local_addr().unwrap()),
+                },
+                &mut state,
+                &dir,
+            )
+            .await;
+            let Response::Ok {
+                instance_id: Some(id),
+                ..
+            } = registered
+            else {
+                panic!("registration failed: {registered:?}");
+            };
+            let server_id = id.clone();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 1024];
+                stream.read(&mut request).await.unwrap();
+                let body = format!(r#"{{"instance_id":"{server_id}"}}"#);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+            let response = handle_request(
+                Request::Baseline {
+                    instance_id: id.clone(),
+                },
+                &mut state,
+                &dir,
+            )
+            .await;
+            assert!(
+                matches!(response, Response::Ok { ref status, .. } if status == "baseline_confirmed")
+            );
+            server.await.unwrap();
+            let baseline = state.bound[&id].boot_nanos;
+            let timestamp = match case {
+                "legacy" => None,
+                "equal" => Some(baseline),
+                "earlier" => Some(baseline.saturating_sub(1)),
+                "stale" => {
+                    // Simulate a baseline older than the five-second request limit.
+                    let now = boot_nanos_now().unwrap();
+                    let trigger = now.checked_sub(6_000_000_000).unwrap();
+                    state.bound.get_mut(&id).unwrap().boot_nanos = trigger - 1;
+                    Some(trigger)
+                }
+                "future" => Some(boot_nanos_now().unwrap() + 1_000_000_000),
+                "valid" => {
+                    let mut now = boot_nanos_now().unwrap();
+                    while now <= baseline {
+                        now = boot_nanos_now().unwrap();
+                    }
+                    Some(now)
+                }
+                _ => unreachable!(),
+            };
+            let observe = || Request::Observe {
+                instance_id: id.clone(),
+                triggered_at_unix_nanos: -1,
+                triggered_at_boot_nanos: timestamp,
+            };
+            let response = handle_request(observe(), &mut state, &dir).await;
+            if case == "valid" {
+                assert!(
+                    matches!(response, Response::Ok { ref status, .. } if status == "scheduled"),
+                    "{response:?}"
+                );
+            } else {
+                assert!(
+                    matches!(response, Response::Error { ref error, .. } if error == "unknown"),
+                    "{case}: {response:?}"
+                );
+            }
+            let second = handle_request(observe(), &mut state, &dir).await;
+            assert!(
+                matches!(second, Response::Error { ref error, .. } if error == "unknown_instance")
+            );
+            let text = std::fs::read_to_string(dir.join("health-events.jsonl")).unwrap();
+            let records: Vec<serde_json::Value> = text
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(records.len(), if case == "valid" { 3 } else { 2 });
+            if case == "valid" {
+                assert_eq!(records[2]["slot"], "timeout");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
