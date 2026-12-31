@@ -488,6 +488,21 @@ pub fn tool_specs_for(user: &str, subagents: bool, interactive: bool) -> Vec<Val
             }
         }));
     }
+    specs.push(json!({
+        "type": "function",
+        "name": "read_output_snapshot",
+        "description": "Read a bounded page of a captured output snapshot by its ID. Data is base64 encoded; offsets are bytes.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "snapshot_id": {"type": "string"},
+                "offset": {"type": "integer", "minimum": 0},
+                "max_bytes": {"type": "integer", "minimum": 1, "maximum": 16384}
+            },
+            "required": ["snapshot_id", "offset", "max_bytes"],
+            "additionalProperties": false
+        }
+    }));
     specs
 }
 
@@ -2494,6 +2509,7 @@ pub struct Agent {
     /// bash `description` argument. Set by `run_turn`, read by `refresh_tools`.
     pub interactive: bool,
     pub shared: Arc<Shared>,
+    pub(crate) output_snapshots: crate::gap_snapshot::Snapshots,
     #[cfg(test)]
     pub(crate) gap_alias_events: Arc<Mutex<Vec<AliasEvent>>>,
 }
@@ -2575,6 +2591,7 @@ impl Agent {
             subagent_depth: 0,
             interactive: true,
             shared: Arc::new(Shared::new()),
+            output_snapshots: crate::gap_snapshot::Snapshots::default(),
             #[cfg(test)]
             gap_alias_events: Arc::new(Mutex::new(Vec::new())),
         }
@@ -10901,7 +10918,18 @@ impl Agent {
         } else {
             Observation::No
         };
-        let shown = truncate_middle(&text, limit, Some(&outfile.to_string_lossy()));
+        let mut shown = truncate_middle(&text, limit, Some(&outfile.to_string_lossy()));
+        if (byte_cap == Observation::Yes
+            || char_truncated == Observation::Yes
+            || judge_omitted == Observation::Yes)
+            && byte_cap == Observation::No
+        {
+            if let Ok(id) = self.output_snapshots.insert(raw) {
+                shown.push_str(&format!(
+                    "\n[Captured output snapshot: {id}; use read_output_snapshot.]"
+                ));
+            }
+        }
         let output_event = OutputEvent {
             byte_cap,
             char_truncated,
@@ -10932,6 +10960,42 @@ impl Agent {
         } else {
             format!("{shown}\n{tail}")
         })
+    }
+
+    fn tool_read_output_snapshot(&mut self, args: &Map<String, Value>) -> AgentResult<String> {
+        let valid_keys = args
+            .keys()
+            .all(|key| matches!(key.as_str(), "snapshot_id" | "offset" | "max_bytes"));
+        let id = args.get("snapshot_id").and_then(Value::as_str);
+        let offset = args
+            .get("offset")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+        let length = args
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+        let page = match (valid_keys, id, offset, length) {
+            (true, Some(id), Some(offset), Some(length)) => {
+                self.output_snapshots.read(id, offset, length)
+            }
+            _ => Err(crate::gap_snapshot::SnapshotError::InvalidRange),
+        };
+        match page {
+            Ok(page) => {
+                let response = json!({
+                    "data_base64": base64::engine::general_purpose::STANDARD.encode(page.data),
+                    "next_offset": page.next_offset,
+                    "eof": page.eof
+                });
+                self.shared.set_tool_state(ToolState::Success);
+                Ok(response.to_string())
+            }
+            Err(_) => {
+                self.shared.set_tool_state(ToolState::Failed);
+                Ok("read_output_snapshot: snapshot unavailable or invalid range".to_string())
+            }
+        }
     }
 
     /// spawn_subagent (fork addition): run each task in a fresh child session under
@@ -11920,18 +11984,23 @@ impl Agent {
                 let result = match result {
                     Some(result) => result,
                     None => {
-                        if matches!(name.as_deref(), Some("bash" | "spawn_subagent")) {
+                        if matches!(
+                            name.as_deref(),
+                            Some("bash" | "spawn_subagent" | "read_output_snapshot")
+                        ) {
                             let tool = name.clone().unwrap_or_default();
                             let args_obj = obj(args.clone());
-                            let outcome = if tool == "bash" {
-                                self.tool_bash_observed(
-                                    &args_obj,
-                                    k,
-                                    alias_observation.take().expect("bash observation exists"),
-                                )
-                                .await
-                            } else {
-                                self.tool_spawn_subagent(&args_obj).await
+                            let outcome = match tool.as_str() {
+                                "bash" => {
+                                    self.tool_bash_observed(
+                                        &args_obj,
+                                        k,
+                                        alias_observation.take().expect("bash observation exists"),
+                                    )
+                                    .await
+                                }
+                                "read_output_snapshot" => self.tool_read_output_snapshot(&args_obj),
+                                _ => self.tool_spawn_subagent(&args_obj).await,
                             };
                             match outcome {
                                 Ok(result) => {
@@ -18149,8 +18218,8 @@ wait"#;
                 .map(|t| t["name"].as_str().unwrap().to_string())
                 .collect()
         };
-        assert_eq!(names(0), ["bash", "spawn_subagent"]);
-        assert_eq!(names(1), ["bash"]);
+        assert_eq!(names(0), ["bash", "spawn_subagent", "read_output_snapshot"]);
+        assert_eq!(names(1), ["bash", "read_output_snapshot"]);
     }
 
     #[tokio::test]
@@ -18160,7 +18229,7 @@ wait"#;
         agent.start().unwrap();
         agent.subagent_depth = 1;
         agent.refresh_tools();
-        assert_eq!(agent.tools.len(), 1);
+        assert_eq!(agent.tools.len(), 2);
         let out = agent
             .tool_spawn_subagent(&obj(json!({"task": "again"})))
             .await
@@ -18170,7 +18239,7 @@ wait"#;
         let (h, _work) = session("suboff", json!({"subagents_enabled": false}));
         let mut agent = agent_at(&h);
         agent.start().unwrap();
-        assert_eq!(agent.tools.len(), 1);
+        assert_eq!(agent.tools.len(), 2);
         let out = agent
             .tool_spawn_subagent(&obj(json!({"task": "work"})))
             .await
