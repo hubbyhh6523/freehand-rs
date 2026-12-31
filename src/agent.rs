@@ -30,6 +30,10 @@ use crate::auth::{self, AuthError};
 use crate::calltrace::{trace_dir, Trace};
 use crate::compaction;
 use crate::forget;
+use crate::gap_metrics::{
+    AliasEvent, AliasFamily, AliasOutcome, AliasSource, Delivery, GapMetrics, Observation,
+    OutputEvent,
+};
 use crate::handoff;
 use crate::imagefiles;
 use crate::judge;
@@ -939,6 +943,217 @@ pub(crate) fn image_part(data: &[u8]) -> Option<Value> {
 
 // ---- transcript helpers ----------------------------------------------------------------------------------------- //
 
+// Values stay in this per-call guard and are never sent to the metrics store.
+// Dropping an unfinished call (including an abandoned future) records unknown.
+struct BashAliasObservation {
+    metrics: GapMetrics,
+    command: Option<AliasCandidate>,
+    timeout: Option<AliasCandidate>,
+    #[cfg(test)]
+    events: Arc<Mutex<Vec<AliasEvent>>>,
+}
+
+struct AliasCandidate {
+    source: AliasSource,
+    expected: AliasExpected,
+    outcome: Option<AliasOutcome>,
+}
+
+enum AliasExpected {
+    Command(String),
+    Timeout(i64),
+    Unresolved,
+}
+
+fn alias_timeout(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(n) => n.as_f64().map(|f| f as i64),
+        Value::String(s)
+            if !s.trim().is_empty() && s.trim().chars().all(|c| c.is_ascii_digit()) =>
+        {
+            s.trim().parse::<f64>().ok().map(|f| f as i64)
+        }
+        _ => None,
+    }
+}
+
+impl BashAliasObservation {
+    fn empty(_agent: &Agent, metrics: GapMetrics) -> Self {
+        Self {
+            metrics,
+            command: None,
+            timeout: None,
+            #[cfg(test)]
+            events: Arc::clone(&_agent.gap_alias_events),
+        }
+    }
+
+    fn capture(agent: &Agent, name: Option<&str>, args: &Value) -> Self {
+        let metrics = GapMetrics::from_env();
+        let metrics_enabled = metrics.enabled();
+        let mut observation = Self::empty(agent, metrics);
+        // Do not inspect, clone, or retain tool arguments when observations are off.
+        if !metrics_enabled {
+            return observation;
+        }
+        let Some(args) = args.as_object().filter(|_| name == Some("bash")) else {
+            return observation;
+        };
+        observation.capture_args(agent, args);
+        observation
+    }
+
+    fn capture_map(agent: &Agent, name: Option<&str>, args: &Map<String, Value>) -> Self {
+        let metrics = GapMetrics::from_env();
+        let metrics_enabled = metrics.enabled();
+        let mut observation = Self::empty(agent, metrics);
+        // Direct callers already have a borrowed map; never make a second command copy for GAP.
+        if !metrics_enabled || name != Some("bash") {
+            return observation;
+        }
+        observation.capture_args(agent, args);
+        observation
+    }
+
+    fn capture_args(&mut self, agent: &Agent, args: &Map<String, Value>) {
+        for (family, canonical, aliases) in [
+            (AliasFamily::Command, "command", &["cmd", "script"][..]),
+            (
+                AliasFamily::Timeout,
+                "timeout_s",
+                &["timeout", "timeoutSeconds", "timeout_seconds"][..],
+            ),
+        ] {
+            let Some((source_key, value)) = aliases
+                .iter()
+                .find_map(|key| args.get(*key).map(|value| (*key, value)))
+            else {
+                continue;
+            };
+            let source = match (family, source_key) {
+                (AliasFamily::Command, "cmd") => AliasSource::Cmd,
+                (AliasFamily::Command, "script") => AliasSource::Script,
+                (AliasFamily::Timeout, "timeout") => AliasSource::Timeout,
+                (AliasFamily::Timeout, "timeoutSeconds") => AliasSource::TimeoutSeconds,
+                (AliasFamily::Timeout, "timeout_seconds") => AliasSource::TimeoutUnderscoreSeconds,
+                _ => unreachable!("alias table and source family disagree"),
+            };
+            let has_canonical = args.contains_key(canonical);
+            let has_another_alias = aliases
+                .iter()
+                .filter(|key| **key != source_key)
+                .any(|key| args.contains_key(*key));
+            // These cases are intentionally mutually exclusive: a canonical key wins over
+            // every alias, while Conflict means aliases disagree in the canonical key's absence.
+            let (expected, outcome) = if has_canonical {
+                (
+                    AliasExpected::Unresolved,
+                    Some(AliasOutcome::CanonicalOverride),
+                )
+            } else if has_another_alias {
+                (AliasExpected::Unresolved, Some(AliasOutcome::Conflict))
+            } else {
+                match family {
+                    AliasFamily::Command => match value.as_str() {
+                        Some(command) => (AliasExpected::Command(command.to_owned()), None),
+                        None => (AliasExpected::Unresolved, Some(AliasOutcome::Invalid)),
+                    },
+                    AliasFamily::Timeout => {
+                        // Keep the existing null/default and range semantics exactly as bash.
+                        let effective = if value.is_null() {
+                            agent
+                                .cfg
+                                .get("bash_timeout_s")
+                                .filter(|v| truthy(Some(v)))
+                                .unwrap_or(&Value::Null)
+                        } else {
+                            value
+                        };
+                        let timeout = if value.is_null() && effective.is_null() {
+                            Some(120)
+                        } else if value.is_null() {
+                            match effective {
+                                Value::Number(n) => n.as_f64().map(|f| f as i64),
+                                Value::String(s) => s.trim().parse::<f64>().ok().map(|f| f as i64),
+                                _ => None,
+                            }
+                        } else {
+                            alias_timeout(effective)
+                        };
+                        match timeout.filter(|n| (1..=86400).contains(n)) {
+                            Some(timeout) => (AliasExpected::Timeout(timeout), None),
+                            None => (AliasExpected::Unresolved, Some(AliasOutcome::Invalid)),
+                        }
+                    }
+                }
+            };
+            let candidate = AliasCandidate {
+                source,
+                expected,
+                outcome,
+            };
+            match family {
+                AliasFamily::Command => self.command = Some(candidate),
+                AliasFamily::Timeout => self.timeout = Some(candidate),
+            }
+        }
+    }
+
+    fn set_outcome(candidate: &mut AliasCandidate, outcome: AliasOutcome) {
+        // Values are useful only for the comparison immediately before dispatch.
+        candidate.expected = AliasExpected::Unresolved;
+        candidate.outcome = Some(outcome);
+    }
+
+    fn rejected(&mut self) {
+        for candidate in [&mut self.command, &mut self.timeout].into_iter().flatten() {
+            if candidate.outcome.is_none() {
+                Self::set_outcome(candidate, AliasOutcome::Rejected);
+            }
+        }
+    }
+
+    fn dispatched(&mut self, command: &str, timeout: i64) {
+        for candidate in [&mut self.command, &mut self.timeout].into_iter().flatten() {
+            if candidate.outcome.is_none() {
+                let equal = match &candidate.expected {
+                    AliasExpected::Command(expected) => Some(expected == command),
+                    AliasExpected::Timeout(expected) => Some(*expected == timeout),
+                    AliasExpected::Unresolved => None,
+                };
+                Self::set_outcome(
+                    candidate,
+                    match equal {
+                        Some(true) => AliasOutcome::Equal,
+                        Some(false) => AliasOutcome::UnequalDispatched,
+                        None => AliasOutcome::Unknown,
+                    },
+                );
+            }
+        }
+    }
+}
+
+impl Drop for BashAliasObservation {
+    fn drop(&mut self) {
+        for (family, candidate) in [
+            (AliasFamily::Command, &self.command),
+            (AliasFamily::Timeout, &self.timeout),
+        ] {
+            if let Some(candidate) = candidate {
+                let event = AliasEvent {
+                    family,
+                    source: candidate.source,
+                    outcome: candidate.outcome.unwrap_or(AliasOutcome::Unknown),
+                };
+                self.metrics.record_alias(event);
+                #[cfg(test)]
+                self.events.lock().unwrap().push(event);
+            }
+        }
+    }
+}
+
 /// Normalize only locally dispatched bash calls; provider schema validation is unchanged.
 fn normalize_tool_arguments(name: Option<&str>, args: &mut Value) {
     if name != Some("bash") {
@@ -1365,22 +1580,44 @@ fn bash_timeout_tail(timeout: i64, windows: bool) -> String {
 /// Read a bash output file capped at 4 MB (head+tail) without loading a
 /// huge output whole: a runaway command can write gigabytes before the
 /// timeout kills it, and the old read-then-cap held all of it in RAM.
+#[cfg(test)]
 fn read_bash_output_capped(outfile: &Path) -> Vec<u8> {
+    read_bash_output_capped_observed(outfile).0
+}
+
+fn read_bash_output_capped_observed(outfile: &Path) -> (Vec<u8>, Observation) {
     use std::io::{Read, Seek, SeekFrom};
     const LIMIT: u64 = 4_000_000;
     const HALF: u64 = LIMIT / 2;
     let Ok(mut file) = std::fs::File::open(outfile) else {
-        return Vec::new();
+        return (Vec::new(), Observation::Unknown);
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     if len <= LIMIT {
         let mut all = Vec::new();
-        let _ = file.read_to_end(&mut all);
-        return cap_bash_output(all, outfile);
+        let read_ok = file.read_to_end(&mut all).is_ok();
+        let capped = if all.len() > LIMIT as usize {
+            Observation::Yes
+        } else if read_ok {
+            Observation::No
+        } else {
+            Observation::Unknown
+        };
+        return (cap_bash_output(all, outfile), capped);
     }
     let mut raw = vec![0u8; HALF as usize];
     if file.read_exact(&mut raw).is_err() {
-        return cap_bash_output(std::fs::read(outfile).unwrap_or_default(), outfile);
+        return match std::fs::read(outfile) {
+            Ok(all) => {
+                let capped = if all.len() > LIMIT as usize {
+                    Observation::Yes
+                } else {
+                    Observation::No
+                };
+                (cap_bash_output(all, outfile), capped)
+            }
+            Err(_) => (Vec::new(), Observation::Unknown),
+        };
     }
     raw.extend_from_slice(
         format!(
@@ -1391,13 +1628,13 @@ fn read_bash_output_capped(outfile: &Path) -> Vec<u8> {
         .as_bytes(),
     );
     if file.seek(SeekFrom::Start(len - HALF)).is_err() {
-        return raw;
+        return (raw, Observation::Yes);
     }
     let mut tail = vec![0u8; HALF as usize];
     if file.read_exact(&mut tail).is_ok() {
         raw.extend_from_slice(&tail);
     }
-    raw
+    (raw, Observation::Yes)
 }
 
 fn cap_bash_output(all: Vec<u8>, outfile: &Path) -> Vec<u8> {
@@ -2257,6 +2494,8 @@ pub struct Agent {
     /// bash `description` argument. Set by `run_turn`, read by `refresh_tools`.
     pub interactive: bool,
     pub shared: Arc<Shared>,
+    #[cfg(test)]
+    pub(crate) gap_alias_events: Arc<Mutex<Vec<AliasEvent>>>,
 }
 
 impl Default for Agent {
@@ -2336,6 +2575,8 @@ impl Agent {
             subagent_depth: 0,
             interactive: true,
             shared: Arc::new(Shared::new()),
+            #[cfg(test)]
+            gap_alias_events: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -10196,9 +10437,20 @@ impl Agent {
 
     /// Direct callers receive the same normalization and validation as local dispatch.
     pub async fn tool_bash(&mut self, args: &Map<String, Value>, k: usize) -> AgentResult<String> {
+        let observation = BashAliasObservation::capture_map(self, Some("bash"), args);
+        self.tool_bash_observed(args, k, observation).await
+    }
+
+    async fn tool_bash_observed(
+        &mut self,
+        args: &Map<String, Value>,
+        k: usize,
+        mut observation: BashAliasObservation,
+    ) -> AgentResult<String> {
         let mut normalized = Value::Object(args.clone());
         normalize_tool_arguments(Some("bash"), &mut normalized);
         if let Some(error) = invalid_arguments(Some("bash"), &normalized) {
+            observation.rejected();
             self.shared.set_tool_state(ToolState::Failed);
             return Ok(error);
         }
@@ -10227,6 +10479,7 @@ impl Agent {
             _ => None,
         };
         let Some(timeout) = timeout else {
+            observation.rejected();
             self.shared.set_tool_state(ToolState::Failed);
             return Ok(format!(
                 "bash: timeout_s must be a number of seconds, got {}; the command was not run",
@@ -10237,6 +10490,7 @@ impl Agent {
             ));
         };
         if !(1..=86400).contains(&timeout) {
+            observation.rejected();
             self.shared.set_tool_state(ToolState::Failed);
             return Ok(format!(
                 "bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
@@ -10273,6 +10527,7 @@ impl Agent {
         ));
         if let Some(hook) = self.pre_bash_hook.as_mut() {
             if let Some(blocked) = hook(&cmd) {
+                observation.rejected();
                 self.shared.set_tool_state(ToolState::Failed);
                 return Ok(format!("bash: blocked by hook: {blocked}"));
             }
@@ -10308,7 +10563,10 @@ impl Agent {
                 });
             }
         }
+        // A failed spawn is unknown, not an unequally dispatched alias.
         let mut child = command.spawn()?;
+        observation.dispatched(&cmd, timeout);
+        drop(observation);
         let pid = child.id() as i32;
         *self.shared.proc_pid.lock().unwrap() = Some(pid);
         let mut cancel_killed = false;
@@ -10558,7 +10816,7 @@ impl Agent {
         if let Some(hook) = self.post_bash_hook.as_mut() {
             hook(&cmd, rc, dur);
         }
-        let raw = read_bash_output_capped(&outfile);
+        let (raw, byte_cap) = read_bash_output_capped_observed(&outfile);
         let full_text = String::from_utf8_lossy(&raw).into_owned();
         let prefix = format!("$ {cmd}\n");
         let text = full_text
@@ -10581,6 +10839,7 @@ impl Agent {
             .unwrap_or(40000);
         let mut text = text;
         let mode = judge::mode_for(self.cfg.get("judge"), judge::TEST_LOG);
+        let mut judge_omitted = Observation::No;
         if let Some((decision, extra)) = self
             .prepare_test_log(
                 mode,
@@ -10610,13 +10869,27 @@ impl Agent {
             self.judge_record(judge::TEST_LOG, rec);
             if decision.applied {
                 if let Some(folded) = decision.plan.text {
+                    if decision.plan.omitted_lines > 0 {
+                        judge_omitted = Observation::Yes;
+                    }
                     // Folded text is built from the archive, including its command header.
                     text = folded.strip_prefix(&prefix).unwrap_or(&folded).to_string();
                 }
             }
         }
         let text = collapse_cr_frames(&text);
+        let char_truncated = if limit > 0 && text.chars().count() as i64 > limit {
+            Observation::Yes
+        } else {
+            Observation::No
+        };
         let shown = truncate_middle(&text, limit, Some(&outfile.to_string_lossy()));
+        GapMetrics::from_env().record_output(OutputEvent {
+            byte_cap,
+            char_truncated,
+            judge_omitted,
+            delivery: Delivery::Unknown,
+        });
         let tail = if killed {
             #[cfg(target_os = "linux")]
             {
@@ -11586,6 +11859,8 @@ impl Agent {
                     Some(Value::Object(_)) => (call["arguments"].clone(), None),
                     _ => (json!({}), None),
                 };
+                let mut alias_observation =
+                    Some(BashAliasObservation::capture(self, name.as_deref(), &args));
                 normalize_tool_arguments(name.as_deref(), &mut args);
                 if result.is_none() {
                     result = call
@@ -11593,6 +11868,11 @@ impl Agent {
                         .and_then(Value::as_str)
                         .map(str::to_string)
                         .or_else(|| invalid_arguments(name.as_deref(), &args));
+                }
+                if result.is_some() {
+                    if let Some(observation) = alias_observation.as_mut() {
+                        observation.rejected();
+                    }
                 }
                 self.meta_inc("tool_calls", 1);
                 self.journal(
@@ -11622,7 +11902,12 @@ impl Agent {
                             let tool = name.clone().unwrap_or_default();
                             let args_obj = obj(args.clone());
                             let outcome = if tool == "bash" {
-                                self.tool_bash(&args_obj, k).await
+                                self.tool_bash_observed(
+                                    &args_obj,
+                                    k,
+                                    alias_observation.take().expect("bash observation exists"),
+                                )
+                                .await
                             } else {
                                 self.tool_spawn_subagent(&args_obj).await
                             };
@@ -14634,6 +14919,445 @@ wait"#;
         }
     }
 
+    struct GapAliasMetricsEnv {
+        old: Option<std::ffi::OsString>,
+        path: std::path::PathBuf,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    static GAP_ALIAS_METRICS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn gap_alias_metrics_env() -> GapAliasMetricsEnv {
+        let lock = GAP_ALIAS_METRICS_ENV_LOCK.lock().unwrap();
+        let old = std::env::var_os("FREEHAND_GAP_METRICS_FILE");
+        let path = std::env::temp_dir().join(format!(
+            "freehand-gap-alias-{}-{}.jsonl",
+            std::process::id(),
+            now_ms()
+        ));
+        std::env::set_var("FREEHAND_GAP_METRICS_FILE", &path);
+        GapAliasMetricsEnv {
+            old,
+            path,
+            _lock: lock,
+        }
+    }
+
+    fn gap_alias_metrics_disabled() -> GapAliasMetricsEnv {
+        let lock = GAP_ALIAS_METRICS_ENV_LOCK.lock().unwrap();
+        let old = std::env::var_os("FREEHAND_GAP_METRICS_FILE");
+        let path = std::env::temp_dir().join(format!(
+            "freehand-gap-alias-disabled-{}-{}.jsonl",
+            std::process::id(),
+            now_ms()
+        ));
+        std::env::remove_var("FREEHAND_GAP_METRICS_FILE");
+        GapAliasMetricsEnv {
+            old,
+            path,
+            _lock: lock,
+        }
+    }
+
+    #[test]
+    fn gap_alias_disabled_does_not_retain_command_or_timeout() {
+        let _metrics = gap_alias_metrics_disabled();
+        let agent = Agent::default();
+        let args = json!({
+            "cmd": "a command that must not be captured when metrics are disabled",
+            "timeout": 17
+        });
+        let observation = BashAliasObservation::capture(&agent, Some("bash"), &args);
+        assert!(observation.command.is_none());
+        assert!(observation.timeout.is_none());
+        drop(observation);
+        assert!(agent.gap_alias_events.lock().unwrap().is_empty());
+    }
+
+    impl Drop for GapAliasMetricsEnv {
+        fn drop(&mut self) {
+            match self.old.take() {
+                Some(value) => std::env::set_var("FREEHAND_GAP_METRICS_FILE", value),
+                None => std::env::remove_var("FREEHAND_GAP_METRICS_FILE"),
+            }
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn gap_alias_capture_classifies_inputs_and_abandoned_calls() {
+        let _metrics = gap_alias_metrics_env();
+        let agent = Agent::default();
+        let cases = [
+            (
+                json!({"cmd": "private command"}),
+                AliasFamily::Command,
+                AliasSource::Cmd,
+                AliasOutcome::Unknown,
+            ),
+            (
+                json!({"script": false}),
+                AliasFamily::Command,
+                AliasSource::Script,
+                AliasOutcome::Invalid,
+            ),
+            (
+                json!({"command": null, "cmd": "ignored"}),
+                AliasFamily::Command,
+                AliasSource::Cmd,
+                AliasOutcome::CanonicalOverride,
+            ),
+            (
+                json!({"command": false, "script": "ignored"}),
+                AliasFamily::Command,
+                AliasSource::Script,
+                AliasOutcome::CanonicalOverride,
+            ),
+            // Canonical override and alias conflict are mutually exclusive: the canonical
+            // key wins even when several aliases are also present.
+            (
+                json!({"timeout_s": 7, "timeout": 1, "timeoutSeconds": 2}),
+                AliasFamily::Timeout,
+                AliasSource::Timeout,
+                AliasOutcome::CanonicalOverride,
+            ),
+            (
+                json!({"cmd": "first", "script": "second"}),
+                AliasFamily::Command,
+                AliasSource::Cmd,
+                AliasOutcome::Conflict,
+            ),
+            (
+                json!({"timeout": "not a number"}),
+                AliasFamily::Timeout,
+                AliasSource::Timeout,
+                AliasOutcome::Invalid,
+            ),
+            (
+                json!({"timeoutSeconds": "5.9"}),
+                AliasFamily::Timeout,
+                AliasSource::TimeoutSeconds,
+                AliasOutcome::Invalid,
+            ),
+            (
+                json!({"timeoutSeconds": 0}),
+                AliasFamily::Timeout,
+                AliasSource::TimeoutSeconds,
+                AliasOutcome::Invalid,
+            ),
+            (
+                json!({"timeout_seconds": 86401}),
+                AliasFamily::Timeout,
+                AliasSource::TimeoutUnderscoreSeconds,
+                AliasOutcome::Invalid,
+            ),
+            (
+                json!({"timeout_s": null, "timeout": 2}),
+                AliasFamily::Timeout,
+                AliasSource::Timeout,
+                AliasOutcome::CanonicalOverride,
+            ),
+            (
+                json!({"timeout": 1, "timeoutSeconds": 2}),
+                AliasFamily::Timeout,
+                AliasSource::Timeout,
+                AliasOutcome::Conflict,
+            ),
+        ];
+        for (args, family, source, outcome) in cases {
+            drop(BashAliasObservation::capture(&agent, Some("bash"), &args));
+            let event = agent.gap_alias_events.lock().unwrap().pop().unwrap();
+            assert_eq!(
+                event,
+                AliasEvent {
+                    family,
+                    source,
+                    outcome
+                },
+                "{args}"
+            );
+        }
+        for (name, args) in [
+            (Some("bash"), json!([1])),
+            (Some("other"), json!({"cmd": "x"})),
+            (
+                Some("bash"),
+                json!({"command": "x", "timeout_s": null, "unrelated": null}),
+            ),
+        ] {
+            drop(BashAliasObservation::capture(&agent, name, &args));
+        }
+        assert!(agent.gap_alias_events.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gap_alias_persisted_event_contains_no_argument_values() {
+        use std::os::unix::fs::PermissionsExt;
+        let metrics = gap_alias_metrics_env();
+        let dir = metrics.path.with_extension("private");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("events.jsonl");
+        std::env::set_var("FREEHAND_GAP_METRICS_FILE", &path);
+        let agent = Agent::default();
+        let mut observation = BashAliasObservation::capture(
+            &agent,
+            Some("bash"),
+            &json!({"cmd": "secret-command", "timeout": 37}),
+        );
+        observation.dispatched("secret-command", 37);
+        drop(observation);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert!(!text.contains("secret-command"));
+        assert!(!text.contains("37"));
+        assert_eq!(crate::gap_metrics::report(&text).command.denominator(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gap_alias_execution_boundary_compares_original_with_actual_and_counts() {
+        let (h, _) = session("gap-alias-actual", json!({"shell": "bash"}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let _metrics = gap_alias_metrics_env();
+        // Simulate an incorrect first normalization. The second normalization cannot
+        // reconstruct the original aliases and must use the retained observation.
+        let original = json!({"cmd": "exit 0", "timeout": 5.9});
+        let observation = BashAliasObservation::capture(&agent, Some("bash"), &original);
+        let actual = obj(json!({"command": "exit 1", "timeout_s": "5"}));
+        let output = agent
+            .tool_bash_observed(&actual, 1, observation)
+            .await
+            .unwrap();
+        assert!(output.contains("[exit 1"), "{output}");
+        let events = agent.gap_alias_events.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec![
+                AliasEvent {
+                    family: AliasFamily::Command,
+                    source: AliasSource::Cmd,
+                    outcome: AliasOutcome::UnequalDispatched
+                },
+                AliasEvent {
+                    family: AliasFamily::Timeout,
+                    source: AliasSource::Timeout,
+                    outcome: AliasOutcome::Equal
+                },
+            ]
+        );
+        // Aggregate only the actual emitted event enums; no command/timeout values are serialized.
+        let lines: String = events
+            .iter()
+            .map(|event| format!("{}\n", json!({"kind": "alias", "event": event})))
+            .collect();
+        assert!(!lines.contains("exit"));
+        let report = crate::gap_metrics::report(&lines);
+        assert_eq!(report.command.denominator(), 1);
+        assert_eq!(report.command.unequal_dispatched, 1);
+        assert_eq!(report.command.failure_rate(), Some(1.0));
+        assert_eq!(report.timeout.denominator(), 1);
+        assert_eq!(report.timeout.unequal_dispatched, 0);
+        assert_eq!(report.timeout.failure_rate(), Some(0.0));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gap_alias_direct_rejection_abort_and_timeout_equivalence() {
+        let (h, _) = session(
+            "gap-alias-direct",
+            json!({"shell": "bash", "bash_timeout_s": " 5.9 "}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let _metrics = gap_alias_metrics_env();
+        for (i, args) in [
+            json!({"cmd":"exit 0", "timeout":"005"}),
+            json!({"script":"exit 0", "timeoutSeconds":5.9}),
+            json!({"cmd":"exit 0", "timeout_seconds":null}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(agent
+                .tool_bash(&obj(args), i + 1)
+                .await
+                .unwrap()
+                .contains("[exit 0"));
+        }
+        for args in [
+            json!({"cmd":"exit 0", "timeout":true}),
+            json!({"cmd":"exit 0", "timeout":0}),
+            json!({"cmd":"exit 0", "timeout":86401}),
+        ] {
+            let output = agent.tool_bash(&obj(args), 5).await.unwrap();
+            assert!(
+                output.contains("not run") || output.contains("nothing was run"),
+                "{output}"
+            );
+        }
+        agent.pre_bash_hook = Some(Box::new(|_| Some("blocked".into())));
+        assert!(agent
+            .tool_bash(&obj(json!({"script":"exit 0", "timeout_seconds":5})), 6)
+            .await
+            .unwrap()
+            .contains("blocked"));
+        agent.pre_bash_hook = None;
+        agent.out_dir = h.join("nonexistent-parent").join("outputs");
+        assert!(agent
+            .tool_bash(&obj(json!({"cmd":"exit 0", "timeout":5})), 7)
+            .await
+            .is_err());
+        let events = agent.gap_alias_events.lock().unwrap().clone();
+        assert_eq!(events.len(), 16);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.outcome == AliasOutcome::Equal)
+                .count(),
+            6
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.outcome == AliasOutcome::Invalid)
+                .count(),
+            3
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.outcome == AliasOutcome::Rejected)
+                .count(),
+            5
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.outcome == AliasOutcome::Unknown)
+                .count(),
+            2
+        );
+        for source in [
+            AliasSource::Cmd,
+            AliasSource::Script,
+            AliasSource::Timeout,
+            AliasSource::TimeoutSeconds,
+            AliasSource::TimeoutUnderscoreSeconds,
+        ] {
+            assert!(events
+                .iter()
+                .any(|event| event.source == source && event.outcome == AliasOutcome::Equal));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gap_alias_cancelled_gate_records_unknown_without_running() {
+        let (h, _) = session("gap-alias-cancel", json!({"shell": "bash"}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let _metrics = gap_alias_metrics_env();
+        agent.tools_gate = Some(Arc::new(AtomicBool::new(false)));
+        agent.cancel();
+        assert!(matches!(
+            agent
+                .tool_bash(&obj(json!({"cmd":"exit 0", "timeout":5})), 1)
+                .await,
+            Err(AgentError::Cancelled)
+        ));
+        let events = agent.gap_alias_events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events
+            .iter()
+            .all(|event| event.outcome == AliasOutcome::Unknown));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gap_alias_dispatch_records_each_family_once_even_on_prevalidation_failure() {
+        let (h, _) = session("gap-alias-dispatch", json!({"shell": "bash"}));
+        let mut agent = agent_at(&h);
+        let _metrics = gap_alias_metrics_env();
+        let args = [
+            json!({"cmd":"exit 0", "timeout":5}),
+            json!({"script":"exit 0", "timeoutSeconds":"bad"}),
+            json!({"command":null, "cmd":"exit 0", "timeout_seconds":5}),
+            json!({"cmd":"exit 0", "script":"exit 1", "timeout":5, "timeoutSeconds":6}),
+            json!([1]),
+        ];
+        let output: Vec<Value> = args
+            .iter()
+            .enumerate()
+            .map(|(i, arg)| {
+                json!({
+                    "type":"function_call", "id":format!("f-{i}"), "call_id":format!("c-{i}"),
+                    "name":"bash", "arguments":arg.to_string()
+                })
+            })
+            .collect();
+        scripted(
+            &mut agent,
+            vec![
+                Ok(json!({"status":"completed", "model":"fake", "usage":usage(), "output":output})),
+                Ok(say("done")),
+            ],
+        );
+        assert_eq!(agent.run().await.unwrap(), 0);
+        let events = agent.gap_alias_events.lock().unwrap().clone();
+        assert_eq!(events.len(), 8, "{events:?}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.outcome == AliasOutcome::Equal)
+                .count(),
+            2
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.outcome == AliasOutcome::Rejected)
+                .count(),
+            2
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.outcome == AliasOutcome::Invalid)
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.outcome == AliasOutcome::Conflict)
+                .count(),
+            2
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.outcome == AliasOutcome::CanonicalOverride)
+                .count(),
+            1
+        );
+        let lines: String = events
+            .iter()
+            .map(|event| format!("{}\n", json!({"kind": "alias", "event": event})))
+            .collect();
+        let report = crate::gap_metrics::report(&lines);
+        assert_eq!(report.command.denominator(), 1);
+        assert_eq!(report.timeout.denominator(), 1);
+        assert_eq!(
+            report.command.unequal_dispatched + report.timeout.unequal_dispatched,
+            0
+        );
+        assert!(report.global_completeness_unknown);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn p1_aliases_use_real_dispatch_and_direct_entry_validation() {
@@ -16981,12 +17705,17 @@ wait"#;
         let path = dir.join("out.txt");
         let all: Vec<u8> = (0..5_000_001u32).map(|i| (i % 251) as u8).collect();
         std::fs::write(&path, &all).unwrap();
-        assert_eq!(read_bash_output_capped(&path), cap_bash_output(all, &path));
+        let (capped, observed) = read_bash_output_capped_observed(&path);
+        assert_eq!(capped, cap_bash_output(all, &path));
+        assert_eq!(observed, Observation::Yes);
         std::fs::write(&path, b"short").unwrap();
-        assert_eq!(read_bash_output_capped(&path), b"short".to_vec());
         assert_eq!(
-            read_bash_output_capped(&dir.join("missing")),
-            Vec::<u8>::new()
+            read_bash_output_capped_observed(&path),
+            (b"short".to_vec(), Observation::No)
+        );
+        assert_eq!(
+            read_bash_output_capped_observed(&dir.join("missing")),
+            (Vec::<u8>::new(), Observation::Unknown)
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
