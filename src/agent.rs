@@ -14929,6 +14929,96 @@ wait"#;
         }
     }
 
+    // This is a sealed test replay, not an observer of arbitrary production reads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gap_controlled_reread_replay_reads_real_bash_archive() {
+        use crate::gap_reread::{
+            self, Candidate, Coverage, Delivery, Event, Fact, Integrity, Read, ReadOutcome, Tokens,
+        };
+        use std::io::{Cursor, Read as IoRead};
+
+        let (h, _) = session(
+            "gap-reread-controlled",
+            json!({"shell": "bash", "tool_output_max_chars": 80}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let command = "printf 'private-output-'; head -c 300 /dev/zero | tr '\\000' x";
+        let displayed = agent
+            .tool_bash(&obj(json!({"command": command})), 1)
+            .await
+            .unwrap();
+        assert!(
+            displayed.contains("chars truncated; full output:"),
+            "{displayed}"
+        );
+        let archive = std::fs::read(agent.out_path(1)).unwrap();
+        assert!(archive.starts_with(format!("$ {command}\nprivate-output-").as_bytes()));
+        assert!(archive.ends_with(&[b'x'; 300]));
+
+        // The replay owns an immutable snapshot; no uncontrolled reader is run.
+        // Sent is an explicit simulated premise, not a claim about real delivery.
+        let mut tokens = Tokens;
+        let session = tokens.session();
+        let archive_id = tokens.archive();
+        let generation = tokens.generation(archive_id);
+        let candidate = Candidate {
+            id: tokens.candidate(),
+            session,
+            archive: archive_id,
+            generation,
+            returned_at: Some(100),
+            delivery: Delivery::Sent,
+            byte_truncated: Fact::No,
+            char_truncated: Fact::Yes,
+            judge_omitted: Fact::No,
+            window: Integrity::Complete,
+            coverage: Coverage::ControlledComplete,
+        };
+        let mut reader = Cursor::new(archive.as_slice());
+        let mut contents = Vec::new();
+        reader.read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, archive);
+        let read = Event::Read(Read {
+            id: tokens.attempt(),
+            session,
+            archive: Some(archive_id),
+            generation: Some(generation),
+            at: Some(101),
+            outcome: ReadOutcome::Success,
+        });
+        let report = gap_reread::replay(
+            &[candidate],
+            &[read, read],
+            Integrity::Complete,
+            Integrity::Complete,
+        );
+        assert_eq!(
+            (
+                report.total.candidates,
+                report.total.valid,
+                report.total.successes,
+                report.total.attempted
+            ),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(report.total.success_rate(), Some(1.0));
+        let production_scope = Candidate {
+            delivery: Delivery::Unknown,
+            coverage: Coverage::ArbitraryBash,
+            ..candidate
+        };
+        let unknown = gap_reread::replay(
+            &[production_scope],
+            &[],
+            Integrity::Unknown,
+            Integrity::Unknown,
+        );
+        assert_eq!(unknown.total.success_rate(), None);
+        assert_eq!(unknown.eligibility_unknown, 1);
+    }
+
     // A child test process isolates the opt-in environment from unrelated tests.
     #[cfg(unix)]
     #[test]
