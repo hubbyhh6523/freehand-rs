@@ -1,7 +1,13 @@
 //! Read-only report of opted-in local observations, not population estimates.
 #[allow(dead_code)]
+#[path = "../gap_delivery.rs"]
+mod gap_delivery;
+#[allow(dead_code)]
 #[path = "../gap_metrics.rs"]
 mod gap_metrics;
+#[allow(dead_code)]
+#[path = "../osutil.rs"]
+mod osutil;
 
 use std::io::{self, Read};
 
@@ -11,22 +17,24 @@ const MAX_INPUT: u64 = 1024 * 1024 + 4;
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let archive = match args.as_slice() {
-        [] => false,
-        [mode] if mode == "--archive" => true,
+    let mode = match args.as_slice() {
+        [] => "metrics",
+        [mode] if mode == "--archive" => "archive",
+        [mode] if mode == "--health" => "health",
         _ => {
             eprintln!("Usage: freehand-gap-report < events.jsonl");
             eprintln!("       freehand-gap-report --archive < archive-events.jsonl");
+            eprintln!("       freehand-gap-report --health < health-events.jsonl");
             std::process::exit(2);
         }
     };
-    if let Err(error) = run(archive) {
+    if let Err(error) = run(mode) {
         eprintln!("Cannot read gap observations: {error}");
         std::process::exit(1);
     }
 }
 
-fn run(archive: bool) -> io::Result<()> {
+fn run(mode: &str) -> io::Result<()> {
     let mut bytes = Vec::new();
     io::stdin().lock().take(MAX_INPUT).read_to_end(&mut bytes)?;
     // An incomplete UTF-8 sequence at the input limit is truncated, not an
@@ -38,7 +46,10 @@ fn run(archive: bool) -> io::Result<()> {
         }
         Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
     };
-    let output = if archive {
+    let output = if mode == "health" {
+        gap_delivery::report_json(text.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid health log"))?
+    } else if mode == "archive" {
         gap_metrics::archive_report_json(text)
     } else {
         serde_json::json!({

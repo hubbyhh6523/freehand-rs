@@ -109,6 +109,96 @@ fn parse_log(input: &[u8]) -> Result<BTreeMap<(Id, Slot), Record>, DeliveryError
     Ok(seen)
 }
 
+/// Report only persisted, explicitly registered samples. This does not prove
+/// that the producer, monitor, or population was complete. Missing sampling
+/// records are unknown and no identifier or probe content appears in output.
+pub(crate) fn report_json(input: &[u8]) -> Result<serde_json::Value, DeliveryError> {
+    let entries = parse_log(input)?;
+    let mut events: BTreeMap<Id, BTreeMap<Slot, Record>> = BTreeMap::new();
+    for ((event, slot), record) in entries {
+        events.entry(event).or_default().insert(slot, record);
+    }
+    let mut recorded = 0usize;
+    let mut excluded = 0usize;
+    let mut eligible_instances = std::collections::BTreeSet::new();
+    let mut points = [(0usize, 0usize, 0usize, 0usize); 3]; // healthy, failed, unknown, censored
+    let mut joint = (0usize, 0usize, 0usize);
+    for slots in events.values() {
+        let Some(timeout) = slots.get(&Slot::Timeout) else {
+            continue;
+        };
+        recorded += 1;
+        let registered = slots
+            .get(&Slot::Registration)
+            .is_some_and(|r| r.instance == timeout.instance && r.state == State::Registered);
+        let baseline = slots
+            .get(&Slot::Baseline)
+            .is_some_and(|r| r.instance == timeout.instance && r.state == State::ConfirmedHealthy);
+        if !registered || !baseline {
+            excluded += 1;
+            continue;
+        }
+        eligible_instances.insert(timeout.instance);
+        let mut all_healthy = true;
+        let mut all_known = true;
+        for (idx, slot) in [Slot::AtOneSecond, Slot::AtTenSeconds, Slot::AtSixtySeconds]
+            .iter()
+            .enumerate()
+        {
+            let state = slots
+                .get(slot)
+                .filter(|r| r.instance == timeout.instance)
+                .map(|r| r.state)
+                .unwrap_or(State::Unknown);
+            match state {
+                State::ConfirmedHealthy => points[idx].0 += 1,
+                State::ConfirmedExit | State::ConfirmedReplacement => {
+                    points[idx].1 += 1;
+                    all_healthy = false;
+                }
+                State::Censored => {
+                    points[idx].3 += 1;
+                    all_known = false;
+                }
+                _ => {
+                    points[idx].2 += 1;
+                    all_known = false;
+                }
+            }
+        }
+        if !all_known {
+            joint.2 += 1;
+        } else if all_healthy {
+            joint.0 += 1;
+        } else {
+            joint.1 += 1;
+        }
+    }
+    fn metric(healthy: usize, failed: usize, unknown: usize, censored: usize) -> serde_json::Value {
+        let denominator = healthy + failed;
+        let total = denominator + unknown + censored;
+        serde_json::json!({
+            "healthy": healthy, "failed": failed, "unknown": unknown, "censored": censored,
+            "valid_denominator": denominator,
+            "health_rate": if denominator == 0 { None } else { Some(healthy as f64 / denominator as f64) },
+            "sample_coverage": if total == 0 { None } else { Some(denominator as f64 / total as f64) },
+        })
+    }
+    Ok(serde_json::json!({
+        "scope": "recorded_registered_timeout_events_only",
+        "recorded_timeouts": recorded,
+        "excluded_missing_registration_or_baseline": excluded,
+        "eligible_instances": eligible_instances.len(),
+        "at_1s": metric(points[0].0, points[0].1, points[0].2, points[0].3),
+        "at_10s": metric(points[1].0, points[1].1, points[1].2, points[1].3),
+        "at_60s": metric(points[2].0, points[2].1, points[2].2, points[2].3),
+        "joint": metric(joint.0, joint.1, joint.2, 0),
+        "overall_coverage": null,
+        "global_completeness_unknown": true,
+        "continuous_health_proven": false,
+    }))
+}
+
 /// An operator-created, private directory is opened without following symlinks.
 /// The file remains locked during scan, append and sync. All participants must
 /// use this protocol. It deliberately does not create directories or send data.
