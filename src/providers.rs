@@ -7821,6 +7821,57 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn gap_http_response_boundary_is_recorded_without_request_content() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "FREEHAND_GAP_HTTP_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir =
+                std::env::temp_dir().join(format!("freehand-gap-http-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let path = dir.join("events.jsonl");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "providers::tests::gap_http_response_boundary_is_recorded_without_request_content"])
+                .env(CHILD, "1")
+                .env("FREEHAND_GAP_METRICS_FILE", &path)
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (url, requests) = serve(static_handler(vec![reply(
+                200,
+                "text/event-stream",
+                &responses_sse("done"),
+            )]))
+            .await;
+            let mut agent = send_agent(&format!("{url}/v1"), json!({}));
+            Responses::send(&mut agent, &mut test_ctx(), Some("secret-key"), "api_key")
+                .await
+                .unwrap();
+            assert_eq!(requests.lock().unwrap().len(), 1);
+        });
+        let text = std::fs::read_to_string(std::env::var_os("FREEHAND_GAP_METRICS_FILE").unwrap())
+            .unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert_eq!(
+            text,
+            "{\"kind\":\"http_response\",\"event\":{\"status_class\":\"success\"}}\n"
+        );
+        assert!(!text.contains("secret-key"));
+        let report = crate::gap_metrics::report_json(&text);
+        assert_eq!(report["http_responses_observed"], 1);
+        assert_eq!(report["global_completeness_unknown"], true);
+    }
+
     #[tokio::test]
     async fn responses_send_streams_and_records_the_request() {
         let (url, requests) = serve(static_handler(vec![reply(

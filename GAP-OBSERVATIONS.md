@@ -11,7 +11,9 @@ Use `freehand-gap-report < /absolute/path/to/events.jsonl` to produce a JSON
 report of the original stream. The report includes per-family and per-source
 alias counts, valid comparison denominators, recorded-sample failure rates and
 comparison coverage, output truncation counts and delivery unknowns, and bash
-timeout trigger counts. A null rate means its denominator is zero or the rate
+timeout trigger counts, and client-observed HTTP response counts. The latter
+are not proof that a tool result was included, delivered to, or used by a model;
+WebSocket and SDK transports are not covered. A null rate means its denominator is zero or the rate
 is unavailable, not 0%. Completeness and missing-event coverage are unknown;
 `globally_missing_lines` is only a lower bound within the bounded input read by
 the reporting program, not the total missing input. Production reread and
