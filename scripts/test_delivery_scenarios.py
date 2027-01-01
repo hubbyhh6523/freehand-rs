@@ -267,6 +267,7 @@ exec sleep 300
             check(len(report['events']) == 1 and event['status'] == expected and
                   event['receiver_timeout'] == (mode == 'ack_lost'), str(report))
             check(event['sender_state'] == ('lost' if mode == 'lost' else 'intent'), str(report))
+            check(report['delivery_loss_rate'] == ({'lost': 1.0, 'unknown': None, 'ack_lost': 0.0}[mode]), str(report))
             check(report['overall_coverage'] is None and report['overall_completeness_unknown'], str(report))
             intent_records = lines(intent)
             check(intent_records and intent_records[0]['state'] == 'intent', 'missing persisted intent')

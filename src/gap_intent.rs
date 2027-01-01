@@ -291,6 +291,8 @@ pub(crate) fn report_json(
         "lost": lost,
         "unknown": unknown,
         "conflicts": conflicts,
+        "determinable_denominator": delivered + lost,
+        "delivery_loss_rate": if delivered + lost == 0 { None } else { Some(lost as f64 / (delivered + lost) as f64) },
         "determinable_intent_coverage": if total == 0 { None } else { Some((delivered + lost) as f64 / total as f64) },
         "outside_intent": outside.len(),
         "outside_intent_status": "unknown",
@@ -497,6 +499,8 @@ mod tests {
         assert_eq!(report["unknown"], 2);
         assert_eq!(report["conflicts"], 1);
         assert_eq!(report["determinable_intent_coverage"], 1.0 / 3.0);
+        assert_eq!(report["determinable_denominator"], 1);
+        assert_eq!(report["delivery_loss_rate"], 0.0);
         assert_eq!(report["outside_intent"], 1);
         assert!(report["overall_coverage"].is_null());
         assert_eq!(report["events"][0]["status"], "unknown");
@@ -522,7 +526,10 @@ mod tests {
         assert_eq!(report["unknown"], 1);
         assert_eq!(report["delivered"], 0);
         assert_eq!(report["determinable_intent_coverage"], 0.5);
-        assert!(report_json(b"", b"").unwrap()["determinable_intent_coverage"].is_null());
+        assert_eq!(report["delivery_loss_rate"], 1.0);
+        let empty = report_json(b"", b"").unwrap();
+        assert!(empty["determinable_intent_coverage"].is_null());
+        assert!(empty["delivery_loss_rate"].is_null());
     }
 
     #[test]

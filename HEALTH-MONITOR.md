@@ -82,8 +82,9 @@ freehand-gap-report --delivery --health-log /private/health/health-events.jsonl 
 
 The report lists delivery status per persisted intent and reports
 `determinable_intent_coverage = (delivered + lost) / persisted_intents` (null
-when there are none). Lost and delivered counts are counts, not population
-rates. Events outside the intent log, pre-intent crashes and missing data mean
+when there are none). `delivery_loss_rate = lost / (delivered + lost)` is
+limited to determinable persisted intents and is null with no determinable
+events; unknown events are excluded, so this is not a population rate. Events outside the intent log, pre-intent crashes and missing data mean
 `overall_coverage` remains null. An acknowledged event whose receiver log is
 missing is conservatively unknown; inconsistent lost/receipt evidence is also
 unknown. The report requires complete unmodified logs; corrupted or partial
