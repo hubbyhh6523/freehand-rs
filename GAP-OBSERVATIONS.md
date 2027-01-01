@@ -45,9 +45,10 @@ unsafe paths, I/O failure, process termination or the cap. No collector here can
 measure all missing events. Retention, deletion, export, session/trash effects,
 instance identity, authorized probe protocol and external monitoring are
 **pending product confirmation**; the program does not delete these files.
-An independent opt-in health monitor and automatic probes now exist; see
-`HEALTH-MONITOR.md` for their separate scope and limits. Never interpret an
-unobserved read or probe as an observed failure.
+A separate opt-in health-monitor path is documented in
+`HEALTH-MONITOR.md`; it does not provide tool-result dispatch evidence or
+complete read coverage. Never interpret an unobserved read or probe as an
+observed failure.
 
 
 ## Truncated-output reread observations
@@ -59,28 +60,33 @@ monotonic event times, read source/outcome and explicit window/end and drop
 markers. It does not write commands, output, paths or snapshot IDs. These
 pseudonymous IDs and timings are still sensitive metadata. The stream is opt-in,
 limited to 8 MiB per observer, synchronously written, and not automatically
-removed; configure retention and disk limits before use. Startup or I/O failure
-can prevent creation or completion of a stream; a lost entire stream is not
-discoverable by listing the directory.
+removed. The 8 MiB limit is only a per-observer write cap: there is no automatic
+30-day rotation or capacity-based rotation. Configure retention and disk limits
+before use; do not describe rotation or retention as implemented. Startup or I/O
+failure can prevent creation or completion of a stream; a lost entire stream is
+not discoverable by listing the directory.
 
 `freehand-gap-report --read-observations /private/directory` summarizes only
 discovered streams. It rejects inconsistent sequences and treats missing ends,
 drops, corruption and duplicate identities as unknown. Open windows after a
 restart remain unknown, not no-read; the report cannot count missing files or
-writes before collection. A successful nonempty controlled snapshot page is an
-observed read of that captured copy, not proof of full archive reread; empty
-pages are unknown. An ordinary bash command, even literal cat, is not proof of
-which file or bytes were read and remains uncorrelated unknown.
+writes before collection. A successful nonempty controlled snapshot page is an observed read of that
+captured copy, not proof of full archive reread; empty pages are unknown. An
+ordinary bash command is not parsed by this observer. The observer records no
+command text, output or path; even literal `cat` is not proof of which file or
+bytes were read. Every ordinary-bash observation is `BashUnobserved` with an
+unknown outcome and remains uncorrelated unknown.
 
-The provisional production metric is verified successfully reread candidate
-results divided by eligible candidates with confirmed delivery, complete
-window and adequate read coverage, each truncated result counted once.
-Unknown eligibility, interrupted windows or insufficient coverage are excluded
-and separately counted; zero eligible denominator means null. Current delivery
-is always unknown, and ordinary bash coverage is incomplete, so
-`production_reread_rate` remains null. The report's `determinable_coverage`
-is only observed controlled-success candidates / discovered candidate records;
-it is not production eligibility coverage or a reread rate, and is null if the
-directory or streams are incomplete or no candidates exist. `overall_coverage`
-is independently null because complete population and pre-write losses cannot
-be established; a scoped rate would not establish overall coverage.
+The intended production metric is verified successfully reread candidate
+results divided by eligible candidates with confirmed tool-result dispatch, a
+complete window and adequate read coverage, each truncated result counted once.
+That eligibility is not currently established: tool-result dispatch evidence is
+not implemented here, and coverage evidence for ordinary bash and the complete
+read population is unavailable. Consequently the current determinable reread
+metric has no eligible candidates: its numerator is 0, its denominator is 0,
+and `determinable_reread_rate` is always null. `production_reread_rate` also
+remains null. Any `determinable_coverage` value is only descriptive coverage
+of discovered controlled-observation records, not dispatch coverage, production
+eligibility or a reread rate; it cannot supply the missing denominator and is
+null when discovery or evidence is incomplete. `overall_coverage` remains null
+because complete population and pre-write losses cannot be established.
