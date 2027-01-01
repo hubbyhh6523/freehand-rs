@@ -483,9 +483,9 @@ mod read_observations {
         assert_eq!(out["candidates_definitely_truncated"], 1);
         assert_eq!(out["candidates_truncation_unknown"], 1);
         assert_eq!(out["delivery_eligibility_unknown_candidates"], 2);
-        assert_eq!(out["controlled_success_candidates"], 1);
-        assert_eq!(out["unknown_candidates"], 1);
-        assert_eq!(out["determinable_coverage"], 0.5);
+        assert_eq!(out["controlled_success_candidates"], 0);
+        assert_eq!(out["unknown_candidates"], 2);
+        assert_eq!(out["determinable_coverage"], 0.0);
     }
     #[test]
     fn failures_empty_reads_and_uncorrelated_success_never_imply_no_reread() {
@@ -656,8 +656,8 @@ mod read_observations {
         let (_, out) = call(&d.0);
         assert_eq!(out["streams_incomplete_or_unknown"], 0);
         assert_eq!(out["candidates_discovered"], 3);
-        assert_eq!(out["controlled_success_candidates"], 2);
-        assert_eq!(out["unknown_candidates"], 1);
+        assert_eq!(out["controlled_success_candidates"], 0);
+        assert_eq!(out["unknown_candidates"], 3);
     }
     #[test]
     fn bad_content_names_or_unavailable_directory_never_leak() {

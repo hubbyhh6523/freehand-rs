@@ -5106,6 +5106,16 @@ fn bash_linux_timeout_tail(
 /// Choose the shell used by the bash tool. Unix keeps `bash -lc`; Windows defaults
 /// to `%COMSPEC% /D /S /C` and honours `shell` in config.json or FREEHAND_SHELL
 /// (`cmd`, `powershell`, or a bash path such as Git Bash).
+#[cfg(unix)]
+fn posix_shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+#[cfg(unix)]
+fn bash_command_in_workdir(command: &str, cwd: &str) -> String {
+    format!("cd -- {} && {command}", posix_shell_quote(cwd))
+}
+
 fn shell_invocation(cfg: &Map<String, Value>) -> (String, Vec<String>, &'static str) {
     #[cfg(not(windows))]
     {
@@ -11883,9 +11893,13 @@ impl Agent {
         let stderr = file.try_clone()?;
         let mut command = std::process::Command::new(&shell);
         crate::osutil::no_window(&mut command);
+        #[cfg(unix)]
+        let shell_command = bash_command_in_workdir(&cmd, &cwd);
+        #[cfg(not(unix))]
+        let shell_command = cmd.clone();
         command
             .args(&shell_args)
-            .arg(&cmd)
+            .arg(&shell_command)
             .current_dir(&cwd)
             .stdin(std::process::Stdio::null())
             .stdout(stdout)
@@ -14875,6 +14889,37 @@ mod tests {
         assert!(args.contains(&"-Command".to_string()));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn bash_workdir_prefix_quotes_paths_without_changing_the_command() {
+        let cwd = "/tmp/freehand work/it's here";
+        let command = "printf '%s' \"$PWD\"";
+        let wrapped = bash_command_in_workdir(command, cwd);
+        assert_eq!(
+            wrapped,
+            "cd -- '/tmp/freehand work/it'\"'\"'s here' && printf '%s' \"$PWD\""
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_tool_restores_workdir_after_login_profile_changes_directory() {
+        let (h, work) = session(
+            "bash-workdir-profile",
+            json!({"shell_environment_policy": {"exclude": ["SHELL_LOGGED_IN"]}}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let out = agent
+            .tool_bash(
+                &obj(json!({"command": "pwd", "timeout_s": 5, "description": "cwd"})),
+                1,
+            )
+            .await
+            .unwrap();
+        assert!(out.contains(work.to_string_lossy().as_ref()), "{out}");
+    }
+
     #[test]
     fn start_repairs_unpaired_calls_and_load_state_shapes() {
         // Unpaired call: repair inserts the error result, journals
@@ -16103,7 +16148,7 @@ mod tests {
         let mut agent = agent_at(&h);
         agent.start().unwrap();
         #[cfg(target_os = "linux")]
-        let command = "python3 -c 'import os,signal,time; signal.signal(signal.SIGINT, signal.SIG_DFL); open(\"pid.txt\",\"w\").write(str(os.getpid())); time.sleep(30)' & wait";
+        let command = "echo $$ > pid.txt; exec python3 -c 'import time; time.sleep(30)'";
         #[cfg(not(target_os = "linux"))]
         let command = "sleep 30 & echo $! > pid.txt; wait";
         let args = obj(json!({"command": command,

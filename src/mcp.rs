@@ -1784,8 +1784,7 @@ for line in sys.stdin:
         );
         assert_eq!(path.parent(), Some(Path::new("/tmp")));
         assert!(path.as_os_str().len() <= 96);
-        let root = temp_root("sockpath");
-        let home = root.join(".freehand");
+        let home = PathBuf::from("/tmp/freehand-mcp-test-short-home/.freehand");
         let path = socket_path_in(
             "server",
             &obj(json!({"command": "fake"})),
