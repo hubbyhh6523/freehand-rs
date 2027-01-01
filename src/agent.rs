@@ -2438,10 +2438,9 @@ impl UiTurnTrace {
     }
 }
 
-// Session-local reread observations. This deliberately does not use the replay or
-// persistence modules: a future sink can consume `events` plus `dropped`, but
-// must supply durable sequence/completeness and restart accounting of its own.
-// Events never contain command text, output, filesystem paths or snapshot IDs.
+// Reread observations contain no command text, output, paths or snapshot IDs.
+// The optional durable stream is independent of the single-window ledger:
+// candidate windows can overlap, and each has its own explicit end event.
 const READ_OBSERVATION_LIMIT: usize = 4096;
 const READ_WINDOW_LIMIT: usize = 128;
 const READ_WINDOW_MS: u64 = 600_000;
@@ -2513,6 +2512,172 @@ struct ReadWindow {
     snapshot_id: Option<String>,
 }
 
+// One private, append-only stream per observer. Unlike the sequential ledger,
+// this format preserves overlapping windows and every read observation. A
+// consumer must validate schema, consecutive sequence numbers, a final end
+// record, dropped counts, and each candidate's explicit window end. A missing
+// end or write failure is unknown, never evidence of no reread. Delivery is
+// currently unknown, so this stream alone cannot establish a production rate.
+const READ_STREAM_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+struct ReadObservationSink {
+    file: std::fs::File,
+    seq: u64,
+    bytes: u64,
+    failed: bool,
+}
+
+impl ReadObservationSink {
+    #[cfg(unix)]
+    fn open(directory: &Path) -> std::io::Result<Self> {
+        use std::ffi::CString;
+        use std::io::{Error, ErrorKind};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        use std::path::Component;
+
+        // Walk directory components by descriptor, refusing symlinks and
+        // unsafe writable ancestors; the target directory must be private.
+        let mut parts = directory.components();
+        if parts.next() != Some(Component::RootDir) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "absolute directory required",
+            ));
+        }
+        let root = unsafe {
+            libc::open(
+                c"/".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if root < 0 {
+            return Err(Error::last_os_error());
+        }
+        let mut dir = unsafe { std::fs::File::from_raw_fd(root) };
+        for part in parts {
+            let Component::Normal(name) = part else {
+                return Err(Error::new(ErrorKind::InvalidInput, "invalid directory"));
+            };
+            let name = CString::new(name.as_bytes())
+                .map_err(|_| Error::new(ErrorKind::InvalidInput, "invalid directory"))?;
+            let fd = unsafe {
+                libc::openat(
+                    dir.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY
+                        | libc::O_DIRECTORY
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC
+                        | libc::O_NONBLOCK,
+                )
+            };
+            if fd < 0 {
+                return Err(Error::last_os_error());
+            }
+            let next = unsafe { std::fs::File::from_raw_fd(fd) };
+            let md = next.metadata()?;
+            let sticky = md.mode() & 0o1000 != 0;
+            if (md.mode() & 0o022 != 0 && !sticky)
+                || (md.uid() == unsafe { libc::geteuid() } && md.mode() & 0o7000 != 0 && !sticky)
+            {
+                return Err(Error::new(ErrorKind::PermissionDenied, "unsafe directory"));
+            }
+            dir = next;
+        }
+        let md = dir.metadata()?;
+        if md.uid() != unsafe { libc::geteuid() }
+            || md.mode() & 0o077 != 0
+            || md.mode() & 0o7000 != 0
+        {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "private directory required",
+            ));
+        }
+        let id =
+            ReadObservationId::random().ok_or_else(|| Error::other("random ID unavailable"))?;
+        let name = format!(
+            "read-observation-{}.jsonl",
+            id.0.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        let name = CString::new(name).map_err(|_| Error::other("invalid file name"))?;
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_WRONLY
+                    | libc::O_APPEND
+                    | libc::O_CREAT
+                    | libc::O_EXCL
+                    | libc::O_NOFOLLOW
+                    | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(Error::last_os_error());
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        // Persist the new directory entry as well as the subsequent records.
+        // If directory sync is unavailable, leave an incomplete file rather
+        // than claim that a stream can be recovered after a crash.
+        dir.sync_all()?;
+        let mut sink = Self {
+            file,
+            seq: 0,
+            bytes: 0,
+            failed: false,
+        };
+        if !sink.append(json!({"kind": "stream_start"})) {
+            return Err(Error::other("cannot initialize observation stream"));
+        }
+        Ok(sink)
+    }
+
+    #[cfg(not(unix))]
+    fn open(_directory: &Path) -> std::io::Result<Self> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "observation stream unavailable",
+        ))
+    }
+
+    fn append(&mut self, payload: Value) -> bool {
+        if self.failed {
+            return false;
+        }
+        let record =
+            json!({"schema": "freehand-read-observation-v1", "seq": self.seq, "payload": payload});
+        let Ok(mut line) = serde_json::to_vec(&record) else {
+            self.failed = true;
+            return false;
+        };
+        line.push(b'\n');
+        let Some(next_bytes) = self.bytes.checked_add(line.len() as u64) else {
+            self.failed = true;
+            return false;
+        };
+        if next_bytes > READ_STREAM_MAX_BYTES || self.seq == u64::MAX {
+            self.failed = true;
+            return false;
+        }
+        if self
+            .file
+            .write_all(&line)
+            .and_then(|_| self.file.sync_data())
+            .is_err()
+        {
+            self.failed = true;
+            return false;
+        }
+        self.bytes = next_bytes;
+        self.seq += 1;
+        true
+    }
+}
+
 pub(crate) struct ReadObservations {
     origin: Instant,
     events: Vec<ReadMetricEvent>,
@@ -2520,6 +2685,17 @@ pub(crate) struct ReadObservations {
     // Saturating count of locally discarded events/windows or unavailable IDs;
     // crash, restart and a future sink's losses remain independently unknown.
     dropped: u64,
+    sink: Option<ReadObservationSink>,
+}
+
+impl Drop for ReadObservations {
+    fn drop(&mut self) {
+        if let Some(sink) = self.sink.as_mut() {
+            // Do not close outstanding windows: a dropped observer does not
+            // prove that its user/deadline/session boundary was observed.
+            sink.append(json!({"kind": "stream_end", "dropped": self.dropped, "open_windows": self.windows.len()}));
+        }
+    }
 }
 
 impl ReadObservations {
@@ -2529,6 +2705,22 @@ impl ReadObservations {
             events: Vec::new(),
             windows: Vec::new(),
             dropped: 0,
+            sink: None,
+        }
+    }
+
+    fn from_env() -> Self {
+        let mut observations = Self::new();
+        if let Some(directory) = std::env::var_os("FREEHAND_READ_OBSERVE_DIR") {
+            observations.sink = ReadObservationSink::open(Path::new(&directory)).ok();
+        }
+        observations
+    }
+
+    fn note_drop(&mut self) {
+        self.dropped = self.dropped.saturating_add(1);
+        if let Some(sink) = self.sink.as_mut() {
+            sink.append(json!({"kind": "observation_dropped", "total": self.dropped}));
         }
     }
 
@@ -2537,10 +2729,13 @@ impl ReadObservations {
     }
 
     fn emit(&mut self, event: ReadMetricEvent) {
+        if let Some(sink) = self.sink.as_mut() {
+            sink.append(json!({"kind": "observation", "event": &event}));
+        }
         if self.events.len() < READ_OBSERVATION_LIMIT {
             self.events.push(event);
         } else {
-            self.dropped = self.dropped.saturating_add(1);
+            self.note_drop();
         }
     }
 
@@ -2574,17 +2769,17 @@ impl ReadObservations {
             return;
         }
         if self.windows.len() >= READ_WINDOW_LIMIT {
-            self.dropped = self.dropped.saturating_add(1);
+            self.note_drop();
             return;
         }
         let Some(id) = ReadObservationId::random() else {
-            self.dropped = self.dropped.saturating_add(1);
+            self.note_drop();
             return;
         };
         if self.events.len() >= READ_OBSERVATION_LIMIT
             || self.events.iter().any(|event| matches!(event, ReadMetricEvent::Candidate { id: previous, .. } if *previous == id))
         {
-            self.dropped = self.dropped.saturating_add(1);
+            self.note_drop();
             return;
         }
         self.windows.push(ReadWindow {
@@ -2840,7 +3035,7 @@ impl Agent {
             output_snapshots: crate::gap_snapshot::Snapshots::default(),
             read_observations: (std::env::var_os("FREEHAND_READ_OBSERVE").as_deref()
                 == Some(std::ffi::OsStr::new("1")))
-            .then(ReadObservations::new),
+            .then(ReadObservations::from_env),
             #[cfg(test)]
             gap_alias_events: Arc::new(Mutex::new(Vec::new())),
         }
@@ -15372,6 +15567,173 @@ wait"#;
         }
     }
 
+    #[cfg(unix)]
+    fn read_observation_test_sink(tag: &str) -> (PathBuf, ReadObservationSink) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir(tag);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sink = ReadObservationSink::open(&dir).unwrap();
+        (dir, sink)
+    }
+
+    #[cfg(unix)]
+    fn read_observation_stream(dir: &Path) -> (String, Vec<Value>) {
+        let paths: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(paths.len(), 1);
+        let text = std::fs::read_to_string(&paths[0]).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        for (seq, record) in lines.iter().enumerate() {
+            assert_eq!(record["schema"], "freehand-read-observation-v1");
+            assert_eq!(record["seq"], seq);
+        }
+        (text, lines)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_observation_persists_overlapping_windows_and_unknown_reads() {
+        let (dir, sink) = read_observation_test_sink("read-persist-overlap");
+        let mut obs = ReadObservations::new();
+        obs.sink = Some(sink);
+        let definite = read_observation_output(Observation::No, Observation::Yes);
+        let unknown = read_observation_output(Observation::Unknown, Observation::No);
+        obs.candidate(100, definite, Some("PRIVATE_SNAPSHOT_ONE"));
+        obs.candidate(200, unknown, Some("PRIVATE_SNAPSHOT_TWO"));
+        obs.controlled(
+            201,
+            Some("PRIVATE_SNAPSHOT_ONE"),
+            ObservedReadResult::Success,
+        );
+        obs.controlled(
+            202,
+            Some("PRIVATE_SNAPSHOT_TWO"),
+            ObservedReadResult::Failure,
+        );
+        obs.ordinary_bash(203, "/bin/cat -- /PRIVATE_PATH");
+        obs.close(READ_WINDOW_MS + 100, None);
+        obs.close(READ_WINDOW_MS + 150, Some(ReadWindowEnd::NextUser));
+        drop(obs);
+        let (text, lines) = read_observation_stream(&dir);
+        for secret in [
+            "PRIVATE_SNAPSHOT_ONE",
+            "PRIVATE_SNAPSHOT_TWO",
+            "PRIVATE_PATH",
+            "/bin/cat",
+        ] {
+            assert!(!text.contains(secret));
+        }
+        assert_eq!(lines[0]["payload"]["kind"], "stream_start");
+        let events: Vec<_> = lines
+            .iter()
+            .filter_map(|line| {
+                (line["payload"]["kind"] == "observation").then_some(&line["payload"]["event"])
+            })
+            .collect();
+        assert_eq!(events.len(), 7);
+        assert_eq!(events[0]["kind"], "candidate");
+        assert_eq!(events[1]["kind"], "candidate");
+        assert_ne!(events[0]["id"], events[1]["id"]);
+        assert_eq!(events[0]["delivery"], "unknown");
+        assert_eq!(events[1]["byte_cap"], "unknown");
+        assert_eq!(events[2]["candidate"], events[0]["id"]);
+        assert_eq!(events[2]["outcome"], "Success");
+        assert_eq!(events[3]["candidate"], events[1]["id"]);
+        assert_eq!(events[3]["outcome"], "Failure");
+        assert!(events[4]["candidate"].is_null());
+        assert_eq!(events[4]["outcome"], "Unknown");
+        assert_eq!(events[5]["candidate"], events[0]["id"]);
+        assert_eq!(events[6]["candidate"], events[1]["id"]);
+        let end = &lines.last().unwrap()["payload"];
+        assert_eq!(end["kind"], "stream_end");
+        assert_eq!(end["dropped"], 0);
+        assert_eq!(end["open_windows"], 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_observation_incomplete_and_write_failure_remain_visible() {
+        let (dir, sink) = read_observation_test_sink("read-persist-open");
+        let mut obs = ReadObservations::new();
+        obs.sink = Some(sink);
+        obs.candidate(
+            0,
+            read_observation_output(Observation::Yes, Observation::No),
+            None,
+        );
+        drop(obs);
+        let (_, lines) = read_observation_stream(&dir);
+        assert_eq!(lines.last().unwrap()["payload"]["open_windows"], 1);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let (dir, mut sink) = read_observation_test_sink("read-persist-full");
+        sink.bytes = READ_STREAM_MAX_BYTES;
+        assert!(!sink.append(json!({"kind": "observation"})));
+        assert!(!sink.append(json!({"kind": "stream_end"})));
+        drop(sink);
+        let (_, lines) = read_observation_stream(&dir);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["payload"]["kind"], "stream_start");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_observation_reports_local_drops_without_closing_windows() {
+        let (dir, sink) = read_observation_test_sink("read-persist-dropped");
+        let mut obs = ReadObservations::new();
+        obs.sink = Some(sink);
+        for _ in 0..=READ_WINDOW_LIMIT {
+            obs.candidate(
+                10,
+                read_observation_output(Observation::Yes, Observation::No),
+                None,
+            );
+        }
+        assert_eq!(obs.dropped, 1);
+        drop(obs);
+        let (_, lines) = read_observation_stream(&dir);
+        assert!(lines
+            .iter()
+            .any(|line| line["payload"]["kind"] == "observation_dropped"
+                && line["payload"]["total"] == 1));
+        assert_eq!(lines.last().unwrap()["payload"]["dropped"], 1);
+        assert_eq!(
+            lines.last().unwrap()["payload"]["open_windows"],
+            READ_WINDOW_LIMIT
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_observation_sink_requires_private_nonsymlink_directory() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let (dir, sink) = read_observation_test_sink("read-persist-permissions");
+        drop(sink);
+        let path = std::fs::read_dir(&dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+        let link = dir.with_extension("link");
+        symlink(&dir, &link).unwrap();
+        assert!(ReadObservationSink::open(&link).is_err());
+        std::fs::remove_file(link).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ReadObservationSink::open(&dir).is_err());
+        assert!(ReadObservationSink::open(Path::new("relative-dir")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn read_observation_windows_boundaries_and_unknown_delivery() {
         let mut obs = ReadObservations::new();
@@ -15492,7 +15854,10 @@ wait"#;
         );
         let mut agent = agent_at(&h);
         agent.start().unwrap();
-        agent.read_observations = Some(ReadObservations::new());
+        let (stream_dir, sink) = read_observation_test_sink("read-real-persist");
+        let mut observations = ReadObservations::new();
+        observations.sink = Some(sink);
+        agent.read_observations = Some(observations);
         let command = "printf 'READ_PRIVATE_MARKER'; head -c 200 /dev/zero | tr '\\000' x";
         let shown = agent
             .tool_bash(&obj(json!({"command":command})), 1)
@@ -15568,6 +15933,33 @@ wait"#;
         ] {
             assert!(!json.contains(secret));
         }
+        agent.read_observations.take();
+        let (persisted, lines) = read_observation_stream(&stream_dir);
+        for secret in [
+            command,
+            "READ_PRIVATE_MARKER",
+            "PRIVATE_UNKNOWN_ID",
+            id,
+            h.to_str().unwrap(),
+        ] {
+            assert!(!persisted.contains(secret));
+        }
+        let events: Vec<_> = lines
+            .iter()
+            .filter_map(|line| line["payload"]["event"].as_object())
+            .collect();
+        assert!(events
+            .iter()
+            .any(|event| event.get("kind") == Some(&json!("candidate"))));
+        assert!(events.iter().any(|event| event.get("source")
+            == Some(&json!("ControlledSnapshot"))
+            && event.get("outcome") == Some(&json!("Success"))
+            && event.get("candidate").is_some_and(|id| !id.is_null())));
+        assert!(events.iter().any(|event| event.get("source")
+            == Some(&json!("ControlledSnapshot"))
+            && event.get("outcome") == Some(&json!("Failure"))
+            && event.get("candidate").is_some_and(|id| !id.is_null())));
+        std::fs::remove_dir_all(stream_dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -15576,7 +15968,10 @@ wait"#;
         let (h, _) = session("read-observation-bash", json!({"shell":"bash"}));
         let mut agent = agent_at(&h);
         agent.start().unwrap();
-        agent.read_observations = Some(ReadObservations::new());
+        let (stream_dir, sink) = read_observation_test_sink("read-real-persist");
+        let mut observations = ReadObservations::new();
+        observations.sink = Some(sink);
+        agent.read_observations = Some(observations);
         let file = h.join("private-input");
         std::fs::write(&file, "PRIVATE_CONTENT").unwrap();
         let command = format!("/bin/cat -- {}", file.display());
@@ -15619,6 +16014,23 @@ wait"#;
         assert!(!json.contains(&command));
         assert!(!json.contains("PRIVATE_CONTENT"));
         assert!(!json.contains(file.to_str().unwrap()));
+        agent.read_observations.take();
+        let (persisted, lines) = read_observation_stream(&stream_dir);
+        assert!(!persisted.contains(&command));
+        assert!(!persisted.contains("PRIVATE_CONTENT"));
+        assert!(!persisted.contains(file.to_str().unwrap()));
+        let cat_reads: Vec<_> = lines
+            .iter()
+            .filter_map(|line| {
+                let event = &line["payload"]["event"];
+                (event["source"] == "LiteralCat").then_some(event)
+            })
+            .collect();
+        assert_eq!(cat_reads.len(), 2);
+        assert!(cat_reads
+            .iter()
+            .all(|event| event["outcome"] == "Unknown" && event["candidate"].is_null()));
+        std::fs::remove_dir_all(stream_dir).unwrap();
     }
 
     // This is a sealed test replay, not an observer of arbitrary production reads.

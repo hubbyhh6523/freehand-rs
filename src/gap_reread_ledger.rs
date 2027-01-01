@@ -9,13 +9,21 @@
 //! determinate read evidence (`success` or `failure`); its denominator is the
 //! number of candidates in valid closed windows.  `success_rate` uses the
 //! number of successful reads over the number of determinate read evidences.
+//! These are descriptive statistics for recorded, valid closed sample windows only;
+//! they are not production-wide coverage or success metrics. Excluded, interrupted,
+//! missing and unsampled observations cannot be inferred from them.
 //! Both ratios preserve their integer numerator and denominator and return
 //! `None` instead of inventing a value when the denominator is zero.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::{
+    fs::{MetadataExt, OpenOptionsExt},
+    io::AsRawFd,
+};
+use std::path::Path;
 
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::de::Error as DeError;
@@ -247,6 +255,7 @@ enum Event {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Record {
     schema_version: u8,
+    sequence: u64,
     #[serde(flatten)]
     event: Event,
 }
@@ -269,6 +278,7 @@ struct Scan {
     report: Report,
     active: Option<ActiveWindow>,
     writable: bool,
+    next_sequence: u64,
 }
 
 impl Default for Scan {
@@ -280,6 +290,7 @@ impl Default for Scan {
             },
             active: None,
             writable: true,
+            next_sequence: 1,
         }
     }
 }
@@ -287,21 +298,22 @@ impl Default for Scan {
 /// A durable JSONL ledger.  The path is an operational handle only; it is
 /// never serialized into a record or returned in a report.
 pub struct RereadLedger {
-    path: PathBuf,
+    file: File,
     scan: Scan,
+    recovered_active: bool,
 }
 
 impl RereadLedger {
     /// Open or create a ledger and recover its durable state.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LedgerError> {
-        let path = path.as_ref().to_path_buf();
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .read(true)
-            .open(&path)?;
-        let scan = scan_path(&path)?;
-        Ok(Self { path, scan })
+        let file = open_locked(path.as_ref(), true)?;
+        let scan = scan_file(&file)?;
+        let recovered_active = scan.active.is_some();
+        Ok(Self {
+            file,
+            scan,
+            recovered_active,
+        })
     }
 
     /// Start one sequential sampling window.
@@ -369,7 +381,9 @@ impl RereadLedger {
     pub fn record_restart(&mut self, status: RestartStatus) -> Result<(), LedgerError> {
         self.refresh()?;
         self.ensure_writable()?;
-        self.append(Event::Restart { status })
+        self.append(Event::Restart { status })?;
+        self.recovered_active = false;
+        Ok(())
     }
 
     /// End the current window.  Only ended, non-duplicate windows are counted.
@@ -395,6 +409,12 @@ impl RereadLedger {
 
     fn ensure_active(&self, operation: &'static str) -> Result<(), LedgerError> {
         self.ensure_writable()?;
+        if self.recovered_active {
+            return Err(LedgerError::InvalidState {
+                operation,
+                reason: "recovered window requires a restart marker",
+            });
+        }
         if self.scan.active.is_some() {
             Ok(())
         } else {
@@ -435,46 +455,100 @@ impl RereadLedger {
         self.ensure_writable()?;
         let record = Record {
             schema_version: SCHEMA_VERSION,
+            sequence: self.scan.next_sequence,
             event,
         };
         let mut line = serde_json::to_vec(&record)?;
         line.push(b'\n');
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        file.write_all(&line)?;
-        file.sync_data()?;
+        self.file.write_all(&line)?;
+        self.file.sync_data()?;
         self.refresh()
     }
 
     fn refresh(&mut self) -> Result<(), LedgerError> {
-        self.scan = scan_path(&self.path)?;
+        self.scan = scan_file(&self.file)?;
         Ok(())
     }
 }
 
 /// Aggregate a ledger without keeping a writable handle open.
 pub fn aggregate(path: impl AsRef<Path>) -> Result<Report, LedgerError> {
-    Ok(scan_path(path.as_ref())?.report)
+    let file = open_locked(path.as_ref(), false)?;
+    Ok(scan_file(&file)?.report)
 }
 
-fn scan_path(path: &Path) -> Result<Scan, LedgerError> {
-    let file = File::open(path)?;
+// Cooperating readers and writers hold the same non-blocking exclusive lock for
+// the lifetime of their handle. Symlinks and non-private existing files are refused.
+#[cfg(unix)]
+fn open_locked(path: &Path, create: bool) -> Result<File, LedgerError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(create)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.mode() & 0o077 != 0
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.nlink() != 1
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "ledger must be a private, owned regular file without hard links",
+        )
+        .into());
+    }
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_locked(_path: &Path, _create: bool) -> Result<File, LedgerError> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "private locking is unsupported on this platform",
+    )
+    .into())
+}
+
+fn scan_file(file: &File) -> Result<Scan, LedgerError> {
+    let mut file = file.try_clone()?;
+    file.seek(SeekFrom::Start(0))?;
     scan_reader(BufReader::new(file))
 }
 
-fn scan_reader<R: BufRead>(reader: R) -> Result<Scan, LedgerError> {
+fn scan_reader<R: BufRead>(mut reader: R) -> Result<Scan, LedgerError> {
     let mut scan = Scan::default();
-    for line in reader.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
+    loop {
+        let mut line = Vec::new();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if line.last() != Some(&b'\n') {
             mark_corrupt(&mut scan);
             break;
         }
-        let record = match serde_json::from_str::<Record>(&line) {
-            Ok(record) if record.schema_version == SCHEMA_VERSION => record,
-            Ok(_) | Err(_) => {
+        let record = match serde_json::from_slice::<Record>(&line) {
+            Ok(record)
+                if record.schema_version == SCHEMA_VERSION
+                    && record.sequence == scan.next_sequence
+                    && serde_json::from_slice::<serde_json::Value>(&line).ok()
+                        == serde_json::to_value(&record).ok() =>
+            {
+                record
+            }
+            _ => {
+                mark_corrupt(&mut scan);
+                break;
+            }
+        };
+        scan.next_sequence = match scan.next_sequence.checked_add(1) {
+            Some(next) => next,
+            None => {
                 mark_corrupt(&mut scan);
                 break;
             }
@@ -486,14 +560,9 @@ fn scan_reader<R: BufRead>(reader: R) -> Result<Scan, LedgerError> {
     }
     if scan.active.is_some() {
         scan.report.unclosed_windows += 1;
-        scan.report.quality = if scan.report.quality == DataQuality::Corrupt {
-            DataQuality::Corrupt
-        } else {
-            DataQuality::Incomplete
-        };
-        // Keep the active window in the recovered state. It is excluded from
-        // aggregates because only WindowEnded folds candidate states into the
-        // report, but the caller can explicitly record a restart and recover.
+        if scan.report.quality != DataQuality::Corrupt {
+            scan.report.quality = DataQuality::Unknown;
+        }
     }
     Ok(scan)
 }
@@ -546,6 +615,7 @@ fn apply_event(scan: &mut Scan, event: Event) {
         Event::Restart { .. } => {
             if scan.active.take().is_some() {
                 scan.report.restarted_windows += 1;
+                scan.report.quality = DataQuality::Unknown;
             }
         }
         Event::WindowEnded => {
@@ -615,9 +685,10 @@ fn mark_invalid(scan: &mut Scan) {
 mod tests {
     use super::*;
     use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    static NEXT_PATH: AtomicU64 = AtomicU64::new(0);
+    static NEXT_PATH: AtomicUsize = AtomicUsize::new(0);
 
     fn path(name: &str) -> PathBuf {
         let suffix = NEXT_PATH.fetch_add(1, Ordering::Relaxed);
@@ -720,6 +791,7 @@ mod tests {
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();
         let duplicate = serde_json::to_vec(&Record {
             schema_version: SCHEMA_VERSION,
+            sequence: 3,
             event: Event::Candidate {
                 candidate_id: id(6),
             },
@@ -733,6 +805,7 @@ mod tests {
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();
         let end = serde_json::to_vec(&Record {
             schema_version: SCHEMA_VERSION,
+            sequence: 4,
             event: Event::WindowEnded,
         })
         .unwrap();
@@ -740,7 +813,7 @@ mod tests {
         file.write_all(b"\n").unwrap();
         file.sync_data().unwrap();
         drop(file);
-        let report = aggregate(&path).unwrap();
+        let report = ledger.report().unwrap();
         assert_eq!((report.valid_windows, report.candidates), (0, 0));
         assert_eq!(report.duplicate_records, 1);
         fs::remove_file(path).unwrap();
@@ -759,7 +832,7 @@ mod tests {
             .unwrap()
             .write_all(b"{\"kind\":\"read_evidence\",\"outcome\":\"success\"}\n")
             .unwrap();
-        let report = aggregate(&path).unwrap();
+        let report = ledger.report().unwrap();
         assert_eq!((report.successes, report.candidates), (1, 1));
         assert_eq!(report.corrupt_records, 1);
         assert_eq!(report.quality, DataQuality::Corrupt);
@@ -800,6 +873,70 @@ mod tests {
         assert!(!text.contains("output"));
         assert!(text.contains("candidate_id"));
         assert!(text.contains("read_evidence"));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn recovery_cannot_finish_interrupted_window() {
+        let (path, mut ledger) = closed_ledger("no-false-close");
+        ledger.start_window().unwrap();
+        ledger.record_candidate(id(11)).unwrap();
+        ledger.record_read(id(11), ReadEvidence::Success).unwrap();
+        drop(ledger);
+        let mut ledger = RereadLedger::open(&path).unwrap();
+        assert!(ledger.end_window().is_err());
+        assert!(ledger.record_candidate(id(12)).is_err());
+        assert_eq!(ledger.report().unwrap().quality, DataQuality::Unknown);
+        ledger.record_restart(RestartStatus::Unknown).unwrap();
+        let report = ledger.report().unwrap();
+        assert_eq!(
+            (
+                report.valid_windows,
+                report.successes,
+                report.restarted_windows
+            ),
+            (0, 0, 1)
+        );
+        assert_eq!(report.quality, DataQuality::Unknown);
+        drop(ledger);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn detects_torn_missing_and_invalid_sequences() {
+        for (name, bytes) in [
+            ("torn", b"{\"schema_version\":1,\"sequence\":1,\"kind\":\"window_started\"}".as_slice()),
+            ("missing", b"{\"schema_version\":1,\"kind\":\"window_started\"}\n".as_slice()),
+            ("gap", b"{\"schema_version\":1,\"sequence\":2,\"kind\":\"window_started\"}\n".as_slice()),
+            ("invalid", b"{\"schema_version\":1,\"sequence\":-1,\"kind\":\"window_started\"}\n".as_slice()),
+            ("extra", b"{\"schema_version\":1,\"sequence\":1,\"kind\":\"window_started\",\"secret\":\"abc\"}\n".as_slice()),
+        ] {
+            let (path, ledger) = closed_ledger(name);
+            drop(ledger);
+            fs::write(&path, bytes).unwrap();
+            let mut ledger = RereadLedger::open(&path).unwrap();
+            assert_eq!(ledger.report().unwrap().quality, DataQuality::Corrupt, "{name}");
+            assert!(ledger.start_window().is_err());
+            drop(ledger);
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_file_and_exclusive_handles() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let (path, ledger) = closed_ledger("private");
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o077, 0);
+        assert!(RereadLedger::open(&path).is_err());
+        assert!(aggregate(&path).is_err());
+        drop(ledger);
+        let link = path.with_extension("link");
+        symlink(&path, &link).unwrap();
+        assert!(RereadLedger::open(&link).is_err());
+        fs::remove_file(link).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(RereadLedger::open(&path).is_err());
         fs::remove_file(path).unwrap();
     }
 
