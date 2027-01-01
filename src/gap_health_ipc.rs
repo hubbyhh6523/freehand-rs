@@ -217,7 +217,7 @@ async fn handle_request(
             let Some(event) = token_event(&call_token) else {
                 return Response::error("invalid_request");
             };
-            match crate::gap_delivery::has_timeout(log_directory, event) {
+            match crate::gap_delivery::has_timeout(log_directory, event, triggered_at_boot_nanos) {
                 Ok(true) => return Response::ok("scheduled"),
                 Err(_) => return Response::error("delivery_unknown"),
                 Ok(false) => {}
@@ -336,7 +336,7 @@ async fn handle_request(
             else {
                 return Response::error("unknown");
             };
-            match bound.call.trigger(triggered) {
+            match bound.call.trigger(triggered, Some(triggered_boot_nanos)) {
                 Ok(scheduled) => {
                     // The caller receives an acknowledgement without waiting
                     // for any future probe or delivery window.

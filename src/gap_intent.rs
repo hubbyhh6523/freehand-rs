@@ -331,6 +331,7 @@ mod tests {
             instance: crate::gap_delivery::Id([99; 16]),
             slot,
             state,
+            triggered_at_boot_nanos: None,
         };
         format!("{}\n", serde_json::to_string(&record).unwrap())
     }

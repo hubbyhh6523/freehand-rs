@@ -62,6 +62,7 @@ impl RegisteredService {
                 instance: self.instance,
                 slot,
                 state,
+                triggered_at_boot_nanos: None,
             },
         )
         .map_err(MonitorError::Delivery)
@@ -100,9 +101,23 @@ impl BoundCall {
     /// The trigger time must be captured at the actual timeout, not receipt.
     /// This async method must run outside the bash cleanup path. The result is
     /// a local receipt only; missing delivery and process crashes remain unknown.
-    pub(crate) fn trigger(self, triggered: Instant) -> Result<ScheduledCall, MonitorError> {
-        self.service
-            .record(self.event, Slot::Timeout, State::Unknown)?;
+    pub(crate) fn trigger(
+        self,
+        triggered: Instant,
+        boot_nanos: Option<u64>,
+    ) -> Result<ScheduledCall, MonitorError> {
+        gap_delivery::accept(
+            &self.service.log_directory,
+            Record {
+                version: 1,
+                event: self.event,
+                instance: self.service.instance,
+                slot: Slot::Timeout,
+                state: State::Unknown,
+                triggered_at_boot_nanos: boot_nanos,
+            },
+        )
+        .map_err(MonitorError::Delivery)?;
         Ok(ScheduledCall {
             service: self.service,
             event: self.event,
@@ -111,7 +126,7 @@ impl BoundCall {
     }
 
     pub(crate) async fn observe(self, triggered: Instant) -> Result<(), MonitorError> {
-        self.trigger(triggered)?.deliver().await
+        self.trigger(triggered, None)?.deliver().await
     }
 }
 

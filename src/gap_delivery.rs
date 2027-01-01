@@ -46,11 +46,16 @@ pub(crate) struct Record {
     pub(crate) instance: Id,
     pub(crate) slot: Slot,
     pub(crate) state: State,
+    /// Captured boot-clock trigger, present only for timeout receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) triggered_at_boot_nanos: Option<u64>,
 }
 
 impl Record {
     fn valid(&self) -> bool {
-        if self.version != 1 {
+        if self.version != 1
+            || (self.slot != Slot::Timeout && self.triggered_at_boot_nanos.is_some())
+        {
             return false;
         }
         match self.slot {
@@ -212,13 +217,17 @@ pub(crate) fn report_json(input: &[u8]) -> Result<serde_json::Value, DeliveryErr
 /// use this protocol. It deliberately does not create directories or send data.
 #[cfg(unix)]
 pub(crate) fn accept(directory: &Path, record: Record) -> Result<Receipt, DeliveryError> {
-    access(directory, Some(record), record.event)?.ok_or(DeliveryError::Corrupt)
+    access(directory, Some(record), record.event, None)?.ok_or(DeliveryError::Corrupt)
 }
 
 /// Check a timeout receipt under the same lock and durability rules as writes.
 #[cfg(unix)]
-pub(crate) fn has_timeout(directory: &Path, event: Id) -> Result<bool, DeliveryError> {
-    Ok(access(directory, None, event)?.is_some())
+pub(crate) fn has_timeout(
+    directory: &Path,
+    event: Id,
+    timestamp: u64,
+) -> Result<bool, DeliveryError> {
+    Ok(access(directory, None, event, Some(timestamp))?.is_some())
 }
 
 #[cfg(unix)]
@@ -226,6 +235,7 @@ fn access(
     directory: &Path,
     record: Option<Record>,
     event: Id,
+    timestamp: Option<u64>,
 ) -> Result<Option<Receipt>, DeliveryError> {
     use std::ffi::CString;
     use std::fs::File;
@@ -327,7 +337,10 @@ fn access(
             .map_err(DeliveryError::Unknown)?;
         let seen = parse_log(&input)?;
         let Some(record) = record else {
-            if seen.contains_key(&(event, Slot::Timeout)) {
+            if let Some(receipt) = seen.get(&(event, Slot::Timeout)) {
+                if receipt.triggered_at_boot_nanos != timestamp {
+                    return Err(DeliveryError::Conflict);
+                }
                 file.sync_all().map_err(DeliveryError::Unknown)?;
                 dir.sync_all().map_err(DeliveryError::Unknown)?;
                 return Ok(Some(Receipt::AlreadyPresent));
@@ -359,7 +372,11 @@ fn access(
 }
 
 #[cfg(not(unix))]
-pub(crate) fn has_timeout(_directory: &Path, _event: Id) -> Result<bool, DeliveryError> {
+pub(crate) fn has_timeout(
+    _directory: &Path,
+    _event: Id,
+    _timestamp: u64,
+) -> Result<bool, DeliveryError> {
     Err(DeliveryError::Unknown(io::Error::new(
         io::ErrorKind::Unsupported,
         "secure receipt unavailable",
@@ -384,6 +401,7 @@ mod tests {
             instance: Id([2; 16]),
             slot: Slot::Timeout,
             state: State::Unknown,
+            triggered_at_boot_nanos: None,
         }
     }
     #[test]
