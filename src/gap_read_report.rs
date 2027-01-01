@@ -86,7 +86,7 @@ enum Event {
         _judge_omitted: Fact,
         delivery: Delivery,
         controlled_success: bool,
-        #[serde(default)]
+        #[serde(default = "coverage_unknown_by_default")]
         read_coverage_unknown: bool,
         reason: Reason,
     },
@@ -123,6 +123,11 @@ enum V2Payload {
     Observation { event: Event },
     ObservationDropped { total: u64 },
     StreamEnd { dropped: u64, open_windows: u64 },
+}
+
+// Old records did not carry coverage evidence; absence cannot prove coverage.
+fn coverage_unknown_by_default() -> bool {
+    true
 }
 
 // Serde normally treats a missing Option field as null; the writer always
@@ -706,7 +711,7 @@ mod tests {
             json!({"kind":"observation", "event":{
                 "kind":"candidate_closed", "at_ms":at_ms, "duration_ms":1,
                 "byte_cap":"yes", "char_truncated":"no", "judge_omitted":"no",
-                "delivery":delivery, "controlled_success":success, "reason":"NextUser"
+                "delivery":delivery, "controlled_success":success, "read_coverage_unknown":false, "reason":"NextUser"
             }})
         };
         let bytes = records(&[
@@ -743,6 +748,18 @@ mod tests {
         bad["event"]["candidate"] = json!(vec![0u8; 16]);
         assert!(!parse(&records(&[start(), bad, end()])).valid);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_closed_candidate_without_coverage_is_unknown() {
+        let closed = json!({"kind":"observation", "event": {
+            "kind":"candidate_closed", "at_ms":2, "duration_ms":1,
+            "byte_cap":"yes", "char_truncated":"no", "judge_omitted":"no",
+            "delivery":"sent", "controlled_success":true, "reason":"NextUser"
+        }});
+        let parsed = parse(&records(&[start(), closed, end()]));
+        assert!(parsed.valid);
+        assert!(parsed.candidates[0].read_coverage_unknown);
     }
 
     #[test]
@@ -799,7 +816,145 @@ mod tests {
     fn closed_payload(delivery: &str, success: bool, at_ms: u64) -> Value {
         json!({"kind":"candidate_closed", "at_ms":at_ms, "duration_ms":1,
             "byte_cap":"yes", "char_truncated":"no", "judge_omitted":"no",
-            "delivery":delivery, "controlled_success":success, "reason":"NextUser"})
+            "delivery":delivery, "controlled_success":success, "read_coverage_unknown":false, "reason":"NextUser"})
+    }
+
+    fn v2_test_report(case: &str, bytes: &[u8], unreadable_segment: bool) -> Value {
+        let dir = std::env::temp_dir().join(format!(
+            "freehand-read-report-v2-adversarial-{}-{case}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let stream_id = "0123456789abcdef0123456789abcdef";
+        let name = |segment: u64| format!("read-observation-{stream_id}-{segment:020}.jsonl");
+        std::fs::write(dir.join(name(0)), bytes).unwrap();
+        #[cfg(unix)]
+        if unreadable_segment {
+            std::os::unix::fs::symlink(dir.join(name(0)), dir.join(name(1))).unwrap();
+        }
+        #[cfg(not(unix))]
+        assert!(!unreadable_segment);
+        let report = report_json(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
+        report
+    }
+
+    fn v2_adversarial_baseline() -> String {
+        String::from_utf8(v2_records(
+            "0123456789abcdef0123456789abcdef",
+            0,
+            0,
+            &[
+                json!({"kind":"segment_start"}),
+                start(),
+                json!({"kind":"observation", "event":closed_payload("sent", true, 2)}),
+                json!({"kind":"observation", "event":{"kind":"read", "candidate":null,
+                    "at_ms":3, "source":"ControlledSnapshot", "outcome":"Success"}}),
+                end(),
+            ],
+        ))
+        .unwrap()
+    }
+
+    fn assert_v2_unknown(case: &str, bytes: &str, unreadable_segment: bool) {
+        let report = v2_test_report(case, bytes.as_bytes(), unreadable_segment);
+        assert_eq!(report["candidates_discovered"], 1, "{case}: {report}");
+        assert_eq!(
+            report["determinable_reread_denominator"], 0,
+            "{case}: {report}"
+        );
+        assert_eq!(
+            report["determinable_reread_numerator"], 0,
+            "{case}: {report}"
+        );
+        assert_eq!(
+            report["determinable_reread_unknown_candidates"], 1,
+            "{case}: {report}"
+        );
+        assert!(
+            report["determinable_reread_rate"].is_null(),
+            "{case}: {report}"
+        );
+        assert!(
+            report["streams_incomplete_or_unknown"].as_u64().unwrap() > 0,
+            "{case}: {report}"
+        );
+    }
+
+    #[test]
+    fn v2_malformed_records_do_not_enter_determinable_denominator() {
+        let baseline = v2_adversarial_baseline();
+        let report = v2_test_report("baseline", baseline.as_bytes(), false);
+        assert_eq!(report["determinable_reread_denominator"], 1);
+        assert_eq!(report["determinable_reread_numerator"], 1);
+        let cases = [
+            ("duplicate_outer", "\"seq\":3", "\"seq\":3,\"seq\":3"),
+            (
+                "duplicate_payload",
+                "\"event\":{\"kind\":\"read\"",
+                "\"event\":{\"kind\":\"read\"",
+            ),
+            ("duplicate_event", "\"at_ms\":3", "\"at_ms\":3,\"at_ms\":3"),
+            (
+                "duplicate_event_kind",
+                "\"kind\":\"read\"",
+                "\"kind\":\"read\",\"kind\":\"read\"",
+            ),
+            ("unknown_outer", "\"seq\":3", "\"extra\":1,\"seq\":3"),
+            (
+                "unknown_payload",
+                "\"event\":{\"kind\":\"read\"",
+                "\"extra\":1,\"event\":{\"kind\":\"read\"",
+            ),
+            ("unknown_event", "\"at_ms\":3", "\"extra\":1,\"at_ms\":3"),
+            (
+                "wrong_stream_id",
+                "\"stream_id\":\"0123456789abcdef0123456789abcdef\",\"segment\":0,\"seq\":3",
+                "\"stream_id\":\"ffffffffffffffffffffffffffffffff\",\"segment\":0,\"seq\":3",
+            ),
+            ("wrong_seq", "\"seq\":3", "\"seq\":99"),
+        ];
+        for (case, from, to) in cases {
+            assert!(
+                baseline.contains(from),
+                "missing replacement for {case}: {baseline}"
+            );
+            let replacement = if case == "duplicate_payload" {
+                // Duplicate the payload's event field without changing the recognized candidate.
+                let event = "\"event\":{\"kind\":\"read\",\"candidate\":null,\"at_ms\":3,\"source\":\"ControlledSnapshot\",\"outcome\":\"Success\"}";
+                assert!(baseline.contains(event));
+                baseline.replacen(event, &format!("{event},{event}"), 1)
+            } else {
+                baseline.replacen(from, to, 1)
+            };
+            assert_v2_unknown(case, &replacement, false);
+        }
+    }
+
+    #[test]
+    fn v2_extra_segment_boundaries_do_not_enter_determinable_denominator() {
+        let id = "0123456789abcdef0123456789abcdef";
+        for kind in ["segment_start", "segment_end"] {
+            let bytes = v2_records(
+                id,
+                0,
+                0,
+                &[
+                    json!({"kind":"segment_start"}),
+                    start(),
+                    json!({"kind":"observation", "event":closed_payload("sent", true, 2)}),
+                    json!({"kind":kind}),
+                    end(),
+                ],
+            );
+            assert_v2_unknown(kind, std::str::from_utf8(&bytes).unwrap(), false);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v2_unreadable_same_stream_segment_does_not_enter_determinable_denominator() {
+        assert_v2_unknown("symlink", &v2_adversarial_baseline(), true);
     }
 
     #[test]
