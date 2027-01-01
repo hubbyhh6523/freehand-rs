@@ -1,6 +1,6 @@
 //! Conservative, bounded summaries of the opt-in production read streams.
-//! The stream contains no evidence that every read mechanism was observed or
-//! that an output was delivered. Nothing from the input is copied to output.
+//! Anonymous closed-window records can attest delivery, but do not cover every
+//! read mechanism. Nothing from the input is copied to output.
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -77,6 +77,17 @@ enum Event {
         _judge_omitted: Fact,
         delivery: Delivery,
     },
+    CandidateClosed {
+        at_ms: u64,
+        duration_ms: u64,
+        byte_cap: Fact,
+        char_truncated: Fact,
+        #[serde(rename = "judge_omitted")]
+        _judge_omitted: Fact,
+        delivery: Delivery,
+        controlled_success: bool,
+        reason: Reason,
+    },
     Read {
         #[serde(deserialize_with = "required_option")]
         candidate: Option<Id>,
@@ -102,11 +113,12 @@ where
 }
 
 struct Candidate {
-    id: Id,
+    id: Option<Id>,
     start: u64,
     end: bool,
     success: bool,
     definite_truncation: bool,
+    delivery_sent: bool,
 }
 #[derive(Default)]
 struct Stream {
@@ -177,6 +189,7 @@ fn parse(bytes: &[u8]) -> Stream {
                 }
                 let time = match &event {
                     Event::Candidate { at_ms, .. }
+                    | Event::CandidateClosed { at_ms, .. }
                     | Event::Read { at_ms, .. }
                     | Event::WindowEnd { at_ms, .. } => *at_ms,
                 };
@@ -203,12 +216,46 @@ fn parse(bytes: &[u8]) -> Stream {
                         } else {
                             by_id.insert(id, stream.candidates.len());
                             stream.candidates.push(Candidate {
-                                id,
+                                id: Some(id),
                                 start: at_ms,
                                 end: false,
                                 success: false,
                                 definite_truncation: byte_cap == Fact::Yes
                                     || char_truncated == Fact::Yes,
+                                delivery_sent: false,
+                            });
+                        }
+                    }
+                    Event::CandidateClosed {
+                        at_ms,
+                        duration_ms,
+                        byte_cap,
+                        char_truncated,
+                        _judge_omitted: _,
+                        delivery,
+                        controlled_success,
+                        reason,
+                    } => {
+                        let valid_duration = match reason {
+                            Reason::Deadline => duration_ms == WINDOW_MS,
+                            Reason::NextUser | Reason::SessionEnd => duration_ms < WINDOW_MS,
+                        };
+                        if !valid_duration
+                            || duration_ms > at_ms
+                            || (byte_cap == Fact::No && char_truncated == Fact::No)
+                            || matches!(delivery, Delivery::NotSent)
+                            || stream.candidates.len() >= MAX_CANDIDATES
+                        {
+                            stream.valid = false;
+                        } else {
+                            stream.candidates.push(Candidate {
+                                id: None,
+                                start: at_ms - duration_ms,
+                                end: true,
+                                success: controlled_success,
+                                definite_truncation: byte_cap == Fact::Yes
+                                    || char_truncated == Fact::Yes,
+                                delivery_sent: matches!(delivery, Delivery::Sent),
                             });
                         }
                     }
@@ -370,15 +417,18 @@ pub(crate) fn report_json(directory: &Path) -> Value {
     let mut duplicate_streams = HashSet::<usize>::new();
     for (index, stream) in streams.iter().enumerate() {
         for c in &stream.candidates {
-            if let Some(previous) = owners.insert(c.id, index) {
-                duplicate_streams.insert(previous);
-                duplicate_streams.insert(index);
+            if let Some(id) = c.id {
+                if let Some(previous) = owners.insert(id, index) {
+                    duplicate_streams.insert(previous);
+                    duplicate_streams.insert(index);
+                }
             }
         }
     }
     let mut discovered = 0usize;
     let mut definite = 0usize;
     let mut success = 0usize;
+    let mut delivered = 0usize;
     let mut unknown = 0usize;
     let mut incomplete = unavailable;
     for (index, stream) in streams.iter().enumerate() {
@@ -392,6 +442,7 @@ pub(crate) fn report_json(directory: &Path) -> Value {
         for c in &stream.candidates {
             discovered += 1;
             definite += usize::from(good && c.definite_truncation);
+            delivered += usize::from(good && c.delivery_sent);
             if good && c.end && c.success {
                 success += 1;
             } else {
@@ -408,15 +459,15 @@ pub(crate) fn report_json(directory: &Path) -> Value {
         "schema": "freehand-read-report-v1",
         "scope": "discovered_local_read_observation_streams_only",
         "production_reread_rate": null,
-        // Delivery is never confirmed by v1 and arbitrary bash is not covered.
-        // Even an observed success is not a determinable eligible candidate.
+        // Arbitrary bash is not covered. Even a confirmed delivery and observed
+        // controlled success do not establish adequate read coverage.
         "determinable_reread_rate": null,
         "determinable_reread_numerator": 0,
         "determinable_reread_denominator": 0,
         "determinable_reread_coverage": coverage.map(|_| 0.0),
         "determinable_reread_coverage_definition": "determinable eligible candidates / discovered candidates; null when discovery or evidence is incomplete or no candidates exist; not population coverage",
         "determinable_reread_unknown_candidates": discovered,
-        "determinable_reread_rate_definition": "verified reread candidates / determinable eligible candidates; eligibility requires confirmed delivery, definite truncation, a complete window and adequate read coverage; v1 cannot establish delivery or ordinary bash coverage, so the denominator is zero and the rate is null",
+        "determinable_reread_rate_definition": "verified reread candidates / determinable eligible candidates; eligibility requires confirmed delivery, definite truncation, a complete window and adequate read coverage; ordinary bash coverage is not established, so the denominator is zero and the rate is null",
         "overall_coverage": null,
         "directory_listing_complete": listing_complete,
         "streams_discovered": streams.len() + unavailable,
@@ -424,12 +475,13 @@ pub(crate) fn report_json(directory: &Path) -> Value {
         "candidates_discovered": discovered,
         "candidates_definitely_truncated": definite,
         "candidates_truncation_unknown": discovered - definite,
-        "delivery_eligibility_unknown_candidates": discovered,
+        "delivery_confirmed_candidates": delivered,
+        "delivery_eligibility_unknown_candidates": discovered - delivered,
         "controlled_success_candidates": success,
         "unknown_candidates": unknown,
         "determinable_coverage": coverage,
         "determinable_coverage_definition": "candidates with determinable observed controlled success / discovered candidate records; null for incomplete stream discovery or evidence; not delivery or production eligibility coverage, overall_coverage, or read-mechanism coverage",
-        "limitations": "Delivery is unknown; arbitrary bash and missing streams are not covered. No observed success does not prove no reread. Corrupt, dropped or unfinished evidence is unknown. Counts can omit lost records and are not population estimates."
+        "limitations": "Unconfirmed delivery is unknown; arbitrary bash and missing streams are not covered. No observed success does not prove no reread. Corrupt, dropped or unfinished evidence is unknown. Counts can omit lost records and are not population estimates."
     })
 }
 
@@ -469,6 +521,40 @@ mod tests {
     }
     fn read() -> Value {
         json!({"kind":"observation", "event":{"kind":"read", "candidate":id(), "at_ms":1, "source":"ControlledSnapshot", "outcome":"Success"}})
+    }
+
+    #[test]
+    fn anonymous_closed_candidates_are_reported_conservatively() {
+        let closed = |delivery: &str, at_ms: u64| {
+            json!({"kind":"observation", "event":{
+                "kind":"candidate_closed", "at_ms":at_ms, "duration_ms":1,
+                "byte_cap":"yes", "char_truncated":"no", "judge_omitted":"no",
+                "delivery":delivery, "controlled_success":true, "reason":"NextUser"
+            }})
+        };
+        let bytes = records(&[start(), closed("sent", 2), closed("unknown", 3), end()]);
+        let stream = parse(&bytes);
+        assert!(stream.valid);
+        assert!(stream.candidates[0].delivery_sent);
+        assert!(!stream.candidates[1].delivery_sent);
+        assert!(stream.candidates.iter().all(|c| c.id.is_none()));
+        let dir =
+            std::env::temp_dir().join(format!("freehand-read-report-anon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("read-observation-00000000000000000000000000000000.jsonl"),
+            &bytes,
+        )
+        .unwrap();
+        let report = report_json(&dir);
+        assert_eq!(report["candidates_discovered"], 2);
+        assert_eq!(report["delivery_confirmed_candidates"], 1);
+        assert_eq!(report["delivery_eligibility_unknown_candidates"], 1);
+        assert_eq!(report["determinable_reread_denominator"], 0);
+        let mut bad = closed("sent", 2);
+        bad["event"]["candidate"] = json!(vec![0u8; 16]);
+        assert!(!parse(&records(&[start(), bad, end()])).valid);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

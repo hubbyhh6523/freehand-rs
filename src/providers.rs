@@ -3708,6 +3708,8 @@ pub struct SendCtx<'a> {
     pub account: Option<Account<'a>>,
     pub set_steer: Option<SetSteer<'a>>,
     pub client: Option<reqwest::Client>,
+    pub(crate) on_wire: Option<&'a mut (dyn FnMut(&Value) + Send)>,
+    pub(crate) on_generation: Option<&'a mut (dyn FnMut() + Send)>,
 }
 
 impl Default for SendCtx<'_> {
@@ -3721,6 +3723,8 @@ impl Default for SendCtx<'_> {
             account: None,
             set_steer: None,
             client: None,
+            on_wire: None,
+            on_generation: None,
         }
     }
 }
@@ -4117,6 +4121,18 @@ impl AnthropicStream {
         // it for the rest; checking once per event is the same point.
         if let Err(e) = ctx.check() {
             return Some(Err(e));
+        }
+        if get_str(&event, "type") == Some("message_start")
+            && event
+                .pointer("/message/id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            && event.pointer("/message/type").and_then(Value::as_str) == Some("message")
+            && event.pointer("/message/role").and_then(Value::as_str) == Some("assistant")
+        {
+            if let Some(on_generation) = ctx.on_generation.as_deref_mut() {
+                on_generation();
+            }
         }
         Anthropic::relay(&event, &mut self.kinds, ctx.listener(), &mut || {});
         match get_str(&event, "type").unwrap_or("") {
@@ -4708,6 +4724,9 @@ impl Responses {
         }
         agent.last_transport = "http".to_string();
         agent.response_started = false;
+        if let Some(on_wire) = ctx.on_wire.as_deref_mut() {
+            on_wire(&body);
+        }
         let mut sink = ResponsesStream::new();
         let out = post(agent, ctx, &url, &headers, &body, &mut sink).await?;
         check_json_reply(out, |d| {
@@ -5195,6 +5214,9 @@ impl Anthropic {
             http_error_from: 300,
             no_proxy: plan.loopback_no_proxy,
         };
+        if let Some(on_wire) = ctx.on_wire.as_deref_mut() {
+            on_wire(&wire);
+        }
         let mut sink = AnthropicStream::new();
         let started = Instant::now(); // generation time counts against the cache lifetime
         let out = match post_with(agent, ctx, &url, &headers, &wire, &mut sink, &options).await {

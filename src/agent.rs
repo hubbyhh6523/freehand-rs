@@ -2508,14 +2508,60 @@ struct ReadWindow {
     start_ms: u64,
     // Used only for in-memory correlation with the existing snapshot store.
     snapshot_id: Option<String>,
+    output: OutputEvent,
+    success: bool,
+    result: Option<Value>,
 }
 
-// One private, append-only stream per observer. Unlike the sequential ledger,
-// this format preserves overlapping windows and every read observation. A
-// consumer must validate schema, consecutive sequence numbers, a final end
-// record, dropped counts, and each candidate's explicit window end. A missing
-// end or write failure is unknown, never evidence of no reread. Delivery is
-// currently unknown, so this stream alone cannot establish a production rate.
+// Only exact, unique tool result instances in the final wire body count.
+fn included_candidate_results(
+    provider: Provider,
+    body: &Value,
+    candidates: &[(ReadObservationId, Value)],
+) -> Vec<ReadObservationId> {
+    candidates
+        .iter()
+        .filter_map(|(id, item)| {
+            let count = match provider {
+                Provider::Responses => body
+                    .get("input")
+                    .and_then(Value::as_array)
+                    .map(|items| items.iter().filter(|v| *v == item).count())
+                    .unwrap_or(0),
+                Provider::Anthropic => {
+                    let block = item.pointer("/content/0");
+                    body.get("messages")
+                        .and_then(Value::as_array)
+                        .map(|messages| {
+                            messages
+                                .iter()
+                                .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                                .filter_map(|m| m.get("content").and_then(Value::as_array))
+                                .flat_map(|blocks| blocks.iter())
+                                .filter(|v| Some(*v) == block)
+                                .count()
+                        })
+                        .unwrap_or(0)
+                }
+                _ => 0,
+            };
+            // Identical results or call IDs cannot establish which instance survived projection.
+            let ambiguous = candidates.iter().filter(|(_, other)| other == item).count() != 1;
+            (count == 1 && !ambiguous).then_some(*id)
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct DispatchEvidence {
+    wire_count: usize,
+    included: Vec<ReadObservationId>,
+    started: bool,
+}
+
+// Each closed window is persisted as an anonymous summary. A missing end,
+// dropped event or write failure is unknown, never evidence of no reread.
+// Ordinary bash coverage is still insufficient for a production rate.
 const READ_STREAM_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 struct ReadObservationSink {
@@ -2686,6 +2732,7 @@ pub(crate) struct ReadObservations {
     dropped: u64,
     sink: Option<ReadObservationSink>,
     session_ended: bool,
+    pending: Option<ReadObservationId>,
 }
 
 impl Drop for ReadObservations {
@@ -2709,6 +2756,7 @@ impl ReadObservations {
             dropped: 0,
             sink: None,
             session_ended: false,
+            pending: None,
         }
     }
 
@@ -2734,9 +2782,8 @@ impl ReadObservations {
 
     fn emit(&mut self, event: ReadMetricEvent) {
         self.session_ended = false;
-        if let Some(sink) = self.sink.as_mut() {
-            sink.append(json!({"kind": "observation", "event": &event}));
-        }
+        // Individual observations carry in-process correlation IDs. Persist only
+        // the anonymous, closed-window summary emitted by close().
         if self.events.len() < READ_OBSERVATION_LIMIT {
             self.events.push(event);
         } else {
@@ -2756,6 +2803,18 @@ impl ReadObservations {
             };
             if let Some((at_ms, reason)) = end {
                 let window = self.windows.remove(i);
+                if let Some(sink) = self.sink.as_mut() {
+                    sink.append(json!({"kind": "observation", "event": {
+                        "kind": "candidate_closed", "at_ms": at_ms,
+                        "duration_ms": at_ms.saturating_sub(window.start_ms),
+                        "byte_cap": window.output.byte_cap,
+                        "char_truncated": window.output.char_truncated,
+                        "judge_omitted": window.output.judge_omitted,
+                        "delivery": window.output.delivery,
+                        "controlled_success": window.success,
+                        "reason": reason
+                    }}));
+                }
                 self.emit(ReadMetricEvent::WindowEnd {
                     candidate: window.id,
                     at_ms,
@@ -2793,7 +2852,11 @@ impl ReadObservations {
             id,
             start_ms: at_ms,
             snapshot_id: snapshot_id.map(str::to_owned),
+            output,
+            success: false,
+            result: None,
         });
+        self.pending = Some(id);
         self.emit(ReadMetricEvent::Candidate {
             id,
             at_ms,
@@ -2818,12 +2881,34 @@ impl ReadObservations {
                 Some(first.id)
             }
         });
+        if outcome == ObservedReadResult::Success {
+            if let Some(window) = self.windows.iter_mut().find(|w| Some(w.id) == candidate) {
+                window.success = true;
+            }
+        }
         self.emit(ReadMetricEvent::Read {
             candidate,
             at_ms,
             source: ObservedReadSource::ControlledSnapshot,
             outcome,
         });
+    }
+
+    fn bind_pending(&mut self, item: &Value) {
+        if let Some(id) = self.pending.take() {
+            if let Some(window) = self.windows.iter_mut().find(|w| w.id == id) {
+                window.result = Some(item.clone());
+            }
+        }
+    }
+
+    fn confirmed(&mut self, ids: &[ReadObservationId]) {
+        for window in &mut self.windows {
+            if ids.contains(&window.id) {
+                window.output.delivery = Delivery::Sent;
+                window.result = None;
+            }
+        }
     }
 
     fn ordinary_bash(&mut self, at_ms: u64) {
@@ -7247,6 +7332,11 @@ impl Agent {
             trace.edit(self.meta_i64("turn"), when, &old, &items);
         }
         let new_len = items.len();
+        if let Some(obs) = self.read_observations.as_mut() {
+            for window in &mut obs.windows {
+                window.result = None;
+            }
+        }
         self.items = items;
         self.items.extend(tail.iter().cloned());
         self.transcript_load_error = None;
@@ -7814,7 +7904,7 @@ impl Agent {
     }
 
     async fn send_once(&mut self, token: Option<&str>, kind: &str) -> Result<Value, ProviderError> {
-        self.send_once_deferred(token, kind, false).await
+        self.send_once_deferred(token, kind, false, false).await
     }
 
     async fn send_once_deferred(
@@ -7822,6 +7912,7 @@ impl Agent {
         token: Option<&str>,
         kind: &str,
         defer_thought_commit: bool,
+        allow_dispatch: bool,
     ) -> Result<Value, ProviderError> {
         let t1 = now();
         let ui_conversation = self.ui_turn.is_some()
@@ -7840,6 +7931,38 @@ impl Agent {
         }
         self.response_started = false;
         self.last_transport = "http".to_string();
+        let provider = self.provider;
+        let eligible = allow_dispatch
+            && !self.compacting
+            && self.handoff.is_none()
+            && self.purpose == handoff::RequestPurpose::Conversation
+            && matches!(self.request_items(), std::borrow::Cow::Borrowed(_))
+            && match provider {
+                Provider::Responses => !Responses::steerable(self),
+                Provider::Anthropic => true,
+                _ => false,
+            };
+        let candidates: Vec<_> = if eligible {
+            self.read_observations
+                .as_ref()
+                .map(|o| {
+                    o.windows
+                        .iter()
+                        .filter_map(|w| {
+                            w.result
+                                .as_ref()
+                                .filter(|v| {
+                                    self.items.iter().filter(|item| *item == *v).count() == 1
+                                })
+                                .map(|v| (w.id, v.clone()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let evidence = Arc::new(Mutex::new(DispatchEvidence::default()));
         let result = if let Some(over) = self.send_override.clone() {
             over(self, token, kind)
         } else {
@@ -7849,7 +7972,20 @@ impl Agent {
             let turn = self.meta_i64("turn");
             let mut on_stream = {
                 let shared = shared.clone();
-                move |kind: &str, data: &Value| on_stream_shared(&shared, kind, data)
+                let evidence = evidence.clone();
+                move |kind: &str, data: &Value| {
+                    if provider == Provider::Responses
+                        && kind == "response.created"
+                        && data.get("type").and_then(Value::as_str) == Some("response.created")
+                        && data
+                            .pointer("/response/id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                    {
+                        evidence.lock().unwrap().started = true;
+                    }
+                    on_stream_shared(&shared, kind, data)
+                }
             };
             let mut check_cancel = {
                 let shared = shared.clone();
@@ -7893,7 +8029,23 @@ impl Agent {
                 let shared = shared.clone();
                 move |steer: Option<SteerFn>| *shared.steer.lock().unwrap() = steer
             };
+            let mut on_wire = {
+                let evidence = evidence.clone();
+                move |body: &Value| {
+                    let mut e = evidence.lock().unwrap();
+                    e.wire_count += 1;
+                    e.included = included_candidate_results(provider, body, &candidates);
+                }
+            };
+            let mut on_generation = {
+                let evidence = evidence.clone();
+                move || {
+                    evidence.lock().unwrap().started = true;
+                }
+            };
             let mut ctx = SendCtx {
+                on_wire: Some(&mut on_wire),
+                on_generation: Some(&mut on_generation),
                 cancel: shared.token(),
                 on_stream: Some(&mut on_stream),
                 check_cancel: Some(&mut check_cancel),
@@ -7910,6 +8062,19 @@ impl Agent {
                 Provider::Copilot => Copilot::send(self, &mut ctx, token, kind).await,
             }
         };
+        {
+            let e = evidence.lock().unwrap();
+            if let Some(observations) = self.read_observations.as_mut() {
+                if result.is_ok() && e.wire_count == 1 && e.started {
+                    observations.confirmed(&e.included);
+                }
+                // A failed, projected or retried attempt must never later become
+                // confirmation for an older result merely by matching content.
+                for window in &mut observations.windows {
+                    window.result = None;
+                }
+            }
+        }
         let accounted: Vec<Value> = self.shared.accounted.lock().unwrap().drain(..).collect();
         if ui_conversation {
             if let Some(trace) = self.ui_turn.as_mut() {
@@ -8046,7 +8211,7 @@ impl Agent {
         for attempt in 0..=limit {
             self.check_cancel().map_err(SendFailure::from)?;
             match self
-                .send_once_deferred(token, kind, defer_thought_commit)
+                .send_once_deferred(token, kind, defer_thought_commit, attempt == 0)
                 .await
             {
                 Ok(out) => return Ok(out),
@@ -8908,6 +9073,11 @@ impl Agent {
         let old_items = original.len();
         let new_items = replacement.len();
         self.handoff_compaction_snapshot(prepared.cut);
+        if let Some(obs) = self.read_observations.as_mut() {
+            for window in &mut obs.windows {
+                window.result = None;
+            }
+        }
         self.items = replacement;
         self.request_ends = Vec::new();
         self.meta.remove("compaction_usage");
@@ -12452,6 +12622,9 @@ impl Agent {
                 );
             }
             for (index, call) in calls.iter().enumerate() {
+                if let Some(obs) = self.read_observations.as_mut() {
+                    obs.pending = None;
+                }
                 let k = index + 1;
                 self.check_cancel()?;
                 let trace = self.shared.begin_tool_trace();
@@ -12508,6 +12681,7 @@ impl Agent {
                 } else {
                     ToolState::Unknown
                 };
+                let mut result_produced = false;
                 let result = match result {
                     Some(result) => result,
                     None => {
@@ -12531,6 +12705,7 @@ impl Agent {
                             };
                             match outcome {
                                 Ok(result) => {
+                                    result_produced = true;
                                     tool_state = self.shared.tool_state();
                                     result
                                 }
@@ -12563,6 +12738,13 @@ impl Agent {
                 };
                 let call_id = call.get("call_id").cloned().unwrap_or(Value::Null);
                 let item = self.provider_tool_result(&call_id, &result);
+                if result_produced {
+                    if let Some(obs) = self.read_observations.as_mut() {
+                        obs.bind_pending(&item);
+                    }
+                } else if let Some(obs) = self.read_observations.as_mut() {
+                    obs.pending = None;
+                }
                 self.items.push(item);
                 self.finish_tool_boundary(name.as_deref(), &args, Some(&result), tool_state);
             }
@@ -13474,7 +13656,10 @@ mod tests {
             agent.on_stream("response.reasoning_summary_part.done", &json!({}));
             Ok(say("ok"))
         }));
-        agent.send_once_deferred(None, "test", true).await.unwrap();
+        agent
+            .send_once_deferred(None, "test", true, false)
+            .await
+            .unwrap();
         let pending = agent.shared.thought_traces();
         assert_eq!(pending.len(), 1);
         assert!(pending[0].thought_done && pending[0].has_visible_content);
@@ -13495,7 +13680,10 @@ mod tests {
             );
             Err(ProviderError::StreamInterrupted("failed".into()))
         }));
-        assert!(agent.send_once_deferred(None, "test", true).await.is_err());
+        assert!(agent
+            .send_once_deferred(None, "test", true, false)
+            .await
+            .is_err());
         assert!(agent.shared.thought_traces().is_empty());
         assert_eq!(thought_records(&h).len(), 1);
     }
@@ -15618,6 +15806,163 @@ wait"#;
         (text, lines)
     }
 
+    #[test]
+    fn dispatch_inclusion_requires_unique_unmodified_result() {
+        let a = ReadObservationId([1; 16]);
+        let b = ReadObservationId([2; 16]);
+        let item = Responses::tool_result("PRIVATE_CALL", "PRIVATE_OUTPUT");
+        let candidates = vec![(a, item.clone())];
+        assert_eq!(
+            included_candidate_results(
+                Provider::Responses,
+                &json!({"input":[item.clone()]}),
+                &candidates
+            ),
+            vec![a]
+        );
+        assert!(
+            included_candidate_results(Provider::Responses, &json!({"input":[]}), &candidates)
+                .is_empty()
+        );
+        assert!(included_candidate_results(Provider::Responses, &json!({"input":[{"type":"function_call_output", "call_id":"PRIVATE_CALL", "output":"projected"}]}), &candidates).is_empty());
+        assert!(included_candidate_results(
+            Provider::Responses,
+            &json!({"input":[item.clone(), item.clone()]}),
+            &candidates
+        )
+        .is_empty());
+        assert!(included_candidate_results(
+            Provider::Responses,
+            &json!({"input":[item.clone()]}),
+            &[(a, item.clone()), (b, item.clone())]
+        )
+        .is_empty());
+        let claude = Anthropic::tool_result("PRIVATE_CALL", "PRIVATE_OUTPUT");
+        let blocks = claude["content"].clone();
+        assert_eq!(
+            included_candidate_results(
+                Provider::Anthropic,
+                &json!({"messages":[{"role":"user","content":blocks}]}),
+                &[(a, claude.clone())]
+            ),
+            vec![a]
+        );
+        assert!(included_candidate_results(
+            Provider::Anthropic,
+            &json!({"messages":[{"role":"assistant","content":claude["content"]}]}),
+            &[(a, claude)]
+        )
+        .is_empty());
+        assert!(included_candidate_results(
+            Provider::Chat,
+            &json!({"input":[item.clone()]}),
+            &[(a, item)]
+        )
+        .is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dispatch_confirmation_requires_first_complete_http_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (provider, created, first_fails, include, expect_sent) in [
+            (Provider::Responses, true, false, true, true),
+            (Provider::Responses, false, false, true, false),
+            (Provider::Responses, true, true, true, false),
+            (Provider::Responses, true, false, false, false),
+            (Provider::Anthropic, true, false, true, true),
+            (Provider::Anthropic, false, false, true, false),
+            (Provider::Anthropic, true, true, true, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                for n in 0..if first_fails { 2 } else { 1 } {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut raw = Vec::new();
+                    let mut buf = [0; 8192];
+                    let header_end = loop {
+                        let n = stream.read(&mut buf).await.unwrap();
+                        assert!(n > 0);
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(i) = raw.windows(4).position(|x| x == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..header_end]);
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            l.split_once(':')
+                                .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                .and_then(|(_, v)| v.trim().parse().ok())
+                        })
+                        .unwrap();
+                    while raw.len() - header_end < len {
+                        let n = stream.read(&mut buf).await.unwrap();
+                        assert!(n > 0);
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let body = if first_fails && n == 0 {
+                        String::new()
+                    } else if provider == Provider::Responses {
+                        let start = if created {
+                            r#"data: {"type":"response.created","response":{"id":"resp"}}\n\n"#
+                        } else {
+                            r#"data: {"type":"response.created","response":{}}\n\n"#
+                        };
+                        format!("{}data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp\",\"status\":\"completed\",\"output\":[]}}}}\n\n", start.replace("\\n", "\n"))
+                    } else {
+                        let start = if created {
+                            r#"data: {"type":"message_start","message":{"id":"msg","type":"message","role":"assistant","content":[],"model":"fake","stop_reason":null,"usage":{"input_tokens":1,"output_tokens":1}}}\n\n"#
+                        } else {
+                            r#"data: {"type":"message_start","message":{"type":"message","role":"assistant"}}\n\n"#
+                        };
+                        format!("{}data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":1}}}}\n\ndata: {{\"type\":\"message_stop\"}}\n\n", start.replace("\\n", "\n"))
+                    };
+                    let status = if first_fails && n == 0 {
+                        "500 Internal Server Error"
+                    } else {
+                        "200 OK"
+                    };
+                    let response = format!("HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            let (h, _) = session(
+                "dispatch-e2e",
+                json!({"api_base": format!("http://{addr}/v1"), "request_max_retries": 1, "mid_turn_steering":"off"}),
+            );
+            let mut agent = agent_at(&h);
+            agent.start().unwrap();
+            agent.provider = provider;
+            let item = agent.provider_tool_result(&json!("PRIVATE_CALL_ID"), "PRIVATE_RESULT_TEXT");
+            let mut obs = ReadObservations::new();
+            obs.candidate(
+                0,
+                read_observation_output(Observation::Yes, Observation::No),
+                None,
+            );
+            obs.bind_pending(&item);
+            if include {
+                agent.items.push(item);
+            }
+            agent.read_observations = Some(obs);
+            let result = agent.send_request(Some("key"), "api_key", false).await;
+            assert!(result.is_ok(), "{provider:?}: send failed");
+            assert_eq!(
+                agent.read_observations.as_ref().unwrap().windows[0]
+                    .output
+                    .delivery
+                    == Delivery::Sent,
+                expect_sent,
+                "{provider:?} created={created} retry={first_fails} include={include}"
+            );
+            server.await.unwrap();
+            std::fs::remove_dir_all(h.parent().unwrap()).unwrap();
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn read_observation_persists_overlapping_windows_and_unknown_reads() {
@@ -15627,6 +15972,12 @@ wait"#;
         let definite = read_observation_output(Observation::No, Observation::Yes);
         let unknown = read_observation_output(Observation::Unknown, Observation::No);
         obs.candidate(100, definite, Some("PRIVATE_SNAPSHOT_ONE"));
+        let candidate_id = obs.windows[0].id;
+        obs.bind_pending(&Responses::tool_result(
+            "PRIVATE_CALL_ID",
+            "PRIVATE_RESULT_TEXT",
+        ));
+        obs.confirmed(&[candidate_id]);
         obs.candidate(200, unknown, Some("PRIVATE_SNAPSHOT_TWO"));
         obs.controlled(
             201,
@@ -15649,6 +16000,8 @@ wait"#;
             "PRIVATE_SNAPSHOT_TWO",
             "PRIVATE_PATH",
             "/bin/cat",
+            "PRIVATE_CALL_ID",
+            "PRIVATE_RESULT_TEXT",
         ] {
             assert!(!text.contains(secret));
         }
@@ -15659,20 +16012,20 @@ wait"#;
                 (line["payload"]["kind"] == "observation").then_some(&line["payload"]["event"])
             })
             .collect();
-        assert_eq!(events.len(), 7);
-        assert_eq!(events[0]["kind"], "candidate");
-        assert_eq!(events[1]["kind"], "candidate");
-        assert_ne!(events[0]["id"], events[1]["id"]);
-        assert_eq!(events[0]["delivery"], "unknown");
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e["kind"] == "candidate_closed"));
+        assert_eq!(events[0]["delivery"], "sent");
+        assert!(!text.contains(&serde_json::to_string(&candidate_id).unwrap()));
         assert_eq!(events[1]["byte_cap"], "unknown");
-        assert_eq!(events[2]["candidate"], events[0]["id"]);
-        assert_eq!(events[2]["outcome"], "Success");
-        assert_eq!(events[3]["candidate"], events[1]["id"]);
-        assert_eq!(events[3]["outcome"], "Failure");
-        assert!(events[4]["candidate"].is_null());
-        assert_eq!(events[4]["outcome"], "Unknown");
-        assert_eq!(events[5]["candidate"], events[0]["id"]);
-        assert_eq!(events[6]["candidate"], events[1]["id"]);
+        assert_eq!(events[0]["controlled_success"], true);
+        assert_eq!(events[1]["controlled_success"], false);
+        assert!(events
+            .iter()
+            .all(|e| e.get("id").is_none() && e.get("candidate").is_none()));
+        let report = crate::gap_read_report::report_json(&dir);
+        assert_eq!(report["delivery_confirmed_candidates"], 1);
+        assert_eq!(report["delivery_eligibility_unknown_candidates"], 1);
+        assert_eq!(report["determinable_reread_denominator"], 0);
         let end = &lines.last().unwrap()["payload"];
         assert_eq!(end["kind"], "stream_end");
         assert_eq!(end["dropped"], 0);
@@ -16045,6 +16398,9 @@ wait"#;
         ] {
             assert!(!json.contains(secret));
         }
+        if let Some(obs) = agent.read_observations.as_mut() {
+            obs.close(obs.now_ms(), Some(ReadWindowEnd::SessionEnd));
+        }
         agent.read_observations.take();
         let (persisted, lines) = read_observation_stream(&stream_dir);
         for secret in [
@@ -16060,17 +16416,10 @@ wait"#;
             .iter()
             .filter_map(|line| line["payload"]["event"].as_object())
             .collect();
-        assert!(events
-            .iter()
-            .any(|event| event.get("kind") == Some(&json!("candidate"))));
-        assert!(events.iter().any(|event| event.get("source")
-            == Some(&json!("ControlledSnapshot"))
-            && event.get("outcome") == Some(&json!("Success"))
-            && event.get("candidate").is_some_and(|id| !id.is_null())));
-        assert!(events.iter().any(|event| event.get("source")
-            == Some(&json!("ControlledSnapshot"))
-            && event.get("outcome") == Some(&json!("Failure"))
-            && event.get("candidate").is_some_and(|id| !id.is_null())));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].get("kind"), Some(&json!("candidate_closed")));
+        assert_eq!(events[0].get("controlled_success"), Some(&json!(true)));
+        assert!(!events[0].contains_key("candidate"));
         std::fs::remove_dir_all(stream_dir).unwrap();
     }
 
@@ -16131,17 +16480,9 @@ wait"#;
         assert!(!persisted.contains(&command));
         assert!(!persisted.contains("PRIVATE_CONTENT"));
         assert!(!persisted.contains(file.to_str().unwrap()));
-        let cat_reads: Vec<_> = lines
+        assert!(lines
             .iter()
-            .filter_map(|line| {
-                let event = &line["payload"]["event"];
-                (event["source"] == "BashUnobserved").then_some(event)
-            })
-            .collect();
-        assert_eq!(cat_reads.len(), 2);
-        assert!(cat_reads
-            .iter()
-            .all(|event| event["outcome"] == "Unknown" && event["candidate"].is_null()));
+            .all(|line| line["payload"].get("event").is_none()));
         std::fs::remove_dir_all(stream_dir).unwrap();
     }
 
