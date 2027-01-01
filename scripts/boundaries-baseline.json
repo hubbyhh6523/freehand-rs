@@ -77,7 +77,7 @@
     ]
   },
   "edges": {
-    "count": 253,
+    "count": 255,
     "pairs": [
       [
         "acp",
@@ -458,6 +458,14 @@
       [
         "gap_delivery",
         "osutil"
+      ],
+      [
+        "gap_health_ipc",
+        "gap_delivery"
+      ],
+      [
+        "gap_health_ipc",
+        "gap_intent"
       ],
       [
         "gap_health_ipc",

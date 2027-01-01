@@ -42,7 +42,7 @@ def main():
         home=p/'home'; home.mkdir(mode=0o700); logs=p/'health'; logs.mkdir(mode=0o700)
         (home/'config.json').write_text(json.dumps({'workdir':str(p),'tool_output_max_chars':2000}))
         (p/'service.py').write_text(SERVICE)
-        sock=p/'monitor.sock'; archive=p/'archive.jsonl'; metrics=p/'metrics.jsonl'
+        sock=p/'monitor.sock'; archive=p/'archive.jsonl'; metrics=p/'metrics.jsonl'; intents=p/'delivery-intents.jsonl'
         monitor = service = child = None; agent = None; server = None
         try:
             start=subprocess.run([str(BIN),'health-monitor','start','--socket',str(sock),'--log-dir',str(logs)],capture_output=True,text=True,check=True)
@@ -83,6 +83,13 @@ sleep 300
                             name='read_output_snapshot'; args={'snapshot_id':state['snapshot'],'offset':page['next_offset'],'max_bytes':64} if n==3 else {'snapshot_id':state['snapshot'],'offset':0,'max_bytes':16385}
                         elif n==5:
                             check('invalid' in result.lower() or 'unavailable' in result.lower(),'expected rejected read: '+result)
+                            # Keep the real agent runtime alive until its detached sender has finished.
+                            def delivery_ready():
+                                records=[json.loads(line) for line in intents.read_text().splitlines()]
+                                if not any(r['state']=='delivered' for r in records): return False
+                                health=[json.loads(line) for line in (logs/'health-events.jsonl').read_text().splitlines()]
+                                return any(r['slot']=='timeout' for r in health)
+                            wait_for(delivery_ready,8,'sender and receiver delivery records')
                             name=None; args=None
                         else: raise AssertionError('unexpected model request')
                         msg={'role':'assistant','content':'Done' if name is None else None}
@@ -112,9 +119,12 @@ sleep 300
             print('Waiting for independent 1s/10s/60s monitor samples...',flush=True)
             hr=wait_for(lambda:(lambda x: x if all(x[k]['health_rate'] is not None for k in ('at_1s','at_10s','at_60s')) else None)(report('--health',hf)),75,'all health samples')
             check(hr['recorded_timeouts']==1 and hr['eligible_instances']==1 and all(hr[k]['healthy']==1 and hr[k]['health_rate']==1.0 for k in ('at_1s','at_10s','at_60s','joint')), 'health report: '+str(hr))
+            dr=json.loads(subprocess.run([str(REPORT),'--delivery','--health-log',str(hf)],input=intents.read_bytes(),stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=True).stdout)
+            check((dr['intents'],dr['delivered'],dr['lost'],dr['unknown'])==(1,1,0,0), 'delivery report: '+str(dr))
+            check(len(dr['events'])==1 and dr['events'][0]['status']=='delivered' and dr['events'][0]['receiver_timeout'] is True, 'delivery event: '+str(dr))
             check(alive(service) and not alive(child),'process state changed')
             check(len((p/'probes').read_text().splitlines())>=4,'expected baseline plus three real service probes')
-            print('HEALTH_REPORT '+json.dumps(hr,sort_keys=True)); print('ARCHIVE_REPORT '+json.dumps(ar,sort_keys=True)); print('PASS')
+            print('HEALTH_REPORT '+json.dumps(hr,sort_keys=True)); print('ARCHIVE_REPORT '+json.dumps(ar,sort_keys=True)); print('DELIVERY_REPORT '+json.dumps(dr,sort_keys=True)); print('PASS')
         finally:
             if agent and agent.poll() is None:
                 os.killpg(agent.pid,signal.SIGKILL); agent.wait()

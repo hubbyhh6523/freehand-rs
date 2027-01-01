@@ -11,3 +11,19 @@ Optional `FREEHAND_BIN` and `FREEHAND_REPORT_BIN` select existing binaries. This
 The test terminates only the monitor and service it started, checking their private command-line markers; its emergency shell cleanup checks the private Freehand home in `/proc`. Temporary data is deleted. The service and monitor intentionally remain alive until all samples are recorded. The report's coverage and completeness limitations apply: a 1.0 rate here describes only this recorded test event, not continuous health or production health.
 
 Observed during development: an earlier variant used a separate background `sleep` under the timed-out shell. In one real run that child survived as an orphan even though its parent timed out. It was identified by its test-specific environment and killed; the final check uses the shell's foreground sleep and does not claim to verify cleanup of every background descendant. This remains a potential cleanup issue for separate investigation; the Rust implementation was not changed.
+
+## Delivery fault injection
+
+```sh
+python3 scripts/test_delivery_scenarios.py
+python3 scripts/test_monitor_restart.py
+```
+
+The first script uses the real agent and isolated monitor with a local socket
+proxy to test a failed connection (`lost`), an uncertain request (`unknown`),
+and a dropped acknowledgement after durable reception (`delivered` by joining
+the receiver log). It kills and restarts only its own monitor and verifies an
+identical retry receives the same acknowledgement, a changed trigger is
+rejected, and only one timeout receipt exists. The main end-to-end script also
+asserts a delivered intent. The report's denominator is persisted intents, not
+all actual timeouts; pre-intent crashes and missing logs cannot be inferred.

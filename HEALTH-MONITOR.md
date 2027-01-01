@@ -43,8 +43,9 @@ and 60s windows are scheduled in the detached monitor from the caller's actual
 trigger timestamp, not from receipt time.  A monitor restart forgets all
 in-memory registrations and bindings, so an old ID returns `unknown_instance`;
 missing samples on an already recorded timeout remain unknown in the health
-report. A timeout that never reaches the monitor has no receipt and is not
-individually counted: global completeness and overall coverage remain unknown.
+report. A timeout that never reaches the monitor has no health receipt. The separate
+sender intent log can classify some such attempts; global completeness and
+overall coverage remain unknown.
 
 Errors are returned as `{"ok":false,"protocol":1,"error":"..."}` with exit
 status 2 from the CLI wrappers.  The monitor never reports an endpoint, probe
@@ -55,17 +56,49 @@ service; same-user local processes must still be trusted.
 ## Automatic bash delivery and verification
 
 On Linux, set `FREEHAND_HEALTH_MONITOR_SOCKET` to the private monitor socket
-before starting the agent to opt in. The agent creates a per-bash-call token;
-registration and baseline must occur within that same bash call. Only explicitly
-registered loopback business services are probed. On timeout the agent makes a
-bounded asynchronous delivery attempt; it does not read an acknowledgement.
-A missing receipt therefore does not establish whether delivery was lost or
-whether a persisted timeout's response was lost. Per-event delivery status is
-not currently observable, and no overall health coverage can be inferred.
+before starting the agent to opt in. The agent creates a random per-bash-call
+token that is also the stable event ID; registration and baseline must occur
+within that same bash call. Only explicitly registered loopback business
+services are probed. Automatic timeout delivery fsyncs an intent before it
+sends. The intent directory defaults to the socket's private parent directory;
+`FREEHAND_HEALTH_MONITOR_INTENT_DIR` can select another existing private absolute
+directory. It must be owned by the effective user and not group/world accessible.
+The opt-in log is `delivery-intents.jsonl` (1 MiB maximum). An unsafe/full/busy
+or unsyncable intent log prevents sending; a crash before intent persistence is
+not detectable from this log. Delivery remains asynchronous and does not delay
+bash cleanup. If the monitor is unavailable at connect time, no request was sent
+and the event is marked `lost`; partial writes, timeout, rejected requests and
+missing replies stay `unknown`. A valid scheduled reply is recorded, but the
+report independently requires the monitor's durable timeout receipt to count
+`delivered`. Retrying the exact token and boot-clock trigger receives the same
+acknowledgement even after monitor restart; conflicting timestamps are rejected.
+Restart does not resume missing 1s/10s/60s probes or recreate in-memory baselines.
 
-The boundary baseline includes `agent -> gap_health_ipc` specifically for this
-opt-in per-call token and timeout delivery wiring; probing and durable health
-logging stay in the independent monitor. `scripts/E2E-GAP-REAL.md` documents
-the real agent/monitor verification; `python3 scripts/test_monitor_restart.py`
-checks persisted samples and unknown missing windows after monitor restart.
-These checks use built debug binaries.
+With both logs available, generate a read-only per-event report:
+
+```sh
+freehand-gap-report --delivery --health-log /private/health/health-events.jsonl < /private/socket-parent/delivery-intents.jsonl
+```
+
+The report lists delivery status per persisted intent and reports
+`determinable_intent_coverage = (delivered + lost) / persisted_intents` (null
+when there are none). Lost and delivered counts are counts, not population
+rates. Events outside the intent log, pre-intent crashes and missing data mean
+`overall_coverage` remains null. An acknowledged event whose receiver log is
+missing is conservatively unknown; inconsistent lost/receipt evidence is also
+unknown. The report requires complete unmodified logs; corrupted or partial
+records fail closed. Event IDs and trigger times are sensitive metadata: keep
+these files private and follow the operator's retention policy.
+
+This delivery evidence does not establish model use of tool output or complete
+candidate/read windows, so `production_reread_rate` remains null. Computing it
+requires durable complete candidate identities and bounded window/end markers,
+coverage of all relevant read mechanisms including ordinary bash, and restart
+and loss accounting for those streams.
+
+The boundary baseline permits `agent -> gap_health_ipc` and
+`gap_health_ipc -> gap_intent/gap_delivery` for intent and receipt coordination;
+probe execution and durable health samples remain in the independent monitor.
+`scripts/E2E-GAP-REAL.md` documents the real agent/monitor verification;
+`python3 scripts/test_monitor_restart.py` checks persisted samples and unknown
+missing windows. These checks use built debug binaries.
