@@ -408,6 +408,15 @@ pub(crate) fn report_json(directory: &Path) -> Value {
         "schema": "freehand-read-report-v1",
         "scope": "discovered_local_read_observation_streams_only",
         "production_reread_rate": null,
+        // Delivery is never confirmed by v1 and arbitrary bash is not covered.
+        // Even an observed success is not a determinable eligible candidate.
+        "determinable_reread_rate": null,
+        "determinable_reread_numerator": 0,
+        "determinable_reread_denominator": 0,
+        "determinable_reread_coverage": coverage.map(|_| 0.0),
+        "determinable_reread_coverage_definition": "determinable eligible candidates / discovered candidates; null when discovery or evidence is incomplete or no candidates exist; not population coverage",
+        "determinable_reread_unknown_candidates": discovered,
+        "determinable_reread_rate_definition": "verified reread candidates / determinable eligible candidates; eligibility requires confirmed delivery, definite truncation, a complete window and adequate read coverage; v1 cannot establish delivery or ordinary bash coverage, so the denominator is zero and the rate is null",
         "overall_coverage": null,
         "directory_listing_complete": listing_complete,
         "streams_discovered": streams.len() + unavailable,

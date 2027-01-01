@@ -431,6 +431,18 @@ mod read_observations {
         assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
         let out: Value = serde_json::from_slice(&r.stdout).unwrap();
         assert!(out["production_reread_rate"].is_null());
+        assert!(out["determinable_reread_rate"].is_null());
+        assert_eq!(out["determinable_reread_numerator"], 0);
+        assert_eq!(out["determinable_reread_denominator"], 0);
+        if out["determinable_coverage"].is_null() {
+            assert!(out["determinable_reread_coverage"].is_null());
+        } else {
+            assert_eq!(out["determinable_reread_coverage"], 0.0);
+        }
+        assert_eq!(
+            out["determinable_reread_unknown_candidates"],
+            out["candidates_discovered"]
+        );
         assert!(out["overall_coverage"].is_null());
         assert_does_not_leak(&r, path.to_str().unwrap());
         (r, out)
