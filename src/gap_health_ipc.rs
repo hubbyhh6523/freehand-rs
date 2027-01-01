@@ -129,6 +129,17 @@ fn valid_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+fn token_event(token: &str) -> Option<crate::gap_delivery::Id> {
+    if !valid_id(token) {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (i, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&token[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(crate::gap_delivery::Id(id))
+}
+
 fn request_allowed(request: &Request) -> bool {
     match request {
         Request::Register {
@@ -203,6 +214,14 @@ async fn handle_request(
             call_token,
             triggered_at_boot_nanos,
         } => {
+            let Some(event) = token_event(&call_token) else {
+                return Response::error("invalid_request");
+            };
+            match crate::gap_delivery::has_timeout(log_directory, event) {
+                Ok(true) => return Response::ok("scheduled"),
+                Err(_) => return Response::error("delivery_unknown"),
+                Ok(false) => {}
+            }
             let Some(instance_id) = state.tokens.get(&call_token).cloned() else {
                 return Response::error("unknown_call");
             };
@@ -256,7 +275,11 @@ async fn handle_request(
             if let Some(token) = &pending.call_token {
                 state.tokens.remove(token);
             }
-            match pending.service.baseline().await {
+            let baseline = match pending.call_token.as_deref().and_then(token_event) {
+                Some(event) => pending.service.baseline_for_event(event).await,
+                None => pending.service.baseline().await,
+            };
+            match baseline {
                 Ok(bound) => {
                     let Some(boot_nanos) = boot_nanos_now() else {
                         return Response::error("baseline_unknown");

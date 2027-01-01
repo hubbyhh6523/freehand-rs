@@ -70,7 +70,10 @@ impl RegisteredService {
     /// Must run and finish before the associated bash timeout. A failed or
     /// unavailable probe is not a valid baseline and cannot enter a denominator.
     pub(crate) async fn baseline(&self) -> Result<BoundCall, MonitorError> {
-        let event = new_id()?;
+        self.baseline_for_event(new_id()?).await
+    }
+
+    pub(crate) async fn baseline_for_event(&self, event: Id) -> Result<BoundCall, MonitorError> {
         self.record(event, Slot::Registration, State::Registered)?;
         let state = match gap_probe::probe(&self.endpoint, &self.instance_hex).await {
             ProbeResult::Healthy => State::ConfirmedHealthy,
