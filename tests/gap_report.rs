@@ -361,3 +361,325 @@ fn health_report_rejects_cross_instance_event_instead_of_inflating_sample() {
     assert_eq!(result.status.code(), Some(1));
     assert!(result.stdout.is_empty());
 }
+
+// Production read-observation streams: identities are opaque byte arrays and
+// all reports must remain independent of paths and raw input text.
+mod read_observations {
+    use super::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "freehand-read-private-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&p).unwrap();
+            Self(p)
+        }
+        fn write(&self, id: u8, data: &[u8]) {
+            fs::write(
+                self.0.join(format!("read-observation-{:032x}.jsonl", id)),
+                data,
+            )
+            .unwrap();
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn id(n: u8) -> Value {
+        json!([n, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    }
+    fn candidate(n: u8, time: u64) -> Value {
+        json!({"kind":"observation","event":{"kind":"candidate","id":id(n),"at_ms":time,
+            "byte_cap":"yes","char_truncated":"no","judge_omitted":"unknown","delivery":"unknown"}})
+    }
+    fn read(n: Option<u8>, time: u64, source: &str, outcome: &str) -> Value {
+        json!({"kind":"observation","event":{"kind":"read","candidate":n.map(id),"at_ms":time,"source":source,"outcome":outcome}})
+    }
+    fn end_window(n: u8, time: u64, reason: &str) -> Value {
+        json!({"kind":"observation","event":{"kind":"window_end","candidate":id(n),"at_ms":time,"reason":reason}})
+    }
+    fn stream(payloads: Vec<Value>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (seq, payload) in payloads.into_iter().enumerate() {
+            serde_json::to_writer(
+                &mut bytes,
+                &json!({"schema":"freehand-read-observation-v1","seq":seq,"payload":payload}),
+            )
+            .unwrap();
+            bytes.push(b'\n');
+        }
+        bytes
+    }
+    fn start() -> Value {
+        json!({"kind":"stream_start"})
+    }
+    fn end(dropped: u64, open: u64) -> Value {
+        json!({"kind":"stream_end","dropped":dropped,"open_windows":open})
+    }
+    fn call(path: &Path) -> (Run, Value) {
+        let r = run(b"", &["--read-observations", path.to_str().unwrap()]);
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let out: Value = serde_json::from_slice(&r.stdout).unwrap();
+        assert!(out["production_reread_rate"].is_null());
+        assert!(out["overall_coverage"].is_null());
+        assert_does_not_leak(&r, path.to_str().unwrap());
+        (r, out)
+    }
+    fn ok_stream(n: u8) -> Vec<u8> {
+        stream(vec![
+            start(),
+            candidate(n, 10),
+            read(Some(n), 11, "ControlledSnapshot", "Success"),
+            end_window(n, 12, "NextUser"),
+            end(0, 0),
+        ])
+    }
+    #[test]
+    fn complete_overlapping_windows_and_bash_are_descriptive_only() {
+        let d = Dir::new();
+        let mut c = candidate(2, 11);
+        c["event"]["byte_cap"] = json!("unknown");
+        d.write(
+            1,
+            &stream(vec![
+                start(),
+                candidate(1, 10),
+                c,
+                read(Some(1), 12, "ControlledSnapshot", "Success"),
+                read(Some(2), 13, "ControlledSnapshot", "Failure"),
+                read(None, 14, "LiteralCat", "Unknown"),
+                read(None, 15, "BashUnobserved", "Unknown"),
+                end_window(1, 16, "NextUser"),
+                end_window(2, 16, "NextUser"),
+                end(0, 0),
+            ]),
+        );
+        let (_, out) = call(&d.0);
+        assert_eq!(out["streams_discovered"], 1);
+        assert_eq!(out["streams_incomplete_or_unknown"], 0);
+        assert_eq!(out["candidates_discovered"], 2);
+        assert_eq!(out["candidates_definitely_truncated"], 1);
+        assert_eq!(out["candidates_truncation_unknown"], 1);
+        assert_eq!(out["delivery_eligibility_unknown_candidates"], 2);
+        assert_eq!(out["controlled_success_candidates"], 1);
+        assert_eq!(out["unknown_candidates"], 1);
+        assert_eq!(out["determinable_coverage"], 0.5);
+    }
+    #[test]
+    fn failures_empty_reads_and_uncorrelated_success_never_imply_no_reread() {
+        let d = Dir::new();
+        d.write(
+            1,
+            &stream(vec![
+                start(),
+                candidate(1, 1),
+                candidate(2, 1),
+                candidate(3, 1),
+                read(Some(1), 2, "ControlledSnapshot", "Failure"),
+                read(Some(2), 2, "ControlledSnapshot", "Unknown"),
+                read(None, 2, "ControlledSnapshot", "Success"),
+                end_window(1, 3, "NextUser"),
+                end_window(2, 3, "NextUser"),
+                end_window(3, 3, "NextUser"),
+                end(0, 0),
+            ]),
+        );
+        let (_, out) = call(&d.0);
+        assert_eq!(out["controlled_success_candidates"], 0);
+        assert_eq!(out["unknown_candidates"], 3);
+        assert_eq!(out["determinable_coverage"], 0.0);
+    }
+    #[test]
+    fn incomplete_missing_and_corrupt_evidence_is_unknown() {
+        let mut cases = Vec::new();
+        cases.push(stream(vec![
+            start(),
+            candidate(1, 10),
+            read(Some(1), 11, "ControlledSnapshot", "Success"),
+        ]));
+        cases.push(stream(vec![
+            start(),
+            candidate(1, 10),
+            read(Some(1), 11, "ControlledSnapshot", "Success"),
+            end(0, 1),
+        ]));
+        cases.push(stream(vec![
+            start(),
+            candidate(1, 10),
+            read(Some(1), 11, "ControlledSnapshot", "Success"),
+            end_window(1, 12, "NextUser"),
+            json!({"kind":"observation_dropped","total":1}),
+            end(1, 0),
+        ]));
+        cases.push(stream(vec![
+            start(),
+            candidate(1, 10),
+            read(Some(1), 11, "ControlledSnapshot", "Success"),
+            end_window(1, 12, "NextUser"),
+            end(1, 0),
+        ]));
+        cases.push(stream(vec![
+            start(),
+            candidate(1, 10),
+            candidate(1, 10),
+            read(Some(1), 11, "ControlledSnapshot", "Success"),
+            end_window(1, 12, "NextUser"),
+            end(0, 0),
+        ]));
+        cases.push(stream(vec![
+            start(),
+            candidate(1, 10),
+            read(Some(2), 11, "ControlledSnapshot", "Success"),
+            end_window(1, 12, "NextUser"),
+            end(0, 0),
+        ]));
+        cases.push(stream(vec![
+            start(),
+            candidate(1, 10),
+            read(Some(1), 11, "ControlledSnapshot", "Success"),
+            end_window(1, 12, "NextUser"),
+            end_window(1, 12, "NextUser"),
+            end(0, 0),
+        ]));
+        cases.push(stream(vec![
+            start(),
+            candidate(1, 10),
+            read(Some(1), 11, "ControlledSnapshot", "Success"),
+            end_window(1, 12, "NextUser"),
+            end(0, 0),
+            end(0, 0),
+        ]));
+        let mut gap = ok_stream(1);
+        let text = String::from_utf8(gap)
+            .unwrap()
+            .replace("\"seq\":2", "\"seq\":9");
+        gap = text.into_bytes();
+        cases.push(gap);
+        let mut no_newline = ok_stream(1);
+        no_newline.pop();
+        cases.push(no_newline);
+        for data in cases {
+            let d = Dir::new();
+            d.write(1, &data);
+            let (_, out) = call(&d.0);
+            assert_eq!(out["streams_incomplete_or_unknown"], 1, "{out}");
+            assert_eq!(out["candidates_discovered"], 1, "{out}");
+            assert_eq!(out["controlled_success_candidates"], 0, "{out}");
+            assert_eq!(out["unknown_candidates"], 1, "{out}");
+            assert!(out["determinable_coverage"].is_null(), "{out}");
+        }
+    }
+    #[test]
+    fn duplicate_ids_across_streams_and_bad_window_times_are_unknown() {
+        let d = Dir::new();
+        d.write(1, &ok_stream(1));
+        d.write(2, &ok_stream(1));
+        let (_, out) = call(&d.0);
+        assert_eq!(out["streams_incomplete_or_unknown"], 2);
+        assert_eq!(out["unknown_candidates"], 2);
+        assert_eq!(out["controlled_success_candidates"], 0);
+        let d = Dir::new();
+        d.write(
+            1,
+            &stream(vec![
+                start(),
+                candidate(1, 10),
+                read(Some(1), 600010, "ControlledSnapshot", "Success"),
+                end_window(1, 600010, "Deadline"),
+                end(0, 0),
+            ]),
+        );
+        let (_, out) = call(&d.0);
+        assert_eq!(out["unknown_candidates"], 1);
+        assert_eq!(out["streams_incomplete_or_unknown"], 1);
+    }
+    #[test]
+    fn invalid_candidate_still_taints_duplicate_identity_in_another_stream() {
+        let d = Dir::new();
+        let mut invalid = candidate(1, 10);
+        invalid["event"]["delivery"] = json!("sent");
+        d.write(
+            1,
+            &stream(vec![
+                start(),
+                invalid,
+                end_window(1, 12, "NextUser"),
+                end(0, 0),
+            ]),
+        );
+        d.write(2, &ok_stream(1));
+        let (_, out) = call(&d.0);
+        assert_eq!(out["streams_incomplete_or_unknown"], 2);
+        assert_eq!(out["controlled_success_candidates"], 0);
+        assert_eq!(out["unknown_candidates"], 2);
+        assert_eq!(out["candidates_definitely_truncated"], 0);
+        assert_eq!(out["candidates_truncation_unknown"], 2);
+    }
+    #[test]
+    fn deadline_and_interleaved_streams_work() {
+        let d = Dir::new();
+        d.write(
+            1,
+            &stream(vec![
+                start(),
+                candidate(1, 10),
+                candidate(2, 20),
+                read(Some(1), 21, "ControlledSnapshot", "Success"),
+                end_window(1, 600010, "Deadline"),
+                end_window(2, 600020, "Deadline"),
+                end(0, 0),
+            ]),
+        );
+        d.write(2, &ok_stream(3));
+        let (_, out) = call(&d.0);
+        assert_eq!(out["streams_incomplete_or_unknown"], 0);
+        assert_eq!(out["candidates_discovered"], 3);
+        assert_eq!(out["controlled_success_candidates"], 2);
+        assert_eq!(out["unknown_candidates"], 1);
+    }
+    #[test]
+    fn bad_content_names_or_unavailable_directory_never_leak() {
+        let d = Dir::new();
+        let secret = "PRIVATE_RAW_COMMAND_AND_PATH";
+        let mut bytes = ok_stream(1);
+        bytes.extend_from_slice(format!("{secret}\n").as_bytes());
+        d.write(1, &bytes);
+        fs::write(d.0.join(format!("read-observation-{secret}.jsonl")), secret).unwrap();
+        fs::write(d.0.join("unrelated.txt"), secret).unwrap();
+        let (run, out) = call(&d.0);
+        assert_does_not_leak(&run, secret);
+        assert_eq!(out["streams_discovered"], 2);
+        assert_eq!(out["streams_incomplete_or_unknown"], 2);
+        assert_eq!(out["unknown_candidates"], 1);
+        let (_, missing) = call(&d.0.join(secret));
+        assert_eq!(missing["directory_listing_complete"], false);
+        assert!(missing["determinable_coverage"].is_null());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn stream_symlink_is_never_followed() {
+        use std::os::unix::fs::symlink;
+        let d = Dir::new();
+        let target = d.0.join("other.txt");
+        fs::write(&target, ok_stream(1)).unwrap();
+        symlink(
+            &target,
+            d.0.join(format!("read-observation-{:032x}.jsonl", 1)),
+        )
+        .unwrap();
+        let (_, out) = call(&d.0);
+        assert_eq!(out["streams_discovered"], 1);
+        assert_eq!(out["streams_incomplete_or_unknown"], 1);
+        assert_eq!(out["candidates_discovered"], 0);
+    }
+}

@@ -8,6 +8,8 @@ mod gap_intent;
 #[allow(dead_code)]
 #[path = "../gap_metrics.rs"]
 mod gap_metrics;
+#[path = "../gap_read_report.rs"]
+mod gap_read_report;
 #[allow(dead_code)]
 #[path = "../osutil.rs"]
 mod osutil;
@@ -24,6 +26,7 @@ enum Mode {
     Archive,
     Health,
     Delivery(PathBuf),
+    ReadObservations(PathBuf),
 }
 
 fn main() {
@@ -32,6 +35,7 @@ fn main() {
         [] => Mode::Metrics,
         [mode] if mode == "--archive" => Mode::Archive,
         [mode] if mode == "--health" => Mode::Health,
+        [mode, path] if mode == "--read-observations" => Mode::ReadObservations(path.into()),
         [mode, option, path] if mode == "--delivery" && option == "--health-log" => {
             Mode::Delivery(path.into())
         }
@@ -42,6 +46,7 @@ fn main() {
             eprintln!(
                 "       freehand-gap-report --delivery --health-log PATH < delivery-intents.jsonl"
             );
+            eprintln!("       freehand-gap-report --read-observations DIR");
             std::process::exit(2);
         }
     };
@@ -52,6 +57,11 @@ fn main() {
 }
 
 fn run(mode: Mode) -> io::Result<()> {
+    if let Mode::ReadObservations(path) = &mode {
+        let output = gap_read_report::report_json(path);
+        println!("{}", serde_json::to_string_pretty(&output)?);
+        return Ok(());
+    }
     let mut bytes = Vec::new();
     io::stdin().lock().take(MAX_INPUT).read_to_end(&mut bytes)?;
     if let Mode::Delivery(path) = &mode {

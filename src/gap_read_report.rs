@@ -1,0 +1,512 @@
+//! Conservative, bounded summaries of the opt-in production read streams.
+//! The stream contains no evidence that every read mechanism was observed or
+//! that an output was delivered. Nothing from the input is copied to output.
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::path::Path;
+
+const MAX_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_ENTRIES: usize = 4096;
+const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CANDIDATES: usize = 4096;
+const WINDOW_MS: u64 = 600_000;
+type Id = [u8; 16];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    schema: String,
+    seq: u64,
+    payload: Payload,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Payload {
+    StreamStart,
+    Observation { event: Event },
+    ObservationDropped { total: u64 },
+    StreamEnd { dropped: u64, open_windows: u64 },
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Fact {
+    Yes,
+    No,
+    Unknown,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Delivery {
+    Unknown,
+    Sent,
+    NotSent,
+}
+#[derive(Deserialize, PartialEq, Eq)]
+enum Source {
+    ControlledSnapshot,
+    LiteralCat,
+    BashUnobserved,
+}
+#[derive(Deserialize, PartialEq, Eq)]
+enum Outcome {
+    Success,
+    Failure,
+    Unknown,
+}
+#[derive(Deserialize)]
+enum Reason {
+    NextUser,
+    Deadline,
+    SessionEnd,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Event {
+    Candidate {
+        id: Id,
+        at_ms: u64,
+        byte_cap: Fact,
+        char_truncated: Fact,
+        #[serde(rename = "judge_omitted")]
+        _judge_omitted: Fact,
+        delivery: Delivery,
+    },
+    Read {
+        #[serde(deserialize_with = "required_option")]
+        candidate: Option<Id>,
+        at_ms: u64,
+        source: Source,
+        outcome: Outcome,
+    },
+    WindowEnd {
+        candidate: Id,
+        at_ms: u64,
+        reason: Reason,
+    },
+}
+
+// Serde normally treats a missing Option field as null; the writer always
+// emits the field, so absence is a damaged record, not an uncorrelated read.
+fn required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
+}
+
+struct Candidate {
+    id: Id,
+    start: u64,
+    end: bool,
+    success: bool,
+    definite_truncation: bool,
+}
+#[derive(Default)]
+struct Stream {
+    candidates: Vec<Candidate>,
+    valid: bool,
+    has_end: bool,
+    dropped: bool,
+}
+
+// Preserve recognizable candidates even if another record is corrupt, but
+// never turn evidence from a corrupt or incomplete stream into a conclusion.
+fn parse(bytes: &[u8]) -> Stream {
+    let mut stream = Stream {
+        valid: true,
+        ..Stream::default()
+    };
+    let mut by_id = HashMap::<Id, usize>::new();
+    let mut last_time = None;
+    let mut last_drop = 0u64;
+    let mut saw_start = false;
+    if bytes.is_empty() || !bytes.ends_with(b"\n") {
+        stream.valid = false;
+    }
+    for (seq, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
+        let record: Record = match serde_json::from_slice(line) {
+            Ok(record) => record,
+            Err(_) => {
+                stream.valid = false;
+                continue;
+            }
+        };
+        if record.schema != "freehand-read-observation-v1"
+            || record.seq != seq as u64
+            || stream.has_end
+        {
+            stream.valid = false;
+        }
+        match record.payload {
+            Payload::StreamStart => {
+                if seq != 0 || saw_start {
+                    stream.valid = false;
+                }
+                saw_start = true;
+            }
+            Payload::ObservationDropped { total } => {
+                if !saw_start || total != last_drop.saturating_add(1) || total == 0 {
+                    stream.valid = false;
+                }
+                last_drop = total;
+                stream.dropped = true;
+            }
+            Payload::StreamEnd {
+                dropped,
+                open_windows,
+            } => {
+                if !saw_start
+                    || dropped != last_drop
+                    || open_windows != stream.candidates.iter().filter(|c| !c.end).count() as u64
+                {
+                    stream.valid = false;
+                }
+                stream.dropped |= dropped != 0;
+                stream.has_end = true;
+            }
+            Payload::Observation { event } => {
+                if !saw_start {
+                    stream.valid = false;
+                }
+                let time = match &event {
+                    Event::Candidate { at_ms, .. }
+                    | Event::Read { at_ms, .. }
+                    | Event::WindowEnd { at_ms, .. } => *at_ms,
+                };
+                if last_time.is_some_and(|t| time < t) {
+                    stream.valid = false;
+                }
+                last_time = Some(time);
+                match event {
+                    Event::Candidate {
+                        id,
+                        at_ms,
+                        byte_cap,
+                        char_truncated,
+                        _judge_omitted: _,
+                        delivery,
+                    } => {
+                        if (byte_cap == Fact::No && char_truncated == Fact::No)
+                            || !matches!(delivery, Delivery::Unknown)
+                        {
+                            stream.valid = false;
+                        }
+                        if stream.candidates.len() >= MAX_CANDIDATES || by_id.contains_key(&id) {
+                            stream.valid = false;
+                        } else {
+                            by_id.insert(id, stream.candidates.len());
+                            stream.candidates.push(Candidate {
+                                id,
+                                start: at_ms,
+                                end: false,
+                                success: false,
+                                definite_truncation: byte_cap == Fact::Yes
+                                    || char_truncated == Fact::Yes,
+                            });
+                        }
+                    }
+                    Event::Read {
+                        candidate,
+                        at_ms,
+                        source,
+                        outcome,
+                    } => {
+                        if source != Source::ControlledSnapshot
+                            && (candidate.is_some() || outcome != Outcome::Unknown)
+                        {
+                            stream.valid = false;
+                        }
+                        if let Some(id) = candidate {
+                            if let Some(&index) = by_id.get(&id) {
+                                let c = &mut stream.candidates[index];
+                                if c.end
+                                    || at_ms < c.start
+                                    || at_ms >= c.start.saturating_add(WINDOW_MS)
+                                {
+                                    stream.valid = false;
+                                } else if source == Source::ControlledSnapshot
+                                    && outcome == Outcome::Success
+                                {
+                                    c.success = true;
+                                }
+                            } else {
+                                stream.valid = false;
+                            }
+                        }
+                    }
+                    Event::WindowEnd {
+                        candidate,
+                        at_ms,
+                        reason,
+                    } => {
+                        if let Some(&index) = by_id.get(&candidate) {
+                            let c = &mut stream.candidates[index];
+                            let deadline = c.start.saturating_add(WINDOW_MS);
+                            let time_valid = match reason {
+                                Reason::Deadline => at_ms == deadline,
+                                Reason::NextUser | Reason::SessionEnd => {
+                                    at_ms >= c.start && at_ms < deadline
+                                }
+                            };
+                            if c.end || !time_valid {
+                                stream.valid = false;
+                            }
+                            c.end = true;
+                        } else {
+                            stream.valid = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    stream.valid &= saw_start && stream.has_end;
+    stream
+}
+
+fn stream_name(name: &std::ffi::OsStr) -> Option<bool> {
+    #[cfg(unix)]
+    if name.to_str().is_none() {
+        use std::os::unix::ffi::OsStrExt;
+        return name
+            .as_bytes()
+            .starts_with(b"read-observation-")
+            .then_some(false);
+    }
+    let name = name.to_str()?;
+    if !name.starts_with("read-observation-") {
+        return None;
+    }
+    let id = name
+        .strip_prefix("read-observation-")
+        .and_then(|s| s.strip_suffix(".jsonl"));
+    Some(id.is_some_and(|s| {
+        s.len() == 32
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }))
+}
+
+fn read_file(path: &Path) -> Option<Vec<u8>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if fs::symlink_metadata(path).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    let file: File = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// A directory cannot prove that absent streams were ever written. The
+/// coverage below is solely a descriptive classification of discovered IDs.
+pub(crate) fn report_json(directory: &Path) -> Value {
+    let mut streams = Vec::<Stream>::new();
+    let mut unavailable = 0usize;
+    let mut listing_complete = true;
+    let mut total_bytes = 0u64;
+    match fs::read_dir(directory) {
+        Err(_) => listing_complete = false,
+        Ok(entries) => {
+            for (index, entry) in entries.enumerate() {
+                if index >= MAX_ENTRIES {
+                    listing_complete = false;
+                    break;
+                }
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(_) => {
+                        listing_complete = false;
+                        continue;
+                    }
+                };
+                match stream_name(&entry.file_name()) {
+                    None => continue,
+                    Some(false) => {
+                        unavailable += 1;
+                        continue;
+                    }
+                    Some(true) => {}
+                }
+                match read_file(&entry.path()) {
+                    Some(bytes) => {
+                        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                        if total_bytes > MAX_TOTAL_BYTES {
+                            listing_complete = false;
+                            unavailable += 1;
+                            break;
+                        }
+                        streams.push(parse(&bytes));
+                    }
+                    None => unavailable += 1,
+                }
+            }
+        }
+    }
+    // Candidate IDs are generated randomly per observer; reuse across files
+    // makes both streams ambiguous, including otherwise valid observations.
+    let mut owners = HashMap::<Id, usize>::new();
+    let mut duplicate_streams = HashSet::<usize>::new();
+    for (index, stream) in streams.iter().enumerate() {
+        for c in &stream.candidates {
+            if let Some(previous) = owners.insert(c.id, index) {
+                duplicate_streams.insert(previous);
+                duplicate_streams.insert(index);
+            }
+        }
+    }
+    let mut discovered = 0usize;
+    let mut definite = 0usize;
+    let mut success = 0usize;
+    let mut unknown = 0usize;
+    let mut incomplete = unavailable;
+    for (index, stream) in streams.iter().enumerate() {
+        let good = stream.valid
+            && !stream.dropped
+            && !duplicate_streams.contains(&index)
+            && stream.candidates.iter().all(|c| c.end);
+        if !good || stream.candidates.iter().any(|c| !c.end) {
+            incomplete += 1;
+        }
+        for c in &stream.candidates {
+            discovered += 1;
+            definite += usize::from(good && c.definite_truncation);
+            if good && c.end && c.success {
+                success += 1;
+            } else {
+                unknown += 1;
+            }
+        }
+    }
+    let coverage = if discovered == 0 || incomplete != 0 || !listing_complete {
+        None
+    } else {
+        Some(success as f64 / discovered as f64)
+    };
+    json!({
+        "schema": "freehand-read-report-v1",
+        "scope": "discovered_local_read_observation_streams_only",
+        "production_reread_rate": null,
+        "overall_coverage": null,
+        "directory_listing_complete": listing_complete,
+        "streams_discovered": streams.len() + unavailable,
+        "streams_incomplete_or_unknown": incomplete,
+        "candidates_discovered": discovered,
+        "candidates_definitely_truncated": definite,
+        "candidates_truncation_unknown": discovered - definite,
+        "delivery_eligibility_unknown_candidates": discovered,
+        "controlled_success_candidates": success,
+        "unknown_candidates": unknown,
+        "determinable_coverage": coverage,
+        "determinable_coverage_definition": "candidates with determinable observed controlled success / discovered candidate records; null for incomplete stream discovery or evidence; not delivery or production eligibility coverage, overall_coverage, or read-mechanism coverage",
+        "limitations": "Delivery is unknown; arbitrary bash and missing streams are not covered. No observed success does not prove no reread. Corrupt, dropped or unfinished evidence is unknown. Counts can omit lost records and are not population estimates."
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn records(payloads: &[Value]) -> Vec<u8> {
+        payloads
+            .iter()
+            .enumerate()
+            .map(|(seq, payload)| {
+                format!(
+                    "{}\n",
+                    json!({"schema":"freehand-read-observation-v1", "seq":seq, "payload":payload})
+                )
+            })
+            .collect::<String>()
+            .into_bytes()
+    }
+
+    fn candidate() -> Value {
+        json!({"kind":"observation", "event":{"kind":"candidate", "id":[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0], "at_ms":0,
+            "byte_cap":"yes", "char_truncated":"no", "judge_omitted":"no", "delivery":"unknown"}})
+    }
+    fn id() -> Value {
+        json!([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    }
+    fn start() -> Value {
+        json!({"kind":"stream_start"})
+    }
+    fn end() -> Value {
+        json!({"kind":"stream_end", "dropped":0, "open_windows":0})
+    }
+    fn window() -> Value {
+        json!({"kind":"observation", "event":{"kind":"window_end", "candidate":id(), "at_ms":2, "reason":"SessionEnd"}})
+    }
+    fn read() -> Value {
+        json!({"kind":"observation", "event":{"kind":"read", "candidate":id(), "at_ms":1, "source":"ControlledSnapshot", "outcome":"Success"}})
+    }
+
+    #[test]
+    fn typed_records_require_every_field_and_reject_duplicate_fields() {
+        let mut missing = read();
+        missing["event"]
+            .as_object_mut()
+            .unwrap()
+            .remove("candidate");
+        let parsed = parse(&records(&[start(), candidate(), missing, window(), end()]));
+        assert!(!parsed.valid);
+        assert_eq!(parsed.candidates.len(), 1);
+        let valid = records(&[start(), candidate(), read(), window(), end()]);
+        assert!(parse(&valid).valid);
+        let duplicated = String::from_utf8(valid)
+            .unwrap()
+            .replace("\"seq\":0", "\"seq\":0,\"seq\":0");
+        assert!(!parse(duplicated.as_bytes()).valid);
+    }
+
+    #[test]
+    fn invalid_identity_end_metadata_and_unknown_fields_fail_closed() {
+        let mut invalid = candidate();
+        invalid["event"]["id"] = json!([1, 2]);
+        assert!(!parse(&records(&[start(), invalid, window(), end()])).valid);
+        let mut extra = candidate();
+        extra["event"]["private_content"] = json!("not included");
+        assert!(!parse(&records(&[start(), extra, window(), end()])).valid);
+        let mut bad_end = end();
+        bad_end["open_windows"] = json!(1);
+        assert!(!parse(&records(&[start(), candidate(), read(), window(), bad_end])).valid);
+        let mut wrong_delivery = candidate();
+        wrong_delivery["event"]["delivery"] = json!("sent");
+        assert!(!parse(&records(&[start(), wrong_delivery, window(), end()])).valid);
+    }
+
+    #[test]
+    fn sequence_timestamps_and_unexpected_bash_link_fail_closed() {
+        let mut bash = read();
+        bash["event"]["source"] = json!("LiteralCat");
+        assert!(!parse(&records(&[start(), candidate(), bash, window(), end()])).valid);
+        let mut bad_window = window();
+        bad_window["event"]["at_ms"] = json!(0);
+        assert!(!parse(&records(&[start(), candidate(), read(), bad_window, end()])).valid);
+        let valid =
+            String::from_utf8(records(&[start(), candidate(), read(), window(), end()])).unwrap();
+        let wrong_sequence = valid.replace("\"seq\":2", "\"seq\":3");
+        assert!(!parse(wrong_sequence.as_bytes()).valid);
+    }
+}

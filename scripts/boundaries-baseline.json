@@ -3,7 +3,7 @@
   "generated_by": "scripts/check_boundaries.py --update",
   "head_at_generation": "working-tree: independent health monitor IPC",
   "modules": {
-    "count": 70,
+    "count": 71,
     "names": [
       "acp",
       "acp_mcp",
@@ -29,6 +29,7 @@
       "gap_metrics",
       "gap_monitor",
       "gap_probe",
+      "gap_read_report",
       "gap_reread",
       "gap_reread_ledger",
       "gap_snapshot",
@@ -1135,7 +1136,7 @@
   "pub": {
     "item_count": 1790,
     "field_count": 591,
-    "crate_count": 315,
+    "crate_count": 316,
     "by_file": {
       "acp.rs": {
         "item": 13,
@@ -1231,6 +1232,10 @@
       },
       "gap_probe.rs": {
         "item": 2,
+        "field": 0
+      },
+      "gap_read_report.rs": {
+        "item": 0,
         "field": 0
       },
       "gap_reread.rs": {

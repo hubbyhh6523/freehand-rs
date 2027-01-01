@@ -51,6 +51,8 @@ mod gap_monitor;
 #[allow(dead_code)]
 mod gap_probe;
 #[allow(dead_code)]
+mod gap_read_report;
+#[allow(dead_code)]
 mod gap_reread;
 #[allow(dead_code)]
 mod gap_reread_ledger;
