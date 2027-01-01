@@ -2908,6 +2908,10 @@ fn status_text(agent: &Agent) -> String {
     )
 }
 
+fn should_finish_resumed_headless(message: Option<&str>, status: &str) -> bool {
+    message.is_some() && matches!(status, "done" | "replied")
+}
+
 /// Run a session without the interface. A new one works on its task.md; with *message* an
 /// earlier one gets that as its next message (*overrides*: the model and effort for this run)
 /// and ends when the model replies.
@@ -3077,6 +3081,11 @@ fn run_headless(
                 // leaves the session idle, for the next message
                 match agent.submit(&message, Vec::new(), true, false).await {
                     Ok((status, summary)) => {
+                        if should_finish_resumed_headless(Some(&message), &status) {
+                            // `submit` leaves a resumed headless session idle for the next
+                            // message; only a normal reply completes this observation stream.
+                            agent.finish_read_observations();
+                        }
                         let rc = if matches!(status.as_str(), "error" | "stopped_usage_limit") {
                             1
                         } else {
@@ -3227,7 +3236,7 @@ fn run_print(
                 return 2;
             }
         };
-        let mut probe = Agent::new(dir.clone());
+        let mut probe = Agent::new_without_read_observations(dir.clone());
         probe.load_config();
         let problem = session::credentials_problem(&probe.cfg).ok().flatten();
         if let Some(problem) = problem {
@@ -5068,6 +5077,17 @@ mod tests {
             ns.insert("first".to_string(), json!(first));
         }
         Ok(ns)
+    }
+
+    #[test]
+    fn resumed_headless_completion_requires_normal_reply_and_follow_up() {
+        for status in ["done", "replied"] {
+            assert!(should_finish_resumed_headless(Some("next"), status));
+        }
+        for status in ["error", "interrupted", "stopped_max_turns"] {
+            assert!(!should_finish_resumed_headless(Some("next"), status));
+        }
+        assert!(!should_finish_resumed_headless(None, "replied"));
     }
 
     #[test]

@@ -2978,6 +2978,10 @@ impl Default for Agent {
 
 impl Agent {
     fn inert(root: PathBuf) -> Self {
+        Self::inert_with_read_observations(root, true)
+    }
+
+    fn inert_with_read_observations(root: PathBuf, enable_read_observations: bool) -> Self {
         let user = current_user();
         Self {
             log_dir: root.join("log"),
@@ -3042,16 +3046,17 @@ impl Agent {
             interactive: true,
             shared: Arc::new(Shared::new()),
             output_snapshots: crate::gap_snapshot::Snapshots::default(),
-            read_observations: (std::env::var_os("FREEHAND_READ_OBSERVE").as_deref()
-                == Some(std::ffi::OsStr::new("1")))
+            read_observations: (enable_read_observations
+                && std::env::var_os("FREEHAND_READ_OBSERVE").as_deref()
+                    == Some(std::ffi::OsStr::new("1")))
             .then(ReadObservations::from_env),
             #[cfg(test)]
             gap_alias_events: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
-    pub fn new(root: PathBuf) -> Self {
-        let agent = Self::inert(root);
+    fn new_with_read_observations(root: PathBuf, enable_read_observations: bool) -> Self {
+        let agent = Self::inert_with_read_observations(root, enable_read_observations);
         for d in [&agent.log_dir, &agent.state_dir, &agent.out_dir] {
             let _ = std::fs::create_dir_all(d);
         }
@@ -3063,6 +3068,16 @@ impl Agent {
         );
         *agent.shared.trace.lock().unwrap() = Some(trace);
         agent
+    }
+
+    pub fn new(root: PathBuf) -> Self {
+        Self::new_with_read_observations(root, true)
+    }
+
+    /// Construct the lightweight agent used only to validate a new session's credentials.
+    /// It must not open the opt-in read-observation sink before a real run begins.
+    pub(crate) fn new_without_read_observations(root: PathBuf) -> Self {
+        Self::new_with_read_observations(root, false)
     }
 
     pub fn user_agent(&self) -> String {
@@ -11721,6 +11736,13 @@ impl Agent {
         )
     }
 
+    /// Close the observation stream after a normal headless reply without changing session state.
+    pub(crate) fn finish_read_observations(&mut self) {
+        if let Some(observations) = self.read_observations.as_mut() {
+            observations.close(observations.now_ms(), Some(ReadWindowEnd::SessionEnd));
+        }
+    }
+
     pub fn finish(&mut self, status: &str, summary: &str) {
         if let Some(observations) = self.read_observations.as_mut() {
             if matches!(status, "done" | "replied") {
@@ -13122,6 +13144,14 @@ impl Drop for SessionLock {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn credential_probe_constructor_has_no_read_observation_stream() {
+        let root = temp_dir("credential-probe");
+        let agent = Agent::new_without_read_observations(root.clone());
+        assert!(agent.read_observations.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn user_agent_prefers_connection_config_over_default() {
         let mut agent = Agent::default();
@@ -15668,6 +15698,56 @@ wait"#;
         assert_eq!(end["dropped"], 0);
         assert_eq!(end["open_windows"], 0);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_observation_finish_status_controls_stream_completeness() {
+        for (status, complete) in [
+            ("done", true),
+            ("replied", true),
+            ("error", false),
+            ("interrupted", false),
+        ] {
+            let (h, _) = session("read-finish-status", json!({}));
+            let mut agent = agent_at(&h);
+            let (dir, sink) = read_observation_test_sink("read-finish-status-stream");
+            let mut observations = ReadObservations::new();
+            observations.sink = Some(sink);
+            agent.read_observations = Some(observations);
+            agent.finish(status, "summary");
+            drop(agent);
+            let (_, lines) = read_observation_stream(&dir);
+            assert_eq!(
+                lines.last().unwrap()["payload"]["kind"] == "stream_end",
+                complete,
+                "{status}"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+            std::fs::remove_dir_all(h.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interactive_reply_does_not_complete_read_observation_stream() {
+        let (h, _) = session("read-interactive-reply", json!({}));
+        let mut agent = agent_at(&h);
+        scripted(&mut agent, vec![Ok(say("ordinary reply"))]);
+        agent.start().unwrap();
+        let (dir, sink) = read_observation_test_sink("read-interactive-reply-stream");
+        let mut observations = ReadObservations::new();
+        observations.sink = Some(sink);
+        agent.read_observations = Some(observations);
+        assert_eq!(
+            agent.submit("hello", vec![], true, true).await.unwrap(),
+            ("replied".into(), "ordinary reply".into())
+        );
+        drop(agent);
+        let (_, lines) = read_observation_stream(&dir);
+        assert_ne!(lines.last().unwrap()["payload"]["kind"], "stream_end");
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(h.parent().unwrap()).unwrap();
     }
 
     #[cfg(unix)]
