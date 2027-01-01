@@ -93,9 +93,10 @@ these files private and follow the operator's retention policy.
 
 This delivery evidence does not establish model use of tool output or complete
 candidate/read windows, so `production_reread_rate` remains null. Computing it
-requires durable complete candidate identities and bounded window/end markers,
-coverage of all relevant read mechanisms including ordinary bash, and restart
-and loss accounting for those streams.
+still requires confirmed tool-result dispatch, trustworthy coverage of ordinary
+bash reads, and complete restart/loss accounting. An opt-in partial read stream
+now records candidate identities and window/end markers; see
+`GAP-OBSERVATIONS.md` for its limits and descriptive report.
 
 The boundary baseline permits `agent -> gap_health_ipc` and
 `gap_health_ipc -> gap_intent/gap_delivery` for intent and receipt coordination;

@@ -27,3 +27,23 @@ identical retry receives the same acknowledgement, a changed trigger is
 rejected, and only one timeout receipt exists. The main end-to-end script also
 asserts a delivered intent. The report's denominator is persisted intents, not
 all actual timeouts; pre-intent crashes and missing logs cannot be inferred.
+
+
+## Truncation and reread scenarios
+
+```sh
+python3 scripts/e2e_gap_real.py --reread
+```
+
+This runs the real agent with a deterministic local model mock in three isolated
+scenarios: a truncated result followed by a nonempty controlled snapshot page
+and a rejected page; a real ordinary bash `cat`; and no further read call. It
+checks the observation streams and `--read-observations` report, including
+closed windows, privacy sentinels, candidate counts and unknowns. In the bash
+scenario the read itself is verified by the test fixture, but production
+observation cannot attribute it. The no-read scenario cannot establish no-read
+in production. This is a controlled execution test, not a model behavior or
+production population estimate. Optional `--reread --live` uses the configured
+OpenAI-compatible model and requires `FREEHAND_E2E_API_BASE`,
+`FREEHAND_E2E_MODEL`, and `FREEHAND_E2E_API_KEY_ENV`; requests and results then
+leave the local machine for the selected upstream.
