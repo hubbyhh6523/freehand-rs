@@ -2517,9 +2517,15 @@ struct ReadWindow {
 // end or write failure is unknown, never evidence of no reread. Delivery is
 // currently unknown, so this stream alone cannot establish a production rate.
 const READ_STREAM_MAX_BYTES: u64 = 8 * 1024 * 1024;
+// Rotate only at a window-free boundary. No existing stream is deleted.
+const READ_STREAM_ROTATE_BYTES: u64 = 256 * 1024;
+const READ_STREAM_MAX_SEGMENTS: u8 = 4;
 
 struct ReadObservationSink {
     file: std::fs::File,
+    directory: PathBuf,
+    segment: u8,
+    rotate_bytes: u64,
     seq: u64,
     bytes: u64,
     failed: bool,
@@ -2625,6 +2631,9 @@ impl ReadObservationSink {
         dir.sync_all()?;
         let mut sink = Self {
             file,
+            directory: directory.to_owned(),
+            segment: 0,
+            rotate_bytes: READ_STREAM_ROTATE_BYTES,
             seq: 0,
             bytes: 0,
             failed: false,
@@ -2720,6 +2729,37 @@ impl ReadObservations {
         observations
     }
 
+    // A segment is independently valid for the existing v1 reader only if
+    // every candidate window it contains has ended and no drops occurred.
+    // Never delete old files: retention/deletion requires an operator policy.
+    fn rotate_if_idle(&mut self) {
+        if !self.windows.is_empty() || self.dropped != 0 {
+            return;
+        }
+        let Some(sink) = self.sink.as_mut() else {
+            return;
+        };
+        if sink.failed
+            || sink.bytes < sink.rotate_bytes
+            || sink.segment + 1 >= READ_STREAM_MAX_SEGMENTS
+        {
+            return;
+        }
+        // Create the successor first. A failed open or an interrupted rotation
+        // leaves at least one unfinished stream rather than claiming completeness.
+        let Ok(mut next) = ReadObservationSink::open(&sink.directory) else {
+            sink.failed = true;
+            return;
+        };
+        next.segment = sink.segment + 1;
+        next.rotate_bytes = sink.rotate_bytes;
+        if !sink.append(json!({"kind": "stream_end", "dropped": 0, "open_windows": 0})) {
+            self.sink = None;
+            return;
+        }
+        self.sink = Some(next);
+    }
+
     fn note_drop(&mut self) {
         self.session_ended = false;
         self.dropped = self.dropped.saturating_add(1);
@@ -2770,6 +2810,7 @@ impl ReadObservations {
 
     fn candidate(&mut self, at_ms: u64, output: OutputEvent, snapshot_id: Option<&str>) {
         self.close(at_ms, None);
+        self.rotate_if_idle();
         // Definitely untruncated outputs are not candidates. Unknown truncation
         // is retained for eligibility accounting; judge-only is not included.
         if output.byte_cap == Observation::No && output.char_truncated == Observation::No {
@@ -2806,6 +2847,7 @@ impl ReadObservations {
 
     fn controlled(&mut self, at_ms: u64, snapshot_id: Option<&str>, outcome: ObservedReadResult) {
         self.close(at_ms, None);
+        self.rotate_if_idle();
         let candidate = snapshot_id.and_then(|id| {
             let mut matches = self
                 .windows
@@ -2828,6 +2870,7 @@ impl ReadObservations {
 
     fn ordinary_bash(&mut self, at_ms: u64) {
         self.close(at_ms, None);
+        self.rotate_if_idle();
         // Do not inspect shell syntax: arbitrary commands can read through
         // mechanisms that this observer cannot verify or correlate.
         self.emit(ReadMetricEvent::Read {
@@ -15616,6 +15659,70 @@ wait"#;
             assert_eq!(record["seq"], seq);
         }
         (text, lines)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_observation_rotation_preserves_windows_and_bounds_segments() {
+        let (dir, mut sink) = read_observation_test_sink("read-rotation");
+        sink.rotate_bytes = 1;
+        let mut obs = ReadObservations::new();
+        obs.sink = Some(sink);
+        obs.candidate(
+            1,
+            read_observation_output(Observation::No, Observation::Yes),
+            Some("PRIVATE"),
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        obs.ordinary_bash(2);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2); // open window
+        obs.controlled(3, Some("PRIVATE"), ObservedReadResult::Success);
+        obs.close(4, Some(ReadWindowEnd::NextUser));
+        obs.ordinary_bash(5);
+        obs.ordinary_bash(6);
+        obs.ordinary_bash(7);
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            usize::from(READ_STREAM_MAX_SEGMENTS)
+        );
+        obs.close(8, Some(ReadWindowEnd::SessionEnd));
+        drop(obs);
+        let mut candidates = 0;
+        let mut ends = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            assert!(!text.contains("PRIVATE"));
+            let records: Vec<Value> = text
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(records[0]["payload"]["kind"], "stream_start");
+            assert_eq!(records.last().unwrap()["payload"]["kind"], "stream_end");
+            for (seq, record) in records.iter().enumerate() {
+                assert_eq!(record["seq"], seq);
+                candidates += usize::from(record["payload"]["event"]["kind"] == "candidate");
+                ends += usize::from(record["payload"]["event"]["kind"] == "window_end");
+            }
+        }
+        assert_eq!((candidates, ends), (1, 1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_observation_rotation_failure_leaves_stream_incomplete() {
+        let (dir, mut sink) = read_observation_test_sink("read-rotation-failure");
+        sink.rotate_bytes = 1;
+        let moved = dir.with_extension("moved");
+        std::fs::rename(&dir, &moved).unwrap();
+        let mut obs = ReadObservations::new();
+        obs.sink = Some(sink);
+        obs.ordinary_bash(1);
+        obs.close(2, Some(ReadWindowEnd::SessionEnd));
+        drop(obs);
+        let (_, records) = read_observation_stream(&moved);
+        assert_ne!(records.last().unwrap()["payload"]["kind"], "stream_end");
+        std::fs::remove_dir_all(moved).unwrap();
     }
 
     #[cfg(unix)]
