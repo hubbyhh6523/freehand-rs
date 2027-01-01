@@ -2579,7 +2579,8 @@ impl ReadObservationSink {
             let next = unsafe { std::fs::File::from_raw_fd(fd) };
             let md = next.metadata()?;
             let sticky = md.mode() & 0o1000 != 0;
-            if (md.mode() & 0o022 != 0 && !sticky)
+            if (md.uid() != 0 && md.uid() != unsafe { libc::geteuid() })
+                || (md.mode() & 0o022 != 0 && !sticky)
                 || (md.uid() == unsafe { libc::geteuid() } && md.mode() & 0o7000 != 0 && !sticky)
             {
                 return Err(Error::new(ErrorKind::PermissionDenied, "unsafe directory"));
@@ -2686,14 +2687,17 @@ pub(crate) struct ReadObservations {
     // crash, restart and a future sink's losses remain independently unknown.
     dropped: u64,
     sink: Option<ReadObservationSink>,
+    session_ended: bool,
 }
 
 impl Drop for ReadObservations {
     fn drop(&mut self) {
-        if let Some(sink) = self.sink.as_mut() {
-            // Do not close outstanding windows: a dropped observer does not
-            // prove that its user/deadline/session boundary was observed.
-            sink.append(json!({"kind": "stream_end", "dropped": self.dropped, "open_windows": self.windows.len()}));
+        if self.session_ended {
+            if let Some(sink) = self.sink.as_mut() {
+                // Do not close outstanding windows: a dropped observer does not
+                // prove that its user/deadline/session boundary was observed.
+                sink.append(json!({"kind": "stream_end", "dropped": self.dropped, "open_windows": self.windows.len()}));
+            }
         }
     }
 }
@@ -2706,6 +2710,7 @@ impl ReadObservations {
             windows: Vec::new(),
             dropped: 0,
             sink: None,
+            session_ended: false,
         }
     }
 
@@ -2718,6 +2723,7 @@ impl ReadObservations {
     }
 
     fn note_drop(&mut self) {
+        self.session_ended = false;
         self.dropped = self.dropped.saturating_add(1);
         if let Some(sink) = self.sink.as_mut() {
             sink.append(json!({"kind": "observation_dropped", "total": self.dropped}));
@@ -2729,6 +2735,7 @@ impl ReadObservations {
     }
 
     fn emit(&mut self, event: ReadMetricEvent) {
+        self.session_ended = false;
         if let Some(sink) = self.sink.as_mut() {
             sink.append(json!({"kind": "observation", "event": &event}));
         }
@@ -2740,6 +2747,7 @@ impl ReadObservations {
     }
 
     fn close(&mut self, now: u64, boundary: Option<ReadWindowEnd>) {
+        self.session_ended = false;
         let mut i = 0;
         while i < self.windows.len() {
             let deadline = self.windows[i].start_ms.saturating_add(READ_WINDOW_MS);
@@ -2759,6 +2767,7 @@ impl ReadObservations {
                 i += 1;
             }
         }
+        self.session_ended = boundary == Some(ReadWindowEnd::SessionEnd);
     }
 
     fn candidate(&mut self, at_ms: u64, output: OutputEvent, snapshot_id: Option<&str>) {
@@ -11455,10 +11464,10 @@ impl Agent {
             _ => Err(crate::gap_snapshot::SnapshotError::InvalidRange),
         };
         if let Some(observations) = self.read_observations.as_mut() {
-            let outcome = if page.is_ok() {
-                ObservedReadResult::Success
-            } else {
-                ObservedReadResult::Failure
+            let outcome = match &page {
+                Ok(page) if !page.data.is_empty() => ObservedReadResult::Success,
+                Ok(_) => ObservedReadResult::Unknown,
+                Err(_) => ObservedReadResult::Failure,
             };
             observations.controlled(
                 observations.now_ms(),
@@ -11714,7 +11723,11 @@ impl Agent {
 
     pub fn finish(&mut self, status: &str, summary: &str) {
         if let Some(observations) = self.read_observations.as_mut() {
-            observations.close(observations.now_ms(), Some(ReadWindowEnd::SessionEnd));
+            if matches!(status, "done" | "replied") {
+                observations.close(observations.now_ms(), Some(ReadWindowEnd::SessionEnd));
+            } else {
+                observations.session_ended = false;
+            }
         }
         self.meta.insert("status".into(), json!(status));
         self.meta.insert("finish_summary".into(), json!(summary));
@@ -15618,6 +15631,7 @@ wait"#;
         obs.ordinary_bash(203, "/bin/cat -- /PRIVATE_PATH");
         obs.close(READ_WINDOW_MS + 100, None);
         obs.close(READ_WINDOW_MS + 150, Some(ReadWindowEnd::NextUser));
+        obs.close(READ_WINDOW_MS + 151, Some(ReadWindowEnd::SessionEnd));
         drop(obs);
         let (text, lines) = read_observation_stream(&dir);
         for secret in [
@@ -15669,7 +15683,7 @@ wait"#;
         );
         drop(obs);
         let (_, lines) = read_observation_stream(&dir);
-        assert_eq!(lines.last().unwrap()["payload"]["open_windows"], 1);
+        assert_ne!(lines.last().unwrap()["payload"]["kind"], "stream_end");
         std::fs::remove_dir_all(dir).unwrap();
 
         let (dir, mut sink) = read_observation_test_sink("read-persist-full");
@@ -15703,11 +15717,7 @@ wait"#;
             .iter()
             .any(|line| line["payload"]["kind"] == "observation_dropped"
                 && line["payload"]["total"] == 1));
-        assert_eq!(lines.last().unwrap()["payload"]["dropped"], 1);
-        assert_eq!(
-            lines.last().unwrap()["payload"]["open_windows"],
-            READ_WINDOW_LIMIT
-        );
+        assert_ne!(lines.last().unwrap()["payload"]["kind"], "stream_end");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -15825,6 +15835,66 @@ wait"#;
         assert_eq!(obs.dropped, 2);
         obs.close(4, Some(ReadWindowEnd::NextUser));
         assert!(obs.dropped > 2); // missing window ends are not silently complete
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_observation_early_drop_and_failed_finish_are_incomplete() {
+        for status in [None, Some("error"), Some("stopped_max_turns")] {
+            let (h, _) = session("read-early-finish", json!({"shell":"bash"}));
+            let mut agent = agent_at(&h);
+            let (dir, sink) = read_observation_test_sink("read-early-stream");
+            let mut obs = ReadObservations::new();
+            obs.sink = Some(sink);
+            agent.read_observations = Some(obs);
+            if let Some(status) = status {
+                agent.finish("done", "previous finish");
+                agent.finish(status, "stopped");
+            }
+            drop(agent);
+            let (_, lines) = read_observation_stream(&dir);
+            assert_ne!(lines.last().unwrap()["payload"]["kind"], "stream_end");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn read_observation_empty_controlled_pages_are_unknown() {
+        let (h, _) = session("read-empty-page", json!({"shell":"bash"}));
+        let mut agent = agent_at(&h);
+        let id = agent.output_snapshots.insert(b"abc".to_vec()).unwrap();
+        let empty_id = agent.output_snapshots.insert(Vec::new()).unwrap();
+        let mut obs = ReadObservations::new();
+        obs.candidate(
+            0,
+            read_observation_output(Observation::Yes, Observation::No),
+            Some(&id),
+        );
+        agent.read_observations = Some(obs);
+        for (snapshot, offset) in [(&id, 3), (&empty_id, 0)] {
+            let response = agent
+                .tool_read_output_snapshot(&obj(
+                    json!({"snapshot_id": snapshot, "offset": offset, "max_bytes": 1}),
+                ))
+                .unwrap();
+            let response: Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(response["data_base64"], "");
+            assert_eq!(response["eof"], true);
+        }
+        let obs = agent.read_observations.as_ref().unwrap();
+        let reads: Vec<_> = obs
+            .events
+            .iter()
+            .filter(|event| matches!(event, ReadMetricEvent::Read { .. }))
+            .collect();
+        assert_eq!(reads.len(), 2);
+        assert!(reads.iter().all(|event| matches!(
+            event,
+            ReadMetricEvent::Read {
+                outcome: ObservedReadResult::Unknown,
+                ..
+            }
+        )));
     }
 
     #[test]
