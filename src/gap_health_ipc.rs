@@ -538,6 +538,7 @@ async fn serve(_socket_path: PathBuf, _log_directory: PathBuf) -> io::Result<()>
 #[cfg(target_os = "linux")]
 pub(crate) struct BashMonitorCall {
     socket: PathBuf,
+    intent_directory: PathBuf,
     token: String,
 }
 
@@ -552,7 +553,14 @@ impl BashMonitorCall {
         let mut bytes = [0u8; 16];
         SystemRandom::new().fill(&mut bytes).ok()?;
         let token = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        Some(Self { socket, token })
+        let intent_directory = std::env::var_os("FREEHAND_HEALTH_MONITOR_INTENT_DIR")
+            .map(PathBuf::from)
+            .or_else(|| socket.parent().map(Path::to_path_buf))?;
+        Some(Self {
+            socket,
+            intent_directory,
+            token,
+        })
     }
 
     pub(crate) fn from_env() -> Option<Self> {
@@ -565,26 +573,74 @@ impl BashMonitorCall {
         &self.token
     }
 
-    /// Capture the timeout before scheduling any IO. The detached task has a
-    /// bounded lifetime and cannot delay process cleanup or tool completion.
+    /// Capture the timeout before scheduling IO; cleanup never waits on it.
+    /// A crash before the detached task persists its intent remains unobservable.
     pub(crate) fn on_timeout(self) {
         let Some(triggered_at_boot_nanos) = boot_nanos_now() else {
             return;
         };
         tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-            let _ = tokio::time::timeout(Duration::from_secs(1), async move {
-                let mut stream = tokio::net::UnixStream::connect(self.socket).await?;
-                let mut bytes = serde_json::to_vec(&Request::Timeout {
-                    call_token: self.token,
-                    triggered_at_boot_nanos,
-                })
-                .map_err(io::Error::other)?;
-                bytes.push(b'\n');
-                stream.write_all(&bytes).await
+            self.deliver_timeout(triggered_at_boot_nanos).await;
+        });
+    }
+
+    async fn deliver_timeout(self, triggered_at_boot_nanos: u64) {
+        use crate::gap_intent::{self, State};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let directory = self.intent_directory.clone();
+        let token = self.token.clone();
+        // Do not send at all until the intent has been fsynced. A failed or
+        // cancelled write may still have persisted and is never called lost.
+        if !matches!(
+            tokio::task::spawn_blocking(move || gap_intent::append(
+                &directory,
+                &token,
+                State::Intent
+            ))
+            .await,
+            Ok(Ok(()))
+        ) {
+            return;
+        }
+        let result = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut stream = match tokio::net::UnixStream::connect(&self.socket).await {
+                Ok(stream) => stream,
+                // No byte has been written for this single attempt.
+                Err(_) => return Some(State::Lost),
+            };
+            let mut bytes = serde_json::to_vec(&Request::Timeout {
+                call_token: self.token.clone(),
+                triggered_at_boot_nanos,
+            })
+            .ok()?;
+            bytes.push(b'\n');
+            if stream.write_all(&bytes).await.is_err() {
+                return None;
+            }
+            let mut line = Vec::new();
+            let mut reader = BufReader::new(stream).take((MAX_REQUEST_BYTES + 1) as u64);
+            reader.read_until(b'\n', &mut line).await.ok()?;
+            if line.len() > MAX_REQUEST_BYTES || !line.ends_with(b"\n") {
+                return None;
+            }
+            match serde_json::from_slice::<Response>(&line).ok()? {
+                Response::Ok {
+                    ok: true,
+                    protocol: PROTOCOL_VERSION,
+                    status,
+                    ..
+                } if status == "scheduled" => Some(State::Delivered),
+                _ => None,
+            }
+        })
+        .await;
+        if let Ok(Some(state)) = result {
+            let _ = tokio::task::spawn_blocking(move || {
+                gap_intent::append(&self.intent_directory, &self.token, state)
             })
             .await;
-        });
+        }
     }
 }
 
