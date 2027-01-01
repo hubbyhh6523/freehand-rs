@@ -287,6 +287,17 @@ def reread_scenario(scenario, live):
             else: check(not reads, 'unexpected read observed after candidate')
             ends=[e for e in later if e['kind']=='window_end' and e['candidate']==cid]
             closed=len(ends)==1 and ends[0]['reason'] in ('NextUser','Deadline','SessionEnd')
+            check(closed and all(any(e['kind']=='window_end' and e['candidate']==c['id'] for e in events) for c in candidates), 'candidate window not closed')
+            report=json.loads(subprocess.check_output([str(REPORT),'--read-observations',str(obs)],text=True))
+            expected_success=1 if scenario=='controlled' else 0
+            expected_candidates=len(candidates)
+            check(report['streams_discovered']==1 and report['streams_incomplete_or_unknown']==0, 'observation streams incomplete')
+            check(report['candidates_discovered']==expected_candidates and report['controlled_success_candidates']==expected_success, 'report candidate or success counts differ')
+            check(report['unknown_candidates']==expected_candidates-expected_success, 'report unknown count differs')
+            check(report['delivery_eligibility_unknown_candidates']==expected_candidates, 'report delivery eligibility must be unknown')
+            check(report['determinable_coverage']==expected_success/expected_candidates, 'descriptive coverage differs')
+            check(report['production_reread_rate'] is None and report['overall_coverage'] is None, 'report invented production rate or overall coverage')
+            print('REREAD_REPORT '+scenario+' '+json.dumps(report,sort_keys=True),flush=True)
             # No event is not evidence of no read unless coverage and delivery are known.
             status={'controlled':'observed controlled success and failure', 'bash':'ordinary bash read outcome and correlation unknown', 'none':'no subsequent read event; actual reread unknown'}[scenario]
             print(f'REREAD {scenario}: {status}; window={"closed" if closed else "unknown"}; delivery=unknown; privacy=PASS',flush=True)
@@ -294,7 +305,7 @@ def reread_scenario(scenario, live):
             server.shutdown(); server.server_close()
 
 def reread_main(live):
-    check(sys.platform=='linux' and BIN.is_file(), 'Linux and existing freehand binary required')
+    check(sys.platform=='linux' and BIN.is_file() and REPORT.is_file(), 'Linux and existing freehand and report binaries required')
     if live:
         for name in ('FREEHAND_E2E_API_BASE','FREEHAND_E2E_MODEL','FREEHAND_E2E_API_KEY_ENV'):
             check(os.environ.get(name), name+' is required for live model testing')
