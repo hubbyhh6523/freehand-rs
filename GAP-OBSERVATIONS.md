@@ -54,28 +54,32 @@ observed failure.
 ## Truncated-output reread observations
 
 On Unix set `FREEHAND_READ_OBSERVE=1` and `FREEHAND_READ_OBSERVE_DIR` to an
-existing private absolute directory, then run the agent. Each observer writes a
-private bounded JSONL stream with random candidate IDs, truncation flags,
-monotonic event times, read source/outcome and explicit window/end and drop
-markers. It does not write commands, output, paths or snapshot IDs. These
-pseudonymous IDs and timings are still sensitive metadata. The stream is opt-in,
-limited to 8 MiB per observer, synchronously written, and not automatically
-removed. The 8 MiB limit is only a per-observer write cap: there is no automatic
-30-day rotation or capacity-based rotation. Configure retention and disk limits
-before use; do not describe rotation or retention as implemented. Startup or I/O
-failure can prevent creation or completion of a stream; a lost entire stream is
-not discoverable by listing the directory.
+existing private absolute directory, then run the agent. Each observer writes
+private bounded JSONL segments named
+`read-observation-<stream-id>-<20-digit-segment>.jsonl`. Records use schema
+`freehand-read-observation-v2` and include the stream ID, segment number and
+stream-wide sequence. Segment-start/end markers let the report reject missing
+or reordered segments. Persisted observations contain anonymous closed-window
+summaries with truncation, delivery, read-coverage and controlled-success
+facts; random candidate IDs and individual read calls/sources are kept only in
+memory and are not written to the stream. The stream does not contain commands,
+output, paths or snapshot IDs. Stream IDs and timings are sensitive metadata.
+The stream is opt-in, limited to 8 MiB per observer, synchronously written, and
+not automatically removed. The 8 MiB limit is only a per-observer write cap:
+there is no automatic 30-day rotation or capacity-based rotation. Configure
+retention and disk limits before use; do not describe rotation or retention as
+implemented. Startup or I/O failure can prevent creation or completion of a
+stream; a lost entire stream is not discoverable by listing the directory.
 
 `freehand-gap-report --read-observations /private/directory` summarizes only
 discovered streams. It rejects inconsistent sequences and treats missing ends,
 drops, corruption and duplicate identities as unknown. Open windows after a
 restart remain unknown, not no-read; the report cannot count missing files or
-writes before collection. A successful nonempty controlled snapshot page is an observed read of that
-captured copy, not proof of full archive reread; empty pages are unknown. An
-ordinary bash command is not parsed by this observer. The observer records no
-command text, output or path; even literal `cat` is not proof of which file or
-bytes were read. Every ordinary-bash observation is `BashUnobserved` with an
-unknown outcome and remains uncorrelated unknown.
+writes before collection. A successful nonempty controlled snapshot page is an
+observed read of that captured copy, not proof of full archive reread; empty
+pages are unknown. An ordinary bash command is not parsed by this observer.
+Even literal `cat` is not proof of which file or bytes were read, so arbitrary
+bash coverage remains unknown.
 
 The intended production metric is verified successfully reread candidate
 results divided by eligible candidates with confirmed tool-result dispatch, a

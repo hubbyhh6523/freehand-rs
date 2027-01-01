@@ -38,9 +38,12 @@ python3 scripts/e2e_gap_real.py --reread
 This runs the real agent with a deterministic local model mock in three isolated
 scenarios: a truncated result followed by a nonempty controlled snapshot page
 and a rejected page; a real ordinary bash `cat`; and no further read call. It
-checks the observation streams and `--read-observations` report, including
-closed windows, privacy sentinels, candidate counts and unknowns. In the bash
-scenario the read itself is verified by the test fixture, but production
+checks the current v2 segmented stream schema and `--read-observations`
+report, including closed-window summaries, privacy sentinels, candidate counts
+and unknowns. Each scenario prints its `determinable_reread_rate` numerator,
+denominator, unknown count and rate; the denominator is zero and the rate is
+null because production eligibility is not established. In the bash scenario
+the read itself is verified by the test fixture, but production
 observation cannot attribute it. The no-read scenario cannot establish no-read
 in production. This is a controlled execution test, not a model behavior or
 production population estimate. Optional `--reread --live` uses the configured

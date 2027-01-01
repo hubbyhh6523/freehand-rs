@@ -253,54 +253,77 @@ def reread_scenario(scenario, live):
             if scenario=='bash':
                 check(calls[1][2].get('command')==cat, 'ordinary bash command differs')
                 check(marker in replies.get(calls[1][0],''), 'ordinary bash output lacks fixture marker')
-            files=list(obs.glob('read-observation-*.jsonl'))
+            files=sorted(obs.glob('read-observation-*.jsonl'))
             check(files, 'missing observation stream')
-            nonempty=[f for f in files if any(json.loads(line).get('payload',{}).get('kind')=='observation' for line in f.read_bytes().splitlines())]
-            check(len(nonempty)==1, f'expected one active observation stream, found {len(nonempty)}')
-            raw=nonempty[0].read_bytes()
             check(all(f.stat().st_mode & 0o077 == 0 for f in files), 'observation file not private')
-            check(raw.endswith(b'\n'), 'incomplete observation record')
-            for secret in (marker,str(p),str(fixture),first,cat,snapshot,base64.b64encode((('$ '+first+'\n').encode()+fixture.read_bytes())[:64]).decode()):
-                check(secret.encode() not in raw, 'private content leaked into observation stream')
-            records=[json.loads(line) for line in raw.splitlines()]
-            check(all(r.get('schema')=='freehand-read-observation-v1' and r.get('seq')==i and set(r)=={'schema','seq','payload'} for i,r in enumerate(records)), 'bad stream schema or sequence')
-            payloads=[r['payload'] for r in records]
+            paths=[re.fullmatch(r'read-observation-([0-9a-f]{32})-(\d{20})\.jsonl',f.name) for f in files]
+            check(all(paths), 'bad segmented observation filename')
+            stream_ids={match.group(1) for match in paths}
+            check(len(stream_ids)==1, 'expected one observation stream')
+            stream_id=next(iter(stream_ids))
+            check([int(match.group(2)) for match in paths]==list(range(len(files))), 'observation segments are missing or unordered')
+            payloads=[]
+            expected_seq=0
+            secrets=(marker,str(p),str(fixture),first,cat,snapshot,
+                     base64.b64encode((('$ '+first+'\n').encode()+fixture.read_bytes())[:64]).decode())
+            for segment,path in enumerate(paths):
+                raw=files[segment].read_bytes()
+                check(raw.endswith(b'\n'), 'incomplete observation record')
+                check(all(secret.encode() not in raw for secret in secrets), 'private content leaked into observation stream')
+                records=[json.loads(line) for line in raw.splitlines()]
+                segment_payloads=[]
+                for record in records:
+                    check(set(record)=={'schema','stream_id','segment','seq','payload'}
+                          and record['schema']=='freehand-read-observation-v2'
+                          and record['stream_id']==stream_id
+                          and record['segment']==segment
+                          and record['seq']==expected_seq,
+                          'bad segmented stream schema or sequence')
+                    expected_seq+=1
+                    segment_payloads.append(record['payload'])
+                check(segment_payloads[0]=={'kind':'segment_start'}, 'missing segment start')
+                expected_end='stream_end' if segment==len(files)-1 else 'segment_end'
+                check(segment_payloads[-1].get('kind')==expected_end, 'bad segment boundary')
+                check(not any(x.get('kind')=='segment_start' for x in segment_payloads[1:])
+                      and not any(x.get('kind') in ('segment_end','stream_end') for x in segment_payloads[:-1]),
+                      'unexpected segment boundary')
+                payloads.extend(x for x in segment_payloads if x['kind'] not in ('segment_start','segment_end'))
             check(payloads[0]=={'kind':'stream_start'} and payloads[-1].get('kind')=='stream_end', 'incomplete observation stream')
             check(payloads[-1].get('dropped')==0 and not any(x.get('kind')=='observation_dropped' for x in payloads), 'observation dropped')
             events=[x['event'] for x in payloads if x.get('kind')=='observation']
-            # Reject unrecognized content-bearing fields, not just the sentinels.
-            fields={'candidate':{'kind','id','at_ms','byte_cap','char_truncated','judge_omitted','delivery'},
-                    'read':{'kind','candidate','at_ms','source','outcome'},
-                    'window_end':{'kind','candidate','at_ms','reason'}}
+            fields={'candidate_closed':{'kind','at_ms','duration_ms','byte_cap','char_truncated','judge_omitted',
+                                        'delivery','controlled_success','read_coverage_unknown','reason'}}
             check(all(e.get('kind') in fields and set(e)==fields[e['kind']] for e in events), 'unexpected observation event fields')
-            candidates=[e for e in events if e['kind']=='candidate']
-            check(len(candidates)==(2 if scenario=='bash' else 1), 'unexpected candidate count')
-            candidate=candidates[0]; cid=candidate['id']
-            check(candidate['byte_cap']=='yes' or candidate['char_truncated']=='yes', 'candidate truncation not observed')
-            check(all(e['delivery']=='unknown' for e in candidates), 'delivery must remain unknown')
-            index=events.index(candidate); later=events[index+1:]
-            reads=[e for e in later if e['kind']=='read']
-            if scenario=='controlled':
-                check([(r['source'],r['outcome'],r['candidate']) for r in reads]==[('ControlledSnapshot','Success',cid),('ControlledSnapshot','Failure',cid)], 'controlled read observations differ')
-            elif scenario=='bash':
-                check([(r['source'],r['outcome'],r['candidate']) for r in reads]==[('BashUnobserved','Unknown',None)], 'ordinary bash must be uncorrelated unknown')
-            else: check(not reads, 'unexpected read observed after candidate')
-            ends=[e for e in later if e['kind']=='window_end' and e['candidate']==cid]
-            closed=len(ends)==1 and ends[0]['reason'] in ('NextUser','Deadline','SessionEnd')
-            check(closed and all(any(e['kind']=='window_end' and e['candidate']==c['id'] for e in events) for c in candidates), 'candidate window not closed')
+            expected_candidates=2 if scenario=='bash' else 1
+            check(len(events)==expected_candidates, 'unexpected closed-candidate count')
+            check(all(e['byte_cap']=='yes' or e['char_truncated']=='yes' for e in events), 'candidate truncation not observed')
+            check(all(e['delivery']=='unknown' for e in events), 'delivery must remain unknown')
+            check(all(e['reason'] in ('NextUser','Deadline','SessionEnd') for e in events), 'candidate window not closed')
+            observed_success=1 if scenario=='controlled' else 0
+            check(sum(e['controlled_success'] for e in events)==observed_success, 'closed-window controlled-read summary differs')
+            if scenario=='bash':
+                check(any(e['read_coverage_unknown'] for e in events), 'ordinary bash coverage must remain unknown')
             report=json.loads(subprocess.check_output([str(REPORT),'--read-observations',str(obs)],text=True))
-            expected_success=1 if scenario=='controlled' else 0
-            expected_candidates=len(candidates)
             check(report['streams_discovered']==1 and report['streams_incomplete_or_unknown']==0, 'observation streams incomplete')
-            check(report['candidates_discovered']==expected_candidates and report['controlled_success_candidates']==expected_success, 'report candidate or success counts differ')
-            check(report['unknown_candidates']==expected_candidates-expected_success, 'report unknown count differs')
+            check(report['candidates_discovered']==expected_candidates and report['controlled_success_candidates']==0, 'report candidate or eligible-success counts differ')
+            check(report['unknown_candidates']==expected_candidates, 'delivery-unknown candidates must remain unknown')
             check(report['delivery_eligibility_unknown_candidates']==expected_candidates, 'report delivery eligibility must be unknown')
-            check(report['determinable_coverage']==expected_success/expected_candidates, 'descriptive coverage differs')
+            check(report['determinable_coverage']==0, 'unconfirmed delivery must not contribute to descriptive coverage')
+            check(report['determinable_reread_numerator']==0
+                  and report['determinable_reread_denominator']==0
+                  and report['determinable_reread_rate'] is None
+                  and report['determinable_reread_unknown_candidates']==expected_candidates,
+                  'determinable reread evidence must remain unknown')
             check(report['production_reread_rate'] is None and report['overall_coverage'] is None, 'report invented production rate or overall coverage')
             print('REREAD_REPORT '+scenario+' '+json.dumps(report,sort_keys=True),flush=True)
+            print('DETERMINABLE_REREAD '+scenario+' '
+                  +json.dumps({'numerator':report['determinable_reread_numerator'],
+                               'denominator':report['determinable_reread_denominator'],
+                               'unknown':report['determinable_reread_unknown_candidates'],
+                               'rate':report['determinable_reread_rate']},sort_keys=True),flush=True)
             # No event is not evidence of no read unless coverage and delivery are known.
             status={'controlled':'observed controlled success and failure', 'bash':'ordinary bash read outcome and correlation unknown', 'none':'no subsequent read event; actual reread unknown'}[scenario]
-            print(f'REREAD {scenario}: {status}; window={"closed" if closed else "unknown"}; delivery=unknown; privacy=PASS',flush=True)
+            print(f'REREAD {scenario}: {status}; windows=closed; delivery=unknown; privacy=PASS',flush=True)
         finally:
             server.shutdown(); server.server_close()
 
