@@ -1,9 +1,9 @@
 //! Conservative, bounded summaries of the opt-in production read streams.
 //! Anonymous closed-window records can attest delivery, but do not cover every
 //! read mechanism. Nothing from the input is copied to output.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::Path;
@@ -32,40 +32,40 @@ enum Payload {
     StreamEnd { dropped: u64, open_windows: u64 },
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Fact {
     Yes,
     No,
     Unknown,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Delivery {
     Unknown,
     Sent,
     NotSent,
 }
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 enum Source {
     ControlledSnapshot,
     LiteralCat,
     BashUnobserved,
 }
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 enum Outcome {
     Success,
     Failure,
     Unknown,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 enum Reason {
     NextUser,
     Deadline,
     SessionEnd,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Event {
     Candidate {
@@ -102,6 +102,27 @@ enum Event {
         at_ms: u64,
         reason: Reason,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct V2Record {
+    schema: String,
+    stream_id: String,
+    segment: u64,
+    seq: u64,
+    payload: V2Payload,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum V2Payload {
+    SegmentStart,
+    SegmentEnd,
+    StreamStart,
+    Observation { event: Event },
+    ObservationDropped { total: u64 },
+    StreamEnd { dropped: u64, open_windows: u64 },
 }
 
 // Serde normally treats a missing Option field as null; the writer always
@@ -347,6 +368,125 @@ fn stream_name(name: &std::ffi::OsStr) -> Option<bool> {
     }))
 }
 
+fn v2_segment_name(name: &std::ffi::OsStr) -> Option<(String, u64)> {
+    #[cfg(unix)]
+    let name = {
+        use std::os::unix::ffi::OsStrExt;
+        std::str::from_utf8(name.as_bytes()).ok()?.to_owned()
+    };
+    #[cfg(not(unix))]
+    let name = name.to_str()?.to_owned();
+    let rest = name
+        .strip_prefix("read-observation-")?
+        .strip_suffix(".jsonl")?;
+    let (id, segment) = rest.split_once('-')?;
+    if id.len() != 32
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || segment.len() != 20
+        || !segment.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((id.to_owned(), segment.parse().ok()?))
+}
+
+// V2 segments carry a stream-wide sequence and explicit segment boundaries.
+// Normalize only after proving the chain is complete; a missing or active
+// segment makes the resulting logical stream invalid, never a no-read result.
+fn parse_v2_segments(stream_id: &str, mut parts: Vec<(u64, Vec<u8>)>) -> Stream {
+    parts.sort_by_key(|(segment, _)| *segment);
+    let mut payloads = Vec::<Value>::new();
+    let mut expected_segment = 0u64;
+    let mut expected_seq = 0u64;
+    let mut valid = true;
+
+    for (position, (segment, bytes)) in parts.iter().enumerate() {
+        if *segment != expected_segment || bytes.is_empty() || !bytes.ends_with(b"\n") {
+            valid = false;
+        }
+        let mut segment_payloads = Vec::<Value>::new();
+        for line in bytes.split_inclusive(|b| *b == b'\n') {
+            let record: V2Record = match serde_json::from_slice(line) {
+                Ok(record) => record,
+                Err(_) => {
+                    valid = false;
+                    continue;
+                }
+            };
+            if record.schema != "freehand-read-observation-v2"
+                || record.stream_id != stream_id
+                || record.segment != *segment
+                || record.seq != expected_seq
+            {
+                valid = false;
+            }
+            expected_seq = match expected_seq.checked_add(1) {
+                Some(next) => next,
+                None => {
+                    valid = false;
+                    continue;
+                }
+            };
+            let Ok(payload) = serde_json::to_value(record.payload) else {
+                valid = false;
+                continue;
+            };
+            segment_payloads.push(payload);
+        }
+        let first_kind = segment_payloads
+            .first()
+            .and_then(|p| p.get("kind"))
+            .and_then(Value::as_str);
+        let last_kind = segment_payloads
+            .last()
+            .and_then(|p| p.get("kind"))
+            .and_then(Value::as_str);
+        if first_kind != Some("segment_start")
+            || (position + 1 < parts.len() && last_kind != Some("segment_end"))
+            || (position + 1 == parts.len() && last_kind != Some("stream_end"))
+        {
+            valid = false;
+        }
+        let segment_len = segment_payloads.len();
+        for (index, payload) in segment_payloads.into_iter().enumerate() {
+            let kind = payload.get("kind").and_then(Value::as_str);
+            let last = index + 1 == segment_len;
+            if (kind == Some("segment_start") && index != 0)
+                || (kind == Some("segment_end") && !last)
+                || (kind == Some("stream_end") && (!last || position + 1 < parts.len()))
+            {
+                valid = false;
+            }
+            if !matches!(kind, Some("segment_start" | "segment_end")) {
+                payloads.push(payload);
+            }
+        }
+        expected_segment = expected_segment.saturating_add(1);
+    }
+
+    let mut normalized = Vec::new();
+    for (seq, payload) in payloads.into_iter().enumerate() {
+        normalized.push(json!({
+            "schema": "freehand-read-observation-v1",
+            "seq": seq,
+            "payload": payload,
+        }));
+    }
+    let bytes = normalized
+        .into_iter()
+        .filter_map(|record| serde_json::to_vec(&record).ok())
+        .flat_map(|mut line| {
+            line.push(b'\n');
+            line
+        })
+        .collect::<Vec<_>>();
+    let mut parsed = parse(&bytes);
+    parsed.valid &= valid;
+    parsed
+}
+
 fn read_file(path: &Path) -> Option<Vec<u8>> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -376,6 +516,8 @@ fn read_file(path: &Path) -> Option<Vec<u8>> {
 /// coverage below is solely a descriptive classification of discovered IDs.
 pub(crate) fn report_json(directory: &Path) -> Value {
     let mut streams = Vec::<Stream>::new();
+    let mut v2_parts = BTreeMap::<String, Vec<(u64, Vec<u8>)>>::new();
+    let mut v2_invalid = HashSet::<String>::new();
     let mut unavailable = 0usize;
     let mut listing_complete = true;
     let mut total_bytes = 0u64;
@@ -394,13 +536,16 @@ pub(crate) fn report_json(directory: &Path) -> Value {
                         continue;
                     }
                 };
-                match stream_name(&entry.file_name()) {
-                    None => continue,
-                    Some(false) => {
-                        unavailable += 1;
-                        continue;
+                let v2_name = v2_segment_name(&entry.file_name());
+                if v2_name.is_none() {
+                    match stream_name(&entry.file_name()) {
+                        None => continue,
+                        Some(false) => {
+                            unavailable += 1;
+                            continue;
+                        }
+                        Some(true) => {}
                     }
-                    Some(true) => {}
                 }
                 match read_file(&entry.path()) {
                     Some(bytes) => {
@@ -410,12 +555,31 @@ pub(crate) fn report_json(directory: &Path) -> Value {
                             unavailable += 1;
                             break;
                         }
-                        streams.push(parse(&bytes));
+                        if let Some((id, segment)) = v2_name {
+                            v2_parts.entry(id).or_default().push((segment, bytes));
+                        } else {
+                            streams.push(parse(&bytes));
+                        }
                     }
-                    None => unavailable += 1,
+                    None => {
+                        if let Some((id, _)) = v2_name {
+                            v2_invalid.insert(id);
+                        }
+                        unavailable += 1;
+                    }
                 }
             }
         }
+    }
+    let mut v2_ids: HashSet<String> = v2_parts.keys().cloned().collect();
+    v2_ids.extend(v2_invalid.iter().cloned());
+    for stream_id in v2_ids {
+        let mut stream =
+            parse_v2_segments(&stream_id, v2_parts.remove(&stream_id).unwrap_or_default());
+        if v2_invalid.contains(&stream_id) {
+            stream.valid = false;
+        }
+        streams.push(stream);
     }
     // Candidate IDs are generated randomly per observer; reuse across files
     // makes both streams ambiguous, including otherwise valid observations.
@@ -608,6 +772,117 @@ mod tests {
         assert_eq!(report["determinable_reread_numerator"], 0);
         assert_eq!(report["determinable_reread_denominator"], 0);
         assert_eq!(report["determinable_reread_unknown_candidates"], 1);
+        assert!(report["determinable_reread_rate"].is_null());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn v2_records(stream_id: &str, segment: u64, start_seq: u64, payloads: &[Value]) -> Vec<u8> {
+        payloads
+            .iter()
+            .enumerate()
+            .map(|(offset, payload)| {
+                format!(
+                    "{}\n",
+                    json!({
+                        "schema":"freehand-read-observation-v2",
+                        "stream_id":stream_id,
+                        "segment":segment,
+                        "seq":start_seq + offset as u64,
+                        "payload":payload
+                    })
+                )
+            })
+            .collect::<String>()
+            .into_bytes()
+    }
+
+    fn closed_payload(delivery: &str, success: bool, at_ms: u64) -> Value {
+        json!({"kind":"candidate_closed", "at_ms":at_ms, "duration_ms":1,
+            "byte_cap":"yes", "char_truncated":"no", "judge_omitted":"no",
+            "delivery":delivery, "controlled_success":success, "reason":"NextUser"})
+    }
+
+    #[test]
+    fn v2_segments_join_before_qualification() {
+        let dir =
+            std::env::temp_dir().join(format!("freehand-read-report-v2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stream_id = "0123456789abcdef0123456789abcdef";
+        let first = v2_records(
+            stream_id,
+            0,
+            0,
+            &[
+                json!({"kind":"segment_start"}),
+                start(),
+                json!({"kind":"observation", "event":closed_payload("sent", true, 2)}),
+                json!({"kind":"segment_end"}),
+            ],
+        );
+        let second = v2_records(stream_id, 1, 4, &[json!({"kind":"segment_start"}), end()]);
+        std::fs::write(
+            dir.join(format!(
+                "read-observation-{stream_id}-00000000000000000000.jsonl"
+            )),
+            first,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(format!(
+                "read-observation-{stream_id}-00000000000000000001.jsonl"
+            )),
+            second,
+        )
+        .unwrap();
+        let report = report_json(&dir);
+        assert_eq!(report["streams_incomplete_or_unknown"], 0);
+        assert_eq!(report["candidates_discovered"], 1);
+        assert_eq!(report["determinable_reread_numerator"], 1);
+        assert_eq!(report["determinable_reread_denominator"], 1);
+        assert_eq!(report["determinable_reread_rate"], 1.0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_v2_segment_keeps_success_unknown() {
+        let dir = std::env::temp_dir().join(format!(
+            "freehand-read-report-v2-gap-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stream_id = "fedcba9876543210fedcba9876543210";
+        let first = v2_records(
+            stream_id,
+            0,
+            0,
+            &[
+                json!({"kind":"segment_start"}),
+                start(),
+                json!({"kind":"observation", "event":closed_payload("sent", true, 2)}),
+                json!({"kind":"segment_end"}),
+            ],
+        );
+        let third = v2_records(stream_id, 2, 8, &[json!({"kind":"segment_start"}), end()]);
+        std::fs::write(
+            dir.join(format!(
+                "read-observation-{stream_id}-00000000000000000000.jsonl"
+            )),
+            first,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(format!(
+                "read-observation-{stream_id}-00000000000000000002.jsonl"
+            )),
+            third,
+        )
+        .unwrap();
+        let report = report_json(&dir);
+        assert_eq!(report["candidates_discovered"], 1);
+        assert_eq!(report["controlled_success_candidates"], 0);
+        assert_eq!(report["streams_incomplete_or_unknown"], 1);
+        assert_eq!(report["determinable_reread_numerator"], 0);
+        assert_eq!(report["determinable_reread_denominator"], 0);
         assert!(report["determinable_reread_rate"].is_null());
         std::fs::remove_dir_all(dir).unwrap();
     }

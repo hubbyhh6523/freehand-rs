@@ -2563,25 +2563,157 @@ struct DispatchEvidence {
 // Each closed window is persisted as an anonymous summary. A missing end,
 // dropped event or write failure is unknown, never evidence of no reread.
 // Ordinary bash coverage is still insufficient for a production rate.
-const READ_STREAM_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const READ_SEGMENT_DEFAULT_BYTES: u64 = 8 * 1024 * 1024;
+// Compatibility name retained for existing tests and callers; new streams
+// use the configurable segment limit below.
+const READ_STREAM_MAX_BYTES: u64 = READ_SEGMENT_DEFAULT_BYTES;
+const READ_SEGMENT_MIN_BYTES: u64 = 4096;
+const READ_DIRECTORY_DEFAULT_BYTES: u64 = 512 * 1024 * 1024;
+const READ_DIRECTORY_MAX_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+const READ_RETENTION_DEFAULT_DAYS: u64 = 30;
+const READ_RETENTION_MAX_DAYS: u64 = 36_500;
+
+#[derive(Clone, Copy, Debug)]
+struct ReadStreamConfig {
+    segment_bytes: u64,
+    max_bytes: u64,
+    retention_days: u64,
+}
+
+impl ReadStreamConfig {
+    fn parse(
+        segment: Option<&str>,
+        max: Option<&str>,
+        retention: Option<&str>,
+    ) -> std::io::Result<Self> {
+        fn number(value: Option<&str>, default: u64, min: u64, max: u64) -> std::io::Result<u64> {
+            let n = match value {
+                None => default,
+                Some(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+                    s.parse::<u64>().map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "invalid observation configuration",
+                        )
+                    })?
+                }
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid observation configuration",
+                    ))
+                }
+            };
+            if !(min..=max).contains(&n) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "observation configuration out of bounds",
+                ));
+            }
+            Ok(n)
+        }
+        let config = Self {
+            segment_bytes: number(
+                segment,
+                READ_SEGMENT_DEFAULT_BYTES,
+                READ_SEGMENT_MIN_BYTES,
+                READ_SEGMENT_DEFAULT_BYTES,
+            )?,
+            max_bytes: number(
+                max,
+                READ_DIRECTORY_DEFAULT_BYTES,
+                READ_SEGMENT_MIN_BYTES,
+                READ_DIRECTORY_MAX_BYTES,
+            )?,
+            retention_days: number(
+                retention,
+                READ_RETENTION_DEFAULT_DAYS,
+                0,
+                READ_RETENTION_MAX_DAYS,
+            )?,
+        };
+        if config.max_bytes < config.segment_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "directory limit smaller than segment",
+            ));
+        }
+        Ok(config)
+    }
+
+    fn from_env() -> std::io::Result<Self> {
+        fn get(key: &str) -> std::io::Result<Option<String>> {
+            match std::env::var(key) {
+                Ok(value) => Ok(Some(value)),
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid observation configuration",
+                )),
+            }
+        }
+        let segment = get("FREEHAND_READ_OBSERVE_SEGMENT_BYTES")?;
+        let max = get("FREEHAND_READ_OBSERVE_MAX_BYTES")?;
+        let retention = get("FREEHAND_READ_OBSERVE_RETENTION_DAYS")?;
+        Self::parse(segment.as_deref(), max.as_deref(), retention.as_deref())
+    }
+}
 
 struct ReadObservationSink {
+    #[cfg(unix)]
+    dir: std::fs::File,
     file: std::fs::File,
+    stream_id: String,
+    segment: u64,
     seq: u64,
     bytes: u64,
+    config: ReadStreamConfig,
     failed: bool,
+}
+
+// Cooperative writers serialize directory accounting and rotation. Each active
+// segment also holds its own exclusive lock, so cleanup never unlinks a writer.
+#[cfg(unix)]
+struct ReadStreamLock(std::os::fd::RawFd);
+
+#[cfg(unix)]
+impl ReadStreamLock {
+    fn acquire(fd: std::os::fd::RawFd) -> std::io::Result<Self> {
+        loop {
+            if unsafe { libc::flock(fd, libc::LOCK_EX) } == 0 {
+                return Ok(Self(fd));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadStreamLock {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self.0, libc::LOCK_UN);
+        }
+    }
 }
 
 impl ReadObservationSink {
     #[cfg(unix)]
     fn open(directory: &Path) -> std::io::Result<Self> {
+        Self::open_with_config(directory, ReadStreamConfig::from_env()?)
+    }
+
+    #[cfg(unix)]
+    fn open_with_config(directory: &Path, config: ReadStreamConfig) -> std::io::Result<Self> {
         use std::ffi::CString;
         use std::io::{Error, ErrorKind};
         use std::os::fd::{AsRawFd, FromRawFd};
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::MetadataExt;
         use std::path::Component;
-
         // Walk directory components by descriptor, refusing symlinks and
         // unsafe writable ancestors; the target directory must be private.
         let mut parts = directory.components();
@@ -2644,16 +2776,42 @@ impl ReadObservationSink {
         }
         let id =
             ReadObservationId::random().ok_or_else(|| Error::other("random ID unavailable"))?;
-        let name = format!(
-            "read-observation-{}.jsonl",
-            id.0.iter().map(|b| format!("{b:02x}")).collect::<String>()
-        );
-        let name = CString::new(name).map_err(|_| Error::other("invalid file name"))?;
+        let stream_id = id.0.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let lock = ReadStreamLock::acquire(dir.as_raw_fd())?;
+        let file = Self::create_segment(&dir, &stream_id, 0)?;
+        drop(lock);
+        let mut sink = Self {
+            dir,
+            file,
+            stream_id,
+            segment: 0,
+            seq: 0,
+            bytes: 0,
+            config,
+            failed: false,
+        };
+        if !sink.append(json!({"kind": "segment_start"}))
+            || !sink.append(json!({"kind": "stream_start"}))
+        {
+            return Err(Error::other("cannot initialize observation stream"));
+        }
+        Ok(sink)
+    }
+
+    #[cfg(unix)]
+    fn create_segment(
+        dir: &std::fs::File,
+        id: &str,
+        segment: u64,
+    ) -> std::io::Result<std::fs::File> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let name =
+            std::ffi::CString::new(format!("read-observation-{id}-{segment:020}.jsonl")).unwrap();
         let fd = unsafe {
             libc::openat(
                 dir.as_raw_fd(),
                 name.as_ptr(),
-                libc::O_WRONLY
+                libc::O_RDWR
                     | libc::O_APPEND
                     | libc::O_CREAT
                     | libc::O_EXCL
@@ -2663,23 +2821,14 @@ impl ReadObservationSink {
             )
         };
         if fd < 0 {
-            return Err(Error::last_os_error());
+            return Err(std::io::Error::last_os_error());
         }
         let file = unsafe { std::fs::File::from_raw_fd(fd) };
-        // Persist the new directory entry as well as the subsequent records.
-        // If directory sync is unavailable, leave an incomplete file rather
-        // than claim that a stream can be recovered after a crash.
-        dir.sync_all()?;
-        let mut sink = Self {
-            file,
-            seq: 0,
-            bytes: 0,
-            failed: false,
-        };
-        if !sink.append(json!({"kind": "stream_start"})) {
-            return Err(Error::other("cannot initialize observation stream"));
+        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error());
         }
-        Ok(sink)
+        dir.sync_all()?;
+        Ok(file)
     }
 
     #[cfg(not(unix))]
@@ -2690,36 +2839,346 @@ impl ReadObservationSink {
         ))
     }
 
+    fn record(&self, seq: u64, segment: u64, payload: &Value) -> std::io::Result<Vec<u8>> {
+        let mut line = serde_json::to_vec(
+            &json!({"schema": "freehand-read-observation-v2", "stream_id": self.stream_id, "segment": segment, "seq": seq, "payload": payload}),
+        )?;
+        line.push(b'\n');
+        Ok(line)
+    }
+
+    #[cfg(unix)]
+    fn write_line(&mut self, line: &[u8]) -> std::io::Result<()> {
+        self.file.write_all(line)?;
+        self.file.sync_data()?;
+        self.bytes = self
+            .bytes
+            .checked_add(line.len() as u64)
+            .ok_or_else(|| std::io::Error::other("segment size overflow"))?;
+        self.seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| std::io::Error::other("sequence overflow"))?;
+        Ok(())
+    }
+
+    // Called with the directory lock held. Account for every directory entry,
+    // but delete only recognizable, fully sealed v2 segments. Unknown, partial,
+    // symlinked and locked files are never treated as reclaimable evidence.
+    #[cfg(unix)]
+    fn clean_for(&self, additional: u64) -> std::io::Result<()> {
+        use std::ffi::{CStr, CString};
+        use std::io::{Error, Read};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::MetadataExt;
+        use std::time::{Duration, SystemTime};
+
+        struct Directory(*mut libc::DIR);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::closedir(self.0);
+                }
+            }
+        }
+        let fd = unsafe {
+            libc::openat(
+                self.dir.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(Error::last_os_error());
+        }
+        let ptr = unsafe { libc::fdopendir(fd) };
+        if ptr.is_null() {
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(Error::last_os_error());
+        }
+        let directory = Directory(ptr);
+        let mut names = Vec::new();
+        loop {
+            // readdir must distinguish end of directory from an I/O error.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            unsafe {
+                *libc::__errno_location() = 0;
+            }
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            ))]
+            unsafe {
+                *libc::__error() = 0;
+            }
+            let entry = unsafe { libc::readdir(directory.0) };
+            if entry.is_null() {
+                let err = Error::last_os_error();
+                if err.raw_os_error() != Some(0) {
+                    return Err(err);
+                }
+                break;
+            }
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if name.to_bytes() != b"." && name.to_bytes() != b".." {
+                names.push(name.to_owned());
+            }
+        }
+        let mut total = 0u64;
+        let mut candidates = Vec::new();
+        for name in names {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(
+                    self.dir.as_raw_fd(),
+                    name.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                return Err(Error::last_os_error());
+            }
+            if st.st_size < 0 || st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                return Err(Error::other("unaccountable observation directory entry"));
+            }
+            total = total
+                .checked_add(st.st_size as u64)
+                .ok_or_else(|| Error::other("directory size overflow"))?;
+            if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+                continue;
+            }
+            let Some((id, segment)) = Self::parse_segment_name(name.to_bytes()) else {
+                continue;
+            };
+            let fd = unsafe {
+                libc::openat(
+                    self.dir.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                )
+            };
+            if fd < 0 {
+                return Err(Error::last_os_error());
+            }
+            let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let md = file.metadata()?;
+            if md.dev() != st.st_dev as u64 || md.ino() != st.st_ino as u64 || !md.is_file() {
+                return Err(Error::other("observation entry changed"));
+            }
+            if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                let err = Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    // Reserve room for each live writer's final record.
+                    total = total
+                        .checked_add(512)
+                        .ok_or_else(|| Error::other("directory size overflow"))?;
+                    continue;
+                }
+                return Err(err);
+            }
+            if md.len() > READ_SEGMENT_DEFAULT_BYTES {
+                continue;
+            }
+            let mut data = Vec::new();
+            file.read_to_end(&mut data)?;
+            if data.len() as u64 != md.len() || !Self::sealed_segment(&data, id, segment) {
+                continue;
+            }
+            candidates.push((md.modified()?, name, md.len()));
+        }
+        candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.as_bytes().cmp(b.1.as_bytes()))
+        });
+        let now = SystemTime::now();
+        let age = Duration::from_secs(self.config.retention_days * 86_400);
+        for (modified, name, size) in candidates {
+            let expired = now
+                .duration_since(modified)
+                .is_ok_and(|elapsed| elapsed >= age);
+            if !expired
+                && total
+                    .checked_add(additional)
+                    .is_some_and(|n| n <= self.config.max_bytes)
+            {
+                continue;
+            }
+            // The directory lock prevents another cooperating writer from
+            // creating or reopening this name between validation and unlink.
+            let name = CString::new(name.as_bytes()).map_err(|_| Error::other("invalid entry"))?;
+            if unsafe { libc::unlinkat(self.dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+                return Err(Error::last_os_error());
+            }
+            self.dir.sync_all()?;
+            total = total
+                .checked_sub(size)
+                .ok_or_else(|| Error::other("directory size underflow"))?;
+        }
+        if total
+            .checked_add(additional)
+            .is_none_or(|n| n > self.config.max_bytes)
+        {
+            return Err(Error::other("observation directory capacity exceeded"));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn parse_segment_name(name: &[u8]) -> Option<(&str, u64)> {
+        let name = std::str::from_utf8(name).ok()?;
+        let rest = name
+            .strip_prefix("read-observation-")?
+            .strip_suffix(".jsonl")?;
+        let (id, segment) = rest.split_once('-')?;
+        if id.len() != 32
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || segment.len() != 20
+            || !segment.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        Some((id, segment.parse().ok()?))
+    }
+
+    #[cfg(unix)]
+    fn sealed_segment(bytes: &[u8], id: &str, segment: u64) -> bool {
+        if bytes.is_empty() || !bytes.ends_with(b"\n") {
+            return false;
+        }
+        let mut expected = None;
+        let mut last = "".to_string();
+        let mut count = 0;
+        for line in bytes[..bytes.len() - 1].split(|b| *b == b'\n') {
+            let Ok(record) = serde_json::from_slice::<Value>(line) else {
+                return false;
+            };
+            let Some(seq) = record.get("seq").and_then(Value::as_u64) else {
+                return false;
+            };
+            let Some(kind) = record.pointer("/payload/kind").and_then(Value::as_str) else {
+                return false;
+            };
+            if record.get("schema").and_then(Value::as_str) != Some("freehand-read-observation-v2")
+                || record.get("stream_id").and_then(Value::as_str) != Some(id)
+                || record.get("segment").and_then(Value::as_u64) != Some(segment)
+                || expected.is_some_and(|n| n != seq)
+                || (count == 0 && kind != "segment_start")
+                || (count > 0 && (last == "segment_end" || last == "stream_end"))
+            {
+                return false;
+            }
+            let Some(next) = seq.checked_add(1) else {
+                return false;
+            };
+            expected = Some(next);
+            last = kind.to_owned();
+            count += 1;
+        }
+        count >= 2 && (last == "segment_end" || last == "stream_end")
+    }
+
+    #[cfg(unix)]
+    fn append_inner(&mut self, payload: &Value) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let _lock = ReadStreamLock::acquire(self.dir.as_raw_fd())?;
+        let end = json!({"kind": "segment_end"});
+        let start = json!({"kind": "segment_start"});
+        let terminal = payload.get("kind").and_then(Value::as_str) == Some("stream_end");
+        let line = self.record(self.seq, self.segment, payload)?;
+        let after = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| std::io::Error::other("sequence overflow"))?;
+        let reserve = if terminal {
+            0
+        } else {
+            self.record(after, self.segment, &end)?.len() as u64
+        };
+        let fits = self
+            .bytes
+            .checked_add(line.len() as u64)
+            .and_then(|n| n.checked_add(reserve))
+            .is_some_and(|n| n <= self.config.segment_bytes);
+        if fits {
+            self.clean_for(line.len() as u64)?;
+            self.write_line(&line)?;
+        } else {
+            let end_line = self.record(self.seq, self.segment, &end)?;
+            if self
+                .bytes
+                .checked_add(end_line.len() as u64)
+                .is_none_or(|n| n > self.config.segment_bytes)
+            {
+                return Err(std::io::Error::other("no room to seal segment"));
+            }
+            let segment = self
+                .segment
+                .checked_add(1)
+                .ok_or_else(|| std::io::Error::other("segment overflow"))?;
+            let start_seq = self
+                .seq
+                .checked_add(1)
+                .ok_or_else(|| std::io::Error::other("sequence overflow"))?;
+            let payload_seq = start_seq
+                .checked_add(1)
+                .ok_or_else(|| std::io::Error::other("sequence overflow"))?;
+            let start_line = self.record(start_seq, segment, &start)?;
+            let payload_line = self.record(payload_seq, segment, payload)?;
+            let future_seq = payload_seq
+                .checked_add(1)
+                .ok_or_else(|| std::io::Error::other("sequence overflow"))?;
+            let next_reserve = if terminal {
+                0
+            } else {
+                self.record(future_seq, segment, &end)?.len() as u64
+            };
+            let new_size = (start_line.len() as u64)
+                .checked_add(payload_line.len() as u64)
+                .and_then(|n| n.checked_add(next_reserve))
+                .ok_or_else(|| std::io::Error::other("segment size overflow"))?;
+            if new_size > self.config.segment_bytes {
+                return Err(std::io::Error::other("observation record too large"));
+            }
+            let needed = (end_line.len() as u64)
+                .checked_add(start_line.len() as u64)
+                .and_then(|n| n.checked_add(payload_line.len() as u64))
+                .ok_or_else(|| std::io::Error::other("directory size overflow"))?;
+            self.clean_for(needed)?;
+            self.write_line(&end_line)?;
+            let next = Self::create_segment(&self.dir, &self.stream_id, segment)?;
+            self.file = next;
+            self.segment = segment;
+            self.bytes = 0;
+            self.write_line(&start_line)?;
+            self.write_line(&payload_line)?;
+        }
+        Ok(())
+    }
+
     fn append(&mut self, payload: Value) -> bool {
         if self.failed {
             return false;
         }
-        let record =
-            json!({"schema": "freehand-read-observation-v1", "seq": self.seq, "payload": payload});
-        let Ok(mut line) = serde_json::to_vec(&record) else {
-            self.failed = true;
-            return false;
+        #[cfg(unix)]
+        let result = self.append_inner(&payload);
+        #[cfg(not(unix))]
+        let result: std::io::Result<()> = {
+            let _ = payload;
+            Err(std::io::Error::other("observation stream unavailable"))
         };
-        line.push(b'\n');
-        let Some(next_bytes) = self.bytes.checked_add(line.len() as u64) else {
-            self.failed = true;
-            return false;
-        };
-        if next_bytes > READ_STREAM_MAX_BYTES || self.seq == u64::MAX {
+        if result.is_err() {
             self.failed = true;
             return false;
         }
-        if self
-            .file
-            .write_all(&line)
-            .and_then(|_| self.file.sync_data())
-            .is_err()
-        {
-            self.failed = true;
-            return false;
-        }
-        self.bytes = next_bytes;
-        self.seq += 1;
         true
     }
 }
@@ -15827,8 +16286,12 @@ wait"#;
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
+        let stream_id = lines[0]["stream_id"].as_str().unwrap();
+        assert!(!stream_id.is_empty());
         for (seq, record) in lines.iter().enumerate() {
-            assert_eq!(record["schema"], "freehand-read-observation-v1");
+            assert_eq!(record["schema"], "freehand-read-observation-v2");
+            assert_eq!(record["stream_id"].as_str(), Some(stream_id));
+            assert_eq!(record["segment"], 0);
             assert_eq!(record["seq"], seq);
         }
         (text, lines)
@@ -16033,7 +16496,8 @@ wait"#;
         ] {
             assert!(!text.contains(secret));
         }
-        assert_eq!(lines[0]["payload"]["kind"], "stream_start");
+        assert_eq!(lines[0]["payload"]["kind"], "segment_start");
+        assert_eq!(lines[1]["payload"]["kind"], "stream_start");
         let events: Vec<_> = lines
             .iter()
             .filter_map(|line| {
@@ -16134,13 +16598,14 @@ wait"#;
         std::fs::remove_dir_all(dir).unwrap();
 
         let (dir, mut sink) = read_observation_test_sink("read-persist-full");
-        sink.bytes = READ_STREAM_MAX_BYTES;
+        sink.failed = true;
         assert!(!sink.append(json!({"kind": "observation"})));
         assert!(!sink.append(json!({"kind": "stream_end"})));
         drop(sink);
         let (_, lines) = read_observation_stream(&dir);
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0]["payload"]["kind"], "stream_start");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["payload"]["kind"], "segment_start");
+        assert_eq!(lines[1]["payload"]["kind"], "stream_start");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
