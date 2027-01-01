@@ -2467,8 +2467,6 @@ enum ReadWindowEnd {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 enum ObservedReadSource {
     ControlledSnapshot,
-    // A syntactic subset, not proof that cat ran or opened the named file.
-    LiteralCat,
     // Other shell programs can read through arbitrary mechanisms.
     BashUnobserved,
 }
@@ -2828,35 +2826,17 @@ impl ReadObservations {
         });
     }
 
-    fn ordinary_bash(&mut self, at_ms: u64, command: &str) {
+    fn ordinary_bash(&mut self, at_ms: u64) {
         self.close(at_ms, None);
-        // Exit status, pathname equality, inode and pre/post stats cannot
-        // prove which bytes a separately executed shell actually read. Other
-        // bash syntax may read anything, so it is explicitly unobserved too.
-        let source = if cfg!(unix) && literal_cat(command) {
-            ObservedReadSource::LiteralCat
-        } else {
-            ObservedReadSource::BashUnobserved
-        };
+        // Do not inspect shell syntax: arbitrary commands can read through
+        // mechanisms that this observer cannot verify or correlate.
         self.emit(ReadMetricEvent::Read {
             candidate: None,
             at_ms,
-            source,
+            source: ObservedReadSource::BashUnobserved,
             outcome: ObservedReadResult::Unknown,
         });
     }
-}
-
-// Intentionally excludes quoting, whitespace in paths, shell metacharacters,
-// relative paths, options, pipelines, redirects and more than one operand.
-fn literal_cat(command: &str) -> bool {
-    let Some(path) = command.strip_prefix("/bin/cat -- /") else {
-        return false;
-    };
-    !path.is_empty()
-        && path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
 }
 
 pub struct Agent {
@@ -11066,7 +11046,7 @@ impl Agent {
         // A failed spawn is unknown, not an unequally dispatched alias.
         let mut child = command.spawn()?;
         if let Some(observations) = self.read_observations.as_mut() {
-            observations.ordinary_bash(observations.now_ms(), &cmd);
+            observations.ordinary_bash(observations.now_ms());
         }
         observation.dispatched(&cmd, timeout);
         drop(observation);
@@ -15658,7 +15638,7 @@ wait"#;
             Some("PRIVATE_SNAPSHOT_TWO"),
             ObservedReadResult::Failure,
         );
-        obs.ordinary_bash(203, "/bin/cat -- /PRIVATE_PATH");
+        obs.ordinary_bash(203);
         obs.close(READ_WINDOW_MS + 100, None);
         obs.close(READ_WINDOW_MS + 150, Some(ReadWindowEnd::NextUser));
         obs.close(READ_WINDOW_MS + 151, Some(ReadWindowEnd::SessionEnd));
@@ -15909,9 +15889,9 @@ wait"#;
         assert_eq!(obs.windows.len(), READ_WINDOW_LIMIT);
         assert_eq!(obs.dropped, 1);
         while obs.events.len() < READ_OBSERVATION_LIMIT {
-            obs.ordinary_bash(3, "/bin/cat -- /tmp/a");
+            obs.ordinary_bash(3);
         }
-        obs.ordinary_bash(3, "/bin/cat -- /tmp/a");
+        obs.ordinary_bash(3);
         assert_eq!(obs.dropped, 2);
         obs.close(4, Some(ReadWindowEnd::NextUser));
         assert!(obs.dropped > 2); // missing window ends are not silently complete
@@ -15975,24 +15955,6 @@ wait"#;
                 ..
             }
         )));
-    }
-
-    #[test]
-    fn read_observation_literal_cat_is_deliberately_narrow() {
-        assert!(literal_cat("/bin/cat -- /tmp/safe-file_1.log"));
-        for command in [
-            "cat /tmp/file",
-            "/bin/cat /tmp/file",
-            "/bin/cat -- /tmp/file | wc",
-            "/bin/cat -- /tmp/$x",
-            "/bin/cat -- /tmp/file; true",
-            "/bin/cat -- /tmp/a /tmp/b",
-            "/bin/cat -- relative",
-            "/bin/cat -- /tmp/'a'",
-            "/bin/cat -- /tmp/a\n",
-        ] {
-            assert!(!literal_cat(command), "{command}");
-        }
     }
 
     #[cfg(unix)]
@@ -16145,7 +16107,7 @@ wait"#;
                 matches!(
                     e,
                     ReadMetricEvent::Read {
-                        source: ObservedReadSource::LiteralCat,
+                        source: ObservedReadSource::BashUnobserved,
                         ..
                     }
                 )
@@ -16173,7 +16135,7 @@ wait"#;
             .iter()
             .filter_map(|line| {
                 let event = &line["payload"]["event"];
-                (event["source"] == "LiteralCat").then_some(event)
+                (event["source"] == "BashUnobserved").then_some(event)
             })
             .collect();
         assert_eq!(cat_reads.len(), 2);
