@@ -43,6 +43,8 @@ mod gap_health;
 #[allow(dead_code)]
 mod gap_health_ipc;
 #[allow(dead_code)]
+mod gap_intent;
+#[allow(dead_code)]
 mod gap_metrics;
 #[allow(dead_code)]
 mod gap_monitor;

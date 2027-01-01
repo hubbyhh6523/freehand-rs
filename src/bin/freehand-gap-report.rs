@@ -3,6 +3,9 @@
 #[path = "../gap_delivery.rs"]
 mod gap_delivery;
 #[allow(dead_code)]
+#[path = "../gap_intent.rs"]
+mod gap_intent;
+#[allow(dead_code)]
 #[path = "../gap_metrics.rs"]
 mod gap_metrics;
 #[allow(dead_code)]
@@ -10,21 +13,35 @@ mod gap_metrics;
 mod osutil;
 
 use std::io::{self, Read};
+use std::path::PathBuf;
 
 // Read at most one byte beyond the aggregation limit so the report can mark
 // truncation without loading an arbitrarily large input.
 const MAX_INPUT: u64 = 1024 * 1024 + 4;
 
+enum Mode {
+    Metrics,
+    Archive,
+    Health,
+    Delivery(PathBuf),
+}
+
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let mode = match args.as_slice() {
-        [] => "metrics",
-        [mode] if mode == "--archive" => "archive",
-        [mode] if mode == "--health" => "health",
+        [] => Mode::Metrics,
+        [mode] if mode == "--archive" => Mode::Archive,
+        [mode] if mode == "--health" => Mode::Health,
+        [mode, option, path] if mode == "--delivery" && option == "--health-log" => {
+            Mode::Delivery(path.into())
+        }
         _ => {
             eprintln!("Usage: freehand-gap-report < events.jsonl");
             eprintln!("       freehand-gap-report --archive < archive-events.jsonl");
             eprintln!("       freehand-gap-report --health < health-events.jsonl");
+            eprintln!(
+                "       freehand-gap-report --delivery --health-log PATH < delivery-intents.jsonl"
+            );
             std::process::exit(2);
         }
     };
@@ -34,9 +51,23 @@ fn main() {
     }
 }
 
-fn run(mode: &str) -> io::Result<()> {
+fn run(mode: Mode) -> io::Result<()> {
     let mut bytes = Vec::new();
     io::stdin().lock().take(MAX_INPUT).read_to_end(&mut bytes)?;
+    if let Mode::Delivery(path) = &mode {
+        // Each log has its own bound. Do not include local paths or raw data in errors.
+        let mut health = Vec::new();
+        std::fs::File::open(path)
+            .map_err(|_| io::Error::other("cannot open health log"))?
+            .take(MAX_INPUT)
+            .read_to_end(&mut health)
+            .map_err(|_| io::Error::other("cannot read health log"))?;
+        let output = gap_intent::report_json(&bytes, &health).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid delivery or health log")
+        })?;
+        println!("{}", serde_json::to_string_pretty(&output)?);
+        return Ok(());
+    }
     // An incomplete UTF-8 sequence at the input limit is truncated, not an
     // excuse to turn a partial JSON line into an observation.
     let text = match std::str::from_utf8(&bytes) {
@@ -46,10 +77,10 @@ fn run(mode: &str) -> io::Result<()> {
         }
         Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
     };
-    let output = if mode == "health" {
+    let output = if matches!(mode, Mode::Health) {
         gap_delivery::report_json(text.as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid health log"))?
-    } else if mode == "archive" {
+    } else if matches!(mode, Mode::Archive) {
         gap_metrics::archive_report_json(text)
     } else {
         serde_json::json!({
