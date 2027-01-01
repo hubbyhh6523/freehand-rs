@@ -708,6 +708,7 @@ mod tests {
         (path, ledger)
     }
 
+    #[cfg(unix)]
     #[test]
     fn closed_window_reports_numerators_denominators_and_zero_safe_rates() {
         let (path, mut ledger) = closed_ledger("rates");
@@ -746,6 +747,7 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn zero_candidate_window_does_not_invent_coverage() {
         let (path, mut ledger) = closed_ledger("zero");
@@ -759,6 +761,7 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn unclosed_window_is_excluded_after_reopen_until_restart_is_recorded() {
         let (path, mut ledger) = closed_ledger("restart");
@@ -781,6 +784,7 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn duplicate_identity_discards_the_entire_window() {
         let (path, mut ledger) = closed_ledger("duplicate");
@@ -819,6 +823,7 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn corrupt_record_never_becomes_a_success() {
         let (path, mut ledger) = closed_ledger("corrupt");
@@ -840,6 +845,7 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn loss_and_missing_are_not_counted_as_evidence() {
         let (path, mut ledger) = closed_ledger("loss");
@@ -860,6 +866,7 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn serialized_records_contain_no_operational_content() {
         let (path, mut ledger) = closed_ledger("shape");
@@ -876,6 +883,7 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn recovery_cannot_finish_interrupted_window() {
         let (path, mut ledger) = closed_ledger("no-false-close");
@@ -902,6 +910,7 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn detects_torn_missing_and_invalid_sequences() {
         for (name, bytes) in [
