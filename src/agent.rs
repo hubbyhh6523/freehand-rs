@@ -2570,6 +2570,7 @@ const READ_STREAM_MAX_BYTES: u64 = READ_SEGMENT_DEFAULT_BYTES;
 const READ_SEGMENT_MIN_BYTES: u64 = 4096;
 const READ_DIRECTORY_DEFAULT_BYTES: u64 = 512 * 1024 * 1024;
 const READ_DIRECTORY_MAX_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+const READ_LIVE_WRITER_RESERVE: u64 = 512;
 const READ_RETENTION_DEFAULT_DAYS: u64 = 30;
 const READ_RETENTION_MAX_DAYS: u64 = 36_500;
 
@@ -2632,13 +2633,23 @@ impl ReadStreamConfig {
                 READ_RETENTION_MAX_DAYS,
             )?,
         };
-        if config.max_bytes < config.segment_bytes {
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> std::io::Result<()> {
+        // Rotation temporarily holds the old sealed segment and the new one.
+        let minimum = self
+            .segment_bytes
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(READ_LIVE_WRITER_RESERVE));
+        if minimum.is_none_or(|n| self.max_bytes < n) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "directory limit smaller than segment",
+                "directory limit must fit two segments and a live writer reserve",
             ));
         }
-        Ok(config)
+        Ok(())
     }
 
     fn from_env() -> std::io::Result<Self> {
@@ -2714,6 +2725,7 @@ impl ReadObservationSink {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::MetadataExt;
         use std::path::Component;
+        config.validate()?;
         // Walk directory components by descriptor, refusing symlinks and
         // unsafe writable ancestors; the target directory must be private.
         let mut parts = directory.components();
@@ -2793,6 +2805,10 @@ impl ReadObservationSink {
         if !sink.append(json!({"kind": "segment_start"}))
             || !sink.append(json!({"kind": "stream_start"}))
         {
+            // A partial record is evidence of an incomplete stream; only an
+            // empty file created by this attempt may be removed.
+            let _lock = ReadStreamLock::acquire(sink.dir.as_raw_fd())?;
+            Self::remove_created_empty(&sink.dir, &sink.file, &sink.stream_id, 0)?;
             return Err(Error::other("cannot initialize observation stream"));
         }
         Ok(sink)
@@ -2825,10 +2841,56 @@ impl ReadObservationSink {
         }
         let file = unsafe { std::fs::File::from_raw_fd(fd) };
         if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = std::io::Error::last_os_error();
+            Self::remove_created_empty(dir, &file, id, segment)?;
+            return Err(err);
+        }
+        if let Err(err) = dir.sync_all() {
+            Self::remove_created_empty(dir, &file, id, segment)?;
+            return Err(err);
+        }
+        Ok(file)
+    }
+
+    // Caller holds the directory lock; never remove a replacement or partial file.
+    #[cfg(unix)]
+    fn remove_created_empty(
+        dir: &std::fs::File,
+        file: &std::fs::File,
+        id: &str,
+        segment: u64,
+    ) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let md = file.metadata()?;
+        if md.len() != 0 {
+            return Ok(());
+        }
+        let name =
+            std::ffi::CString::new(format!("read-observation-{id}-{segment:020}.jsonl")).unwrap();
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
             return Err(std::io::Error::last_os_error());
         }
-        dir.sync_all()?;
-        Ok(file)
+        if st.st_dev as u64 != md.dev()
+            || st.st_ino as u64 != md.ino()
+            || st.st_size != 0
+            || st.st_mode & libc::S_IFMT != libc::S_IFREG
+        {
+            return Err(std::io::Error::other("created observation entry changed"));
+        }
+        if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        dir.sync_all()
     }
 
     #[cfg(not(unix))]
@@ -2863,8 +2925,9 @@ impl ReadObservationSink {
     }
 
     // Called with the directory lock held. Account for every directory entry,
-    // but delete only recognizable, fully sealed v2 segments. Unknown, partial,
-    // symlinked and locked files are never treated as reclaimable evidence.
+    // but delete only validated, unlocked v2 segments. Every removal first
+    // persists an unknown-loss marker. Legacy v1 writers do not lock files, so
+    // even an old v1 file cannot safely be distinguished from a live writer.
     #[cfg(unix)]
     fn clean_for(&self, additional: u64) -> std::io::Result<()> {
         use std::ffi::{CStr, CString};
@@ -2902,21 +2965,32 @@ impl ReadObservationSink {
         let mut names = Vec::new();
         loop {
             // readdir must distinguish end of directory from an I/O error.
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
             unsafe {
                 *libc::__errno_location() = 0;
             }
-            #[cfg(any(
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+            unsafe {
+                *libc::__error() = 0;
+            }
+            #[cfg(any(target_os = "android", target_os = "openbsd", target_os = "netbsd"))]
+            unsafe {
+                *libc::__errno() = 0;
+            }
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "android",
                 target_os = "macos",
                 target_os = "ios",
                 target_os = "freebsd",
                 target_os = "dragonfly",
                 target_os = "openbsd",
                 target_os = "netbsd"
-            ))]
-            unsafe {
-                *libc::__error() = 0;
-            }
+            )))]
+            return Err(Error::new(
+                std::io::ErrorKind::Unsupported,
+                "directory enumeration unavailable on this platform",
+            ));
             let entry = unsafe { libc::readdir(directory.0) };
             if entry.is_null() {
                 let err = Error::last_os_error();
@@ -2977,21 +3051,36 @@ impl ReadObservationSink {
                 if err.kind() == std::io::ErrorKind::WouldBlock {
                     // Reserve room for each live writer's final record.
                     total = total
-                        .checked_add(512)
+                        .checked_add(READ_LIVE_WRITER_RESERVE)
                         .ok_or_else(|| Error::other("directory size overflow"))?;
                     continue;
                 }
                 return Err(err);
             }
-            if md.len() > READ_SEGMENT_DEFAULT_BYTES {
+            if md.len() > READ_SEGMENT_DEFAULT_BYTES
+                || md.uid() != unsafe { libc::geteuid() }
+                || md.nlink() != 1
+                || md.mode() & 0o7777 != 0o600
+            {
                 continue;
             }
             let mut data = Vec::new();
-            file.read_to_end(&mut data)?;
-            if data.len() as u64 != md.len() || !Self::sealed_segment(&data, id, segment) {
+            (&mut file)
+                .take(READ_SEGMENT_DEFAULT_BYTES + 1)
+                .read_to_end(&mut data)?;
+            let after = file.metadata()?;
+            if data.len() as u64 != md.len()
+                || after.len() != md.len()
+                || after.mtime() != md.mtime()
+                || after.mtime_nsec() != md.mtime_nsec()
+                || after.ctime() != md.ctime()
+                || after.ctime_nsec() != md.ctime_nsec()
+                || !Self::valid_segment(&data, id, segment)
+            {
                 continue;
             }
-            candidates.push((md.modified()?, name, md.len()));
+            // Keep the exclusive lock until after unlink.
+            candidates.push((md.modified()?, name, md.len(), file, md));
         }
         candidates.sort_by(|a, b| {
             a.0.cmp(&b.0)
@@ -2999,7 +3088,7 @@ impl ReadObservationSink {
         });
         let now = SystemTime::now();
         let age = Duration::from_secs(self.config.retention_days * 86_400);
-        for (modified, name, size) in candidates {
+        for (modified, name, size, file, snapshot) in candidates {
             let expired = now
                 .duration_since(modified)
                 .is_ok_and(|elapsed| elapsed >= age);
@@ -3010,9 +3099,123 @@ impl ReadObservationSink {
             {
                 continue;
             }
-            // The directory lock prevents another cooperating writer from
-            // creating or reopening this name between validation and unlink.
+            // Persist the loss before unlink: even a crash between these steps
+            // cannot turn missing data into evidence of a negative result.
+            let (id, segment) = Self::parse_segment_name(name.as_bytes())
+                .ok_or_else(|| Error::other("invalid entry"))?;
+            let marker = format!("read-observation-loss-{id}-{segment:020}.json");
+            let marker = CString::new(marker).unwrap();
+            let contents = serde_json::to_vec(
+                &json!({"schema":"freehand-read-observation-loss-v1", "stream_id":id, "segment":segment, "status":"unknown"}),
+            )?;
+            let marker_fd = unsafe {
+                libc::openat(
+                    self.dir.as_raw_fd(),
+                    marker.as_ptr(),
+                    libc::O_RDWR
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600,
+                )
+            };
+            if marker_fd < 0 {
+                if Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(Error::last_os_error());
+                }
+                // A crash after syncing a marker but before unlink is safe to
+                // retry only if the existing marker is exactly ours.
+                let fd = unsafe {
+                    libc::openat(
+                        self.dir.as_raw_fd(),
+                        marker.as_ptr(),
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                    )
+                };
+                if fd < 0 {
+                    return Err(Error::last_os_error());
+                }
+                let mut existing = unsafe { std::fs::File::from_raw_fd(fd) };
+                let metadata = existing.metadata()?;
+                if !metadata.is_file()
+                    || metadata.uid() != unsafe { libc::geteuid() }
+                    || metadata.nlink() != 1
+                    || metadata.mode() & 0o7777 != 0o600
+                    || metadata.len() != contents.len() as u64
+                {
+                    return Err(Error::other("unsafe observation loss marker"));
+                }
+                let mut old = Vec::new();
+                (&mut existing)
+                    .take(contents.len() as u64 + 1)
+                    .read_to_end(&mut old)?;
+                if old != contents {
+                    return Err(Error::other("invalid observation loss marker"));
+                }
+                existing.sync_all()?;
+                self.dir.sync_all()?;
+            } else {
+                let mut marker_file = unsafe { std::fs::File::from_raw_fd(marker_fd) };
+                if total
+                    .checked_add(contents.len() as u64)
+                    .is_none_or(|n| n > self.config.max_bytes)
+                {
+                    drop(marker_file);
+                    if unsafe { libc::unlinkat(self.dir.as_raw_fd(), marker.as_ptr(), 0) } != 0 {
+                        return Err(Error::last_os_error());
+                    }
+                    self.dir.sync_all()?;
+                    return Err(Error::other("no space for observation loss marker"));
+                }
+                if let Err(err) = marker_file
+                    .write_all(&contents)
+                    .and_then(|_| marker_file.sync_all())
+                    .and_then(|_| self.dir.sync_all())
+                {
+                    // The original is still locked and present.
+                    drop(marker_file);
+                    if unsafe { libc::unlinkat(self.dir.as_raw_fd(), marker.as_ptr(), 0) } != 0 {
+                        return Err(Error::last_os_error());
+                    }
+                    self.dir.sync_all()?;
+                    return Err(err);
+                }
+                total = total
+                    .checked_add(contents.len() as u64)
+                    .ok_or_else(|| Error::other("directory size overflow"))?;
+            }
+            // Verify that the locked candidate still names the same inode.
             let name = CString::new(name.as_bytes()).map_err(|_| Error::other("invalid entry"))?;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::fstatat(
+                    self.dir.as_raw_fd(),
+                    name.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                return Err(Error::last_os_error());
+            }
+            let current = file.metadata()?;
+            if st.st_dev as u64 != snapshot.dev()
+                || st.st_ino as u64 != snapshot.ino()
+                || st.st_mode & libc::S_IFMT != libc::S_IFREG
+                || st.st_size < 0
+                || st.st_size as u64 != size
+                || current.len() != size
+                || current.nlink() != 1
+                || current.uid() != snapshot.uid()
+                || current.mode() != snapshot.mode()
+                || current.mtime() != snapshot.mtime()
+                || current.mtime_nsec() != snapshot.mtime_nsec()
+                || current.ctime() != snapshot.ctime()
+                || current.ctime_nsec() != snapshot.ctime_nsec()
+            {
+                return Err(Error::other("observation entry changed before removal"));
+            }
             if unsafe { libc::unlinkat(self.dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
                 return Err(Error::last_os_error());
             }
@@ -3050,7 +3253,7 @@ impl ReadObservationSink {
     }
 
     #[cfg(unix)]
-    fn sealed_segment(bytes: &[u8], id: &str, segment: u64) -> bool {
+    fn valid_segment(bytes: &[u8], id: &str, segment: u64) -> bool {
         if bytes.is_empty() || !bytes.ends_with(b"\n") {
             return false;
         }
@@ -3083,7 +3286,9 @@ impl ReadObservationSink {
             last = kind.to_owned();
             count += 1;
         }
-        count >= 2 && (last == "segment_end" || last == "stream_end")
+        // An unlocked, well-formed but unsealed segment is a crashed stream;
+        // its loss marker explicitly records that completeness is unknown.
+        count >= 1
     }
 
     #[cfg(unix)]
@@ -16630,6 +16835,161 @@ wait"#;
             .any(|line| line["payload"]["kind"] == "observation_dropped"
                 && line["payload"]["total"] == 1));
         assert_ne!(lines.last().unwrap()["payload"]["kind"], "stream_end");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_stream_config_requires_rotation_headroom() {
+        assert!(ReadStreamConfig::parse(Some("4096"), Some("4096"), None).is_err());
+        assert!(ReadStreamConfig::parse(Some("4096"), Some("8703"), None).is_err());
+        assert!(ReadStreamConfig::parse(Some("4096"), Some("8704"), None).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_stream_rotates_at_minimum_directory_limit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("read-rotate-boundary");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = ReadStreamConfig::parse(Some("4096"), Some("8704"), Some("30")).unwrap();
+        let mut sink = ReadObservationSink::open_with_config(&dir, config).unwrap();
+        for _ in 0..12 {
+            assert!(sink.append(json!({"kind":"observation", "data":"x".repeat(700)})));
+        }
+        assert!(sink.segment >= 2);
+        assert!(sink.append(json!({"kind":"stream_end"})));
+        drop(sink);
+        let paths: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert!(paths.iter().any(|p| p
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("read-observation-loss-")));
+        for path in paths {
+            if path.extension().is_some_and(|ext| ext == "json") {
+                let marker: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                assert_eq!(marker["status"], "unknown");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_stream_failed_initialization_removes_only_own_empty_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("read-init-cleanup");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = ReadStreamConfig::parse(Some("4096"), Some("8704"), None).unwrap();
+        std::fs::write(dir.join("unrelated"), vec![0; 8704]).unwrap();
+        assert!(ReadObservationSink::open_with_config(&dir, config).is_err());
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("unrelated")]);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let (dir, mut sink) = read_observation_test_sink("read-init-partial");
+        let before = std::fs::read_dir(&dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        ReadObservationSink::remove_created_empty(&sink.dir, &sink.file, &sink.stream_id, 0)
+            .unwrap();
+        assert!(before.exists());
+        assert!(sink.append(json!({"kind":"stream_end"})));
+        drop(sink);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_stream_reclaims_stale_v2_but_not_active_legacy_or_unsafe_files() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let (dir, stale) = read_observation_test_sink("read-retention");
+        let stale_id = stale.stream_id.clone();
+        let stale_path = dir.join(format!("read-observation-{stale_id}-{:020}.jsonl", 0));
+        drop(stale); // An unsealed, unlocked v2 segment represents a crash.
+        let config = ReadStreamConfig::parse(Some("4096"), Some("16384"), Some("30")).unwrap();
+        let mut live = ReadObservationSink::open_with_config(&dir, config).unwrap();
+        let live_path = dir.join(format!(
+            "read-observation-{}-{:020}.jsonl",
+            live.stream_id, 0
+        ));
+        let legacy = dir.join(format!("read-observation-{}.jsonl", "1".repeat(32)));
+        std::fs::write(&legacy, b"{\"schema\":\"freehand-read-observation-v1\",\"seq\":0,\"payload\":{\"kind\":\"stream_start\"}}\n").unwrap();
+        let malformed = dir.join(format!(
+            "read-observation-{}-{:020}.jsonl",
+            "2".repeat(32),
+            0
+        ));
+        std::fs::write(&malformed, b"invalid\n").unwrap();
+        std::fs::set_permissions(&malformed, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join(format!(
+            "read-observation-{}-{:020}.jsonl",
+            "3".repeat(32),
+            0
+        ));
+        symlink(&stale_path, &link).unwrap();
+        let hardlink = dir.join("hardlink");
+        std::fs::hard_link(&malformed, &hardlink).unwrap();
+        assert!(live.append(json!({"kind":"observation"})));
+        assert!(stale_path.exists()); // Not yet expired.
+        live.config.retention_days = 0;
+        assert!(live.append(json!({"kind":"observation"})));
+        assert!(!stale_path.exists());
+        assert!(live_path.exists() && legacy.exists() && malformed.exists() && hardlink.exists());
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        let marker = dir.join(format!("read-observation-loss-{stale_id}-{:020}.json", 0));
+        let loss: Value = serde_json::from_slice(&std::fs::read(marker).unwrap()).unwrap();
+        assert_eq!(loss["stream_id"], stale_id);
+        assert_eq!(loss["segment"], 0);
+        assert_eq!(loss["status"], "unknown");
+        let report = crate::gap_read_report::report_json(&dir);
+        assert!(report["streams_incomplete_or_unknown"].as_u64().unwrap() >= 1);
+        assert!(report["determinable_reread_coverage"].is_null());
+        drop(live);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_stream_loss_marker_retry_is_safe() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let (dir, stale) = read_observation_test_sink("read-loss-retry");
+        let id = stale.stream_id.clone();
+        let original = dir.join(format!("read-observation-{id}-{:020}.jsonl", 0));
+        drop(stale);
+        let marker = dir.join(format!("read-observation-loss-{id}-{:020}.json", 0));
+        let config = ReadStreamConfig::parse(Some("4096"), Some("16384"), None).unwrap();
+        let mut sink = ReadObservationSink::open_with_config(&dir, config).unwrap();
+        sink.config.retention_days = 0;
+        let bytes = serde_json::to_vec(&json!({"schema":"freehand-read-observation-loss-v1", "stream_id":id, "segment":0, "status":"unknown"})).unwrap();
+        std::fs::write(&marker, &bytes).unwrap();
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(sink.append(json!({"kind":"observation"})));
+        assert!(!original.exists());
+        assert_eq!(std::fs::read(&marker).unwrap(), bytes);
+        drop(sink);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let (dir, stale) = read_observation_test_sink("read-loss-unsafe");
+        let id = stale.stream_id.clone();
+        let original = dir.join(format!("read-observation-{id}-{:020}.jsonl", 0));
+        drop(stale);
+        let mut sink = ReadObservationSink::open_with_config(&dir, config).unwrap();
+        let marker = dir.join(format!("read-observation-loss-{id}-{:020}.json", 0));
+        symlink(&original, marker).unwrap();
+        sink.config.retention_days = 0;
+        assert!(!sink.append(json!({"kind":"observation"})));
+        assert!(original.exists());
+        drop(sink);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
