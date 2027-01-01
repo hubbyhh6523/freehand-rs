@@ -283,7 +283,7 @@ def reread_scenario(scenario, live):
             if scenario=='controlled':
                 check([(r['source'],r['outcome'],r['candidate']) for r in reads]==[('ControlledSnapshot','Success',cid),('ControlledSnapshot','Failure',cid)], 'controlled read observations differ')
             elif scenario=='bash':
-                check([(r['source'],r['outcome'],r['candidate']) for r in reads]==[('LiteralCat','Unknown',None)], 'ordinary bash must be uncorrelated unknown')
+                check([(r['source'],r['outcome'],r['candidate']) for r in reads]==[('BashUnobserved','Unknown',None)], 'ordinary bash must be uncorrelated unknown')
             else: check(not reads, 'unexpected read observed after candidate')
             ends=[e for e in later if e['kind']=='window_end' and e['candidate']==cid]
             closed=len(ends)==1 and ends[0]['reason'] in ('NextUser','Deadline','SessionEnd')
