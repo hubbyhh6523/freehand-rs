@@ -2510,6 +2510,7 @@ struct ReadWindow {
     snapshot_id: Option<String>,
     output: OutputEvent,
     success: bool,
+    read_coverage_unknown: bool,
     result: Option<Value>,
 }
 
@@ -2812,6 +2813,7 @@ impl ReadObservations {
                         "judge_omitted": window.output.judge_omitted,
                         "delivery": window.output.delivery,
                         "controlled_success": window.success,
+                        "read_coverage_unknown": window.read_coverage_unknown,
                         "reason": reason
                     }}));
                 }
@@ -2854,6 +2856,7 @@ impl ReadObservations {
             snapshot_id: snapshot_id.map(str::to_owned),
             output,
             success: false,
+            read_coverage_unknown: false,
             result: None,
         });
         self.pending = Some(id);
@@ -2881,10 +2884,25 @@ impl ReadObservations {
                 Some(first.id)
             }
         });
-        if outcome == ObservedReadResult::Success {
-            if let Some(window) = self.windows.iter_mut().find(|w| Some(w.id) == candidate) {
-                window.success = true;
+        match (candidate, outcome) {
+            (Some(id), ObservedReadResult::Success) => {
+                if let Some(window) = self.windows.iter_mut().find(|w| w.id == id) {
+                    window.success = true;
+                }
             }
+            (Some(id), ObservedReadResult::Unknown) => {
+                if let Some(window) = self.windows.iter_mut().find(|w| w.id == id) {
+                    window.read_coverage_unknown = true;
+                }
+            }
+            (None, ObservedReadResult::Unknown) => {
+                // An uncorrelatable controlled read cannot prove which active
+                // window it belongs to; keep every affected candidate unknown.
+                for window in &mut self.windows {
+                    window.read_coverage_unknown = true;
+                }
+            }
+            _ => {}
         }
         self.emit(ReadMetricEvent::Read {
             candidate,
@@ -2902,10 +2920,16 @@ impl ReadObservations {
         }
     }
 
-    fn confirmed(&mut self, ids: &[ReadObservationId]) {
+    fn confirmed(&mut self, ids: &[ReadObservationId], at_ms: u64) {
         for window in &mut self.windows {
             if ids.contains(&window.id) {
+                // The reread window begins only once the result is confirmed
+                // in a generation-starting response. Reads before that point
+                // cannot establish rereading of the model-visible result.
+                window.start_ms = at_ms.max(window.start_ms);
                 window.output.delivery = Delivery::Sent;
+                window.success = false;
+                window.read_coverage_unknown = false;
                 window.result = None;
             }
         }
@@ -2915,6 +2939,9 @@ impl ReadObservations {
         self.close(at_ms, None);
         // Do not inspect shell syntax: arbitrary commands can read through
         // mechanisms that this observer cannot verify or correlate.
+        for window in &mut self.windows {
+            window.read_coverage_unknown = true;
+        }
         self.emit(ReadMetricEvent::Read {
             candidate: None,
             at_ms,
@@ -8066,7 +8093,8 @@ impl Agent {
             let e = evidence.lock().unwrap();
             if let Some(observations) = self.read_observations.as_mut() {
                 if result.is_ok() && e.wire_count == 1 && e.started {
-                    observations.confirmed(&e.included);
+                    let at_ms = observations.now_ms();
+                    observations.confirmed(&e.included, at_ms);
                 }
                 // A failed, projected or retried attempt must never later become
                 // confirmation for an older result merely by matching content.
@@ -15977,7 +16005,7 @@ wait"#;
             "PRIVATE_CALL_ID",
             "PRIVATE_RESULT_TEXT",
         ));
-        obs.confirmed(&[candidate_id]);
+        obs.confirmed(&[candidate_id], 0);
         obs.candidate(200, unknown, Some("PRIVATE_SNAPSHOT_TWO"));
         obs.controlled(
             201,
@@ -16025,7 +16053,13 @@ wait"#;
         let report = crate::gap_read_report::report_json(&dir);
         assert_eq!(report["delivery_confirmed_candidates"], 1);
         assert_eq!(report["delivery_eligibility_unknown_candidates"], 1);
+        // The overlapping fixture also contains an uncorrelated ordinary-bash
+        // read, so adequate coverage is unknown and it stays out of the
+        // determinable denominator.
+        assert_eq!(report["determinable_reread_numerator"], 0);
         assert_eq!(report["determinable_reread_denominator"], 0);
+        assert!(report["determinable_reread_rate"].is_null());
+        assert!(report["production_reread_rate"].is_null());
         let end = &lines.last().unwrap()["payload"];
         assert_eq!(end["kind"], "stream_end");
         assert_eq!(end["dropped"], 0);

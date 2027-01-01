@@ -86,6 +86,8 @@ enum Event {
         _judge_omitted: Fact,
         delivery: Delivery,
         controlled_success: bool,
+        #[serde(default)]
+        read_coverage_unknown: bool,
         reason: Reason,
     },
     Read {
@@ -119,6 +121,7 @@ struct Candidate {
     success: bool,
     definite_truncation: bool,
     delivery_sent: bool,
+    read_coverage_unknown: bool,
 }
 #[derive(Default)]
 struct Stream {
@@ -223,6 +226,7 @@ fn parse(bytes: &[u8]) -> Stream {
                                 definite_truncation: byte_cap == Fact::Yes
                                     || char_truncated == Fact::Yes,
                                 delivery_sent: false,
+                                read_coverage_unknown: false,
                             });
                         }
                     }
@@ -234,6 +238,7 @@ fn parse(bytes: &[u8]) -> Stream {
                         _judge_omitted: _,
                         delivery,
                         controlled_success,
+                        read_coverage_unknown,
                         reason,
                     } => {
                         let valid_duration = match reason {
@@ -256,6 +261,7 @@ fn parse(bytes: &[u8]) -> Stream {
                                 definite_truncation: byte_cap == Fact::Yes
                                     || char_truncated == Fact::Yes,
                                 delivery_sent: matches!(delivery, Delivery::Sent),
+                                read_coverage_unknown,
                             });
                         }
                     }
@@ -429,6 +435,7 @@ pub(crate) fn report_json(directory: &Path) -> Value {
     let mut definite = 0usize;
     let mut success = 0usize;
     let mut delivered = 0usize;
+    let mut eligible = 0usize;
     let mut unknown = 0usize;
     let mut incomplete = unavailable;
     for (index, stream) in streams.iter().enumerate() {
@@ -443,9 +450,15 @@ pub(crate) fn report_json(directory: &Path) -> Value {
             discovered += 1;
             definite += usize::from(good && c.definite_truncation);
             delivered += usize::from(good && c.delivery_sent);
-            if good && c.end && c.success {
+            let is_eligible = good
+                && c.end
+                && c.delivery_sent
+                && c.definite_truncation
+                && !c.read_coverage_unknown;
+            eligible += usize::from(is_eligible);
+            if is_eligible && c.success {
                 success += 1;
-            } else {
+            } else if !is_eligible {
                 unknown += 1;
             }
         }
@@ -461,12 +474,12 @@ pub(crate) fn report_json(directory: &Path) -> Value {
         "production_reread_rate": null,
         // Arbitrary bash is not covered. Even a confirmed delivery and observed
         // controlled success do not establish adequate read coverage.
-        "determinable_reread_rate": null,
-        "determinable_reread_numerator": 0,
-        "determinable_reread_denominator": 0,
-        "determinable_reread_coverage": coverage.map(|_| 0.0),
+        "determinable_reread_rate": (eligible > 0).then_some(success as f64 / eligible as f64),
+        "determinable_reread_numerator": success,
+        "determinable_reread_denominator": eligible,
+        "determinable_reread_coverage": if discovered == 0 || incomplete != 0 || !listing_complete { None } else { Some(eligible as f64 / discovered as f64) },
         "determinable_reread_coverage_definition": "determinable eligible candidates / discovered candidates; null when discovery or evidence is incomplete or no candidates exist; not population coverage",
-        "determinable_reread_unknown_candidates": discovered,
+        "determinable_reread_unknown_candidates": discovered.saturating_sub(eligible),
         "determinable_reread_rate_definition": "verified reread candidates / determinable eligible candidates; eligibility requires confirmed delivery, definite truncation, a complete window and adequate read coverage; ordinary bash coverage is not established, so the denominator is zero and the rate is null",
         "overall_coverage": null,
         "directory_listing_complete": listing_complete,
@@ -525,18 +538,25 @@ mod tests {
 
     #[test]
     fn anonymous_closed_candidates_are_reported_conservatively() {
-        let closed = |delivery: &str, at_ms: u64| {
+        let closed = |delivery: &str, success: bool, at_ms: u64| {
             json!({"kind":"observation", "event":{
                 "kind":"candidate_closed", "at_ms":at_ms, "duration_ms":1,
                 "byte_cap":"yes", "char_truncated":"no", "judge_omitted":"no",
-                "delivery":delivery, "controlled_success":true, "reason":"NextUser"
+                "delivery":delivery, "controlled_success":success, "reason":"NextUser"
             }})
         };
-        let bytes = records(&[start(), closed("sent", 2), closed("unknown", 3), end()]);
+        let bytes = records(&[
+            start(),
+            closed("sent", true, 2),
+            closed("sent", false, 3),
+            closed("unknown", true, 4),
+            end(),
+        ]);
         let stream = parse(&bytes);
         assert!(stream.valid);
         assert!(stream.candidates[0].delivery_sent);
-        assert!(!stream.candidates[1].delivery_sent);
+        assert!(stream.candidates[1].delivery_sent);
+        assert!(!stream.candidates[2].delivery_sent);
         assert!(stream.candidates.iter().all(|c| c.id.is_none()));
         let dir =
             std::env::temp_dir().join(format!("freehand-read-report-anon-{}", std::process::id()));
@@ -547,13 +567,48 @@ mod tests {
         )
         .unwrap();
         let report = report_json(&dir);
-        assert_eq!(report["candidates_discovered"], 2);
-        assert_eq!(report["delivery_confirmed_candidates"], 1);
+        assert_eq!(report["candidates_discovered"], 3);
+        assert_eq!(report["delivery_confirmed_candidates"], 2);
         assert_eq!(report["delivery_eligibility_unknown_candidates"], 1);
-        assert_eq!(report["determinable_reread_denominator"], 0);
-        let mut bad = closed("sent", 2);
+        assert_eq!(report["determinable_reread_numerator"], 1);
+        assert_eq!(report["determinable_reread_denominator"], 2);
+        assert_eq!(report["determinable_reread_rate"], 0.5);
+        assert_eq!(report["determinable_reread_unknown_candidates"], 1);
+        assert!(report["production_reread_rate"].is_null());
+        let mut bad = closed("sent", true, 5);
         bad["event"]["candidate"] = json!(vec![0u8; 16]);
         assert!(!parse(&records(&[start(), bad, end()])).valid);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restart_without_stream_end_keeps_confirmed_candidate_unknown() {
+        let dir = std::env::temp_dir().join(format!(
+            "freehand-read-report-restart-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = records(&[
+            start(),
+            json!({
+                "kind":"observation", "event": {
+                    "kind":"candidate_closed", "at_ms":2, "duration_ms":1,
+                    "byte_cap":"yes", "char_truncated":"no", "judge_omitted":"no",
+                    "delivery":"sent", "controlled_success":false, "reason":"NextUser"
+                }
+            }),
+        ]);
+        std::fs::write(
+            dir.join("read-observation-00000000000000000000000000000000.jsonl"),
+            bytes,
+        )
+        .unwrap();
+        let report = report_json(&dir);
+        assert_eq!(report["candidates_discovered"], 1);
+        assert_eq!(report["determinable_reread_numerator"], 0);
+        assert_eq!(report["determinable_reread_denominator"], 0);
+        assert_eq!(report["determinable_reread_unknown_candidates"], 1);
+        assert!(report["determinable_reread_rate"].is_null());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
