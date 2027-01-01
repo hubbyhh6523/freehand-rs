@@ -1609,40 +1609,37 @@ pub fn credentials_problem(cfg: &Map<String, Value>) -> Result<Option<String>, S
 }
 
 pub fn models_cache() -> std::sync::Arc<Map<String, Value>> {
-    // Read on every state poll (model_efforts); cache by file stat. Sharing the
-    // parsed map with Arc avoids deep-cloning every model row per caller.
+    // Read on every state poll (model_efforts). Cache by content fingerprint rather
+    // than mtime: external writers can replace a same-sized file within one
+    // filesystem timestamp tick. Sharing the parsed map with Arc avoids
+    // deep-cloning every model row per caller.
+    use sha2::{Digest as _, Sha256};
     use std::sync::{Arc, Mutex};
-    type Cached = (PathBuf, u64, i128, Arc<Map<String, Value>>);
+    type Cached = (PathBuf, Vec<u8>, Arc<Map<String, Value>>);
     static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
     let path = auth::home().join("models.json");
-    let stat = std::fs::metadata(&path).ok().and_then(|m| {
-        m.modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|t| (m.len(), t.as_nanos() as i128))
-    });
-    if let Some((len, nanos)) = stat {
-        if let Ok(cache) = CACHE.lock() {
-            if let Some((cached_path, cached_len, cached_nanos, map)) = &*cache {
-                if *cached_path == path && *cached_len == len && *cached_nanos == nanos {
-                    return Arc::clone(map);
-                }
+    let Ok(bytes) = crate::osutil::read_bytes(&path) else {
+        return Arc::new(Map::new());
+    };
+    let fingerprint = Sha256::digest(&bytes).to_vec();
+    if let Ok(cache) = CACHE.lock() {
+        if let Some((cached_path, cached_fingerprint, map)) = &*cache {
+            if *cached_path == path && *cached_fingerprint == fingerprint {
+                return Arc::clone(map);
             }
         }
     }
     let map = Arc::new(
-        match crate::osutil::read_text(&path)
+        serde_json::from_slice::<Value>(&bytes)
             .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        {
-            Some(Value::Object(map)) => map,
-            _ => Map::new(),
-        },
+            .and_then(|value| match value {
+                Value::Object(map) => Some(map),
+                _ => None,
+            })
+            .unwrap_or_default(),
     );
-    if let Some((len, nanos)) = stat {
-        if let Ok(mut cache) = CACHE.lock() {
-            *cache = Some((path, len, nanos, Arc::clone(&map)));
-        }
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = Some((path, fingerprint, Arc::clone(&map)));
     }
     map
 }
