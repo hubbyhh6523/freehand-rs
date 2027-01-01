@@ -2438,6 +2438,223 @@ impl UiTurnTrace {
     }
 }
 
+// Session-local reread observations. This deliberately does not use the replay or
+// persistence modules: a future sink can consume `events` plus `dropped`, but
+// must supply durable sequence/completeness and restart accounting of its own.
+// Events never contain command text, output, filesystem paths or snapshot IDs.
+const READ_OBSERVATION_LIMIT: usize = 4096;
+const READ_WINDOW_LIMIT: usize = 128;
+const READ_WINDOW_MS: u64 = 600_000;
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, serde::Serialize)]
+struct ReadObservationId([u8; 16]);
+
+impl ReadObservationId {
+    fn random() -> Option<Self> {
+        use ring::rand::SecureRandom;
+        let mut bytes = [0; 16];
+        ring::rand::SystemRandom::new().fill(&mut bytes).ok()?;
+        Some(Self(bytes))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+enum ReadWindowEnd {
+    NextUser,
+    Deadline,
+    SessionEnd,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+enum ObservedReadSource {
+    ControlledSnapshot,
+    // A syntactic subset, not proof that cat ran or opened the named file.
+    LiteralCat,
+    // Other shell programs can read through arbitrary mechanisms.
+    BashUnobserved,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+enum ObservedReadResult {
+    Success,
+    Failure,
+    Unknown,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ReadMetricEvent {
+    Candidate {
+        id: ReadObservationId,
+        at_ms: u64,
+        byte_cap: Observation,
+        char_truncated: Observation,
+        judge_omitted: Observation,
+        // A result being produced does not establish inclusion or dispatch.
+        delivery: Delivery,
+    },
+    Read {
+        candidate: Option<ReadObservationId>,
+        at_ms: u64,
+        source: ObservedReadSource,
+        outcome: ObservedReadResult,
+    },
+    WindowEnd {
+        candidate: ReadObservationId,
+        at_ms: u64,
+        reason: ReadWindowEnd,
+    },
+}
+
+struct ReadWindow {
+    id: ReadObservationId,
+    start_ms: u64,
+    // Used only for in-memory correlation with the existing snapshot store.
+    snapshot_id: Option<String>,
+}
+
+pub(crate) struct ReadObservations {
+    origin: Instant,
+    events: Vec<ReadMetricEvent>,
+    windows: Vec<ReadWindow>,
+    // Saturating count of locally discarded events/windows or unavailable IDs;
+    // crash, restart and a future sink's losses remain independently unknown.
+    dropped: u64,
+}
+
+impl ReadObservations {
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            events: Vec::new(),
+            windows: Vec::new(),
+            dropped: 0,
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn emit(&mut self, event: ReadMetricEvent) {
+        if self.events.len() < READ_OBSERVATION_LIMIT {
+            self.events.push(event);
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+
+    fn close(&mut self, now: u64, boundary: Option<ReadWindowEnd>) {
+        let mut i = 0;
+        while i < self.windows.len() {
+            let deadline = self.windows[i].start_ms.saturating_add(READ_WINDOW_MS);
+            let end = if now >= deadline {
+                Some((deadline, ReadWindowEnd::Deadline))
+            } else {
+                boundary.map(|reason| (now, reason))
+            };
+            if let Some((at_ms, reason)) = end {
+                let window = self.windows.remove(i);
+                self.emit(ReadMetricEvent::WindowEnd {
+                    candidate: window.id,
+                    at_ms,
+                    reason,
+                });
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn candidate(&mut self, at_ms: u64, output: OutputEvent, snapshot_id: Option<&str>) {
+        self.close(at_ms, None);
+        // Definitely untruncated outputs are not candidates. Unknown truncation
+        // is retained for eligibility accounting; judge-only is not included.
+        if output.byte_cap == Observation::No && output.char_truncated == Observation::No {
+            return;
+        }
+        if self.windows.len() >= READ_WINDOW_LIMIT {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        }
+        let Some(id) = ReadObservationId::random() else {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        };
+        if self.events.len() >= READ_OBSERVATION_LIMIT
+            || self.events.iter().any(|event| matches!(event, ReadMetricEvent::Candidate { id: previous, .. } if *previous == id))
+        {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        }
+        self.windows.push(ReadWindow {
+            id,
+            start_ms: at_ms,
+            snapshot_id: snapshot_id.map(str::to_owned),
+        });
+        self.emit(ReadMetricEvent::Candidate {
+            id,
+            at_ms,
+            byte_cap: output.byte_cap,
+            char_truncated: output.char_truncated,
+            judge_omitted: output.judge_omitted,
+            delivery: Delivery::Unknown,
+        });
+    }
+
+    fn controlled(&mut self, at_ms: u64, snapshot_id: Option<&str>, outcome: ObservedReadResult) {
+        self.close(at_ms, None);
+        let candidate = snapshot_id.and_then(|id| {
+            let mut matches = self
+                .windows
+                .iter()
+                .filter(|w| w.snapshot_id.as_deref() == Some(id));
+            let first = matches.next()?;
+            if matches.next().is_some() {
+                None
+            } else {
+                Some(first.id)
+            }
+        });
+        self.emit(ReadMetricEvent::Read {
+            candidate,
+            at_ms,
+            source: ObservedReadSource::ControlledSnapshot,
+            outcome,
+        });
+    }
+
+    fn ordinary_bash(&mut self, at_ms: u64, command: &str) {
+        self.close(at_ms, None);
+        // Exit status, pathname equality, inode and pre/post stats cannot
+        // prove which bytes a separately executed shell actually read. Other
+        // bash syntax may read anything, so it is explicitly unobserved too.
+        let source = if cfg!(unix) && literal_cat(command) {
+            ObservedReadSource::LiteralCat
+        } else {
+            ObservedReadSource::BashUnobserved
+        };
+        self.emit(ReadMetricEvent::Read {
+            candidate: None,
+            at_ms,
+            source,
+            outcome: ObservedReadResult::Unknown,
+        });
+    }
+}
+
+// Intentionally excludes quoting, whitespace in paths, shell metacharacters,
+// relative paths, options, pipelines, redirects and more than one operand.
+fn literal_cat(command: &str) -> bool {
+    let Some(path) = command.strip_prefix("/bin/cat -- /") else {
+        return false;
+    };
+    !path.is_empty()
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+}
+
 pub struct Agent {
     pub h: PathBuf,
     pub log_dir: PathBuf,
@@ -2538,6 +2755,7 @@ pub struct Agent {
     pub interactive: bool,
     pub shared: Arc<Shared>,
     pub(crate) output_snapshots: crate::gap_snapshot::Snapshots,
+    pub(crate) read_observations: Option<ReadObservations>,
     #[cfg(test)]
     pub(crate) gap_alias_events: Arc<Mutex<Vec<AliasEvent>>>,
 }
@@ -2620,6 +2838,9 @@ impl Agent {
             interactive: true,
             shared: Arc::new(Shared::new()),
             output_snapshots: crate::gap_snapshot::Snapshots::default(),
+            read_observations: (std::env::var_os("FREEHAND_READ_OBSERVE").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+            .then(ReadObservations::new),
             #[cfg(test)]
             gap_alias_events: Arc::new(Mutex::new(Vec::new())),
         }
@@ -10625,6 +10846,9 @@ impl Agent {
         }
         // A failed spawn is unknown, not an unequally dispatched alias.
         let mut child = command.spawn()?;
+        if let Some(observations) = self.read_observations.as_mut() {
+            observations.ordinary_bash(observations.now_ms(), &cmd);
+        }
         observation.dispatched(&cmd, timeout);
         drop(observation);
         let pid = child.id() as i32;
@@ -10984,6 +11208,9 @@ impl Agent {
             judge_omitted,
             delivery: Delivery::Unknown,
         };
+        if let Some(observations) = self.read_observations.as_mut() {
+            observations.candidate(observations.now_ms(), output_event, snapshot_id.as_deref());
+        }
         GapMetrics::from_env().record_output(output_event);
         if let Some(generation) = archive_generation {
             archive_metrics.record(generation, output_event);
@@ -11032,6 +11259,18 @@ impl Agent {
             }
             _ => Err(crate::gap_snapshot::SnapshotError::InvalidRange),
         };
+        if let Some(observations) = self.read_observations.as_mut() {
+            let outcome = if page.is_ok() {
+                ObservedReadResult::Success
+            } else {
+                ObservedReadResult::Failure
+            };
+            observations.controlled(
+                observations.now_ms(),
+                if valid_keys { id } else { None },
+                outcome,
+            );
+        }
         match page {
             Ok(page) => {
                 ArchiveMetrics::from_env()
@@ -11279,6 +11518,9 @@ impl Agent {
     }
 
     pub fn finish(&mut self, status: &str, summary: &str) {
+        if let Some(observations) = self.read_observations.as_mut() {
+            observations.close(observations.now_ms(), Some(ReadWindowEnd::SessionEnd));
+        }
         self.meta.insert("status".into(), json!(status));
         self.meta.insert("finish_summary".into(), json!(summary));
         let _ = std::fs::write(
@@ -11428,6 +11670,9 @@ impl Agent {
         }
         let item = self.provider_user(vec![json!({"type": "input_text", "text": text})]);
         self.items.push(item);
+        if let Some(observations) = self.read_observations.as_mut() {
+            observations.close(observations.now_ms(), Some(ReadWindowEnd::NextUser));
+        }
         self.journal("user", obj(json!({"text": text, "context_only": true})));
         self.save_transcript(true);
         Ok(())
@@ -11540,6 +11785,9 @@ impl Agent {
         parts.extend(images);
         let item = self.provider_user(parts);
         self.items.push(item);
+        if let Some(observations) = self.read_observations.as_mut() {
+            observations.close(observations.now_ms(), Some(ReadWindowEnd::NextUser));
+        }
         let turn_id = format!("{}-t{}", self.shared.boot(), self.shared.next_eseq());
         self.ui_turn = Some(UiTurnTrace {
             id: turn_id.clone(),
@@ -11640,6 +11888,9 @@ impl Agent {
             }
             self.flush_notes();
             for (text, images) in self.take_pending(None) {
+                if let Some(observations) = self.read_observations.as_mut() {
+                    observations.close(observations.now_ms(), Some(ReadWindowEnd::NextUser));
+                }
                 self.gate.start_user(text.clone());
                 let mut parts = vec![json!({"type": "input_text", "text": text})];
                 let image_count = images.len();
@@ -11727,6 +11978,12 @@ impl Agent {
                             // ran joins the restored history instead of
                             // being stranded in the inbox.
                             for (text, images) in self.take_pending(None) {
+                                if let Some(observations) = self.read_observations.as_mut() {
+                                    observations.close(
+                                        observations.now_ms(),
+                                        Some(ReadWindowEnd::NextUser),
+                                    );
+                                }
                                 self.gate.start_user(text.clone());
                                 let mut parts = vec![json!({"type": "input_text", "text": text})];
                                 let image_count = images.len();
@@ -11911,6 +12168,11 @@ impl Agent {
             }
             self.edited_pending = false; // the API accepted what we sent
             if let Some(Value::Array(steered)) = resp.get("_steered") {
+                if !steered.is_empty() {
+                    if let Some(observations) = self.read_observations.as_mut() {
+                        observations.close(observations.now_ms(), Some(ReadWindowEnd::NextUser));
+                    }
+                }
                 let texts: Vec<String> = steered.iter().map(|t| py_str(Some(t))).collect();
                 self.steered(&texts);
             }
@@ -15099,6 +15361,264 @@ wait"#;
                 }
             }
         }
+    }
+
+    fn read_observation_output(byte_cap: Observation, chars: Observation) -> OutputEvent {
+        OutputEvent {
+            byte_cap,
+            char_truncated: chars,
+            judge_omitted: Observation::No,
+            delivery: Delivery::Unknown,
+        }
+    }
+
+    #[test]
+    fn read_observation_windows_boundaries_and_unknown_delivery() {
+        let mut obs = ReadObservations::new();
+        let output = read_observation_output(Observation::No, Observation::Yes);
+        obs.candidate(100, output, Some("sensitive-snapshot"));
+        obs.candidate(200, output, Some("other-snapshot"));
+        let a = obs.windows[0].id;
+        let b = obs.windows[1].id;
+        obs.controlled(101, Some("sensitive-snapshot"), ObservedReadResult::Success);
+        obs.close(READ_WINDOW_MS + 100, None);
+        assert_eq!(obs.windows.len(), 1);
+        assert!(matches!(
+            obs.events[0],
+            ReadMetricEvent::Candidate {
+                delivery: Delivery::Unknown,
+                ..
+            }
+        ));
+        assert!(obs.events.iter().any(|e| matches!(e, ReadMetricEvent::WindowEnd { candidate, at_ms, reason: ReadWindowEnd::Deadline } if *candidate == a && *at_ms == READ_WINDOW_MS + 100)));
+        // The right boundary is exclusive and cannot correlate the expired snapshot.
+        obs.controlled(
+            READ_WINDOW_MS + 100,
+            Some("sensitive-snapshot"),
+            ObservedReadResult::Success,
+        );
+        assert!(matches!(
+            obs.events.last().unwrap(),
+            ReadMetricEvent::Read {
+                candidate: None,
+                outcome: ObservedReadResult::Success,
+                ..
+            }
+        ));
+        obs.close(READ_WINDOW_MS + 150, Some(ReadWindowEnd::NextUser));
+        assert!(obs.events.iter().any(|e| matches!(e, ReadMetricEvent::WindowEnd { candidate, at_ms, reason: ReadWindowEnd::NextUser } if *candidate == b && *at_ms == READ_WINDOW_MS + 150)));
+        assert!(obs.windows.is_empty());
+        let json = serde_json::to_string(&obs.events).unwrap();
+        assert!(!json.contains("sensitive-snapshot"));
+        assert!(!json.contains("other-snapshot"));
+        obs.candidate(READ_WINDOW_MS + 200, output, None);
+        obs.close(READ_WINDOW_MS + 201, Some(ReadWindowEnd::SessionEnd));
+        assert!(matches!(
+            obs.events.last().unwrap(),
+            ReadMetricEvent::WindowEnd {
+                reason: ReadWindowEnd::SessionEnd,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn read_observation_candidate_eligibility_and_bounded_storage() {
+        let mut obs = ReadObservations::new();
+        obs.candidate(
+            0,
+            read_observation_output(Observation::No, Observation::No),
+            None,
+        );
+        assert!(obs.events.is_empty());
+        obs.candidate(
+            1,
+            read_observation_output(Observation::Unknown, Observation::No),
+            None,
+        );
+        obs.candidate(
+            2,
+            read_observation_output(Observation::Yes, Observation::Yes),
+            None,
+        );
+        assert_eq!(obs.events.len(), 2);
+        for _ in 2..READ_WINDOW_LIMIT {
+            obs.candidate(
+                3,
+                read_observation_output(Observation::No, Observation::Yes),
+                None,
+            );
+        }
+        obs.candidate(
+            3,
+            read_observation_output(Observation::Yes, Observation::No),
+            None,
+        );
+        assert_eq!(obs.windows.len(), READ_WINDOW_LIMIT);
+        assert_eq!(obs.dropped, 1);
+        while obs.events.len() < READ_OBSERVATION_LIMIT {
+            obs.ordinary_bash(3, "/bin/cat -- /tmp/a");
+        }
+        obs.ordinary_bash(3, "/bin/cat -- /tmp/a");
+        assert_eq!(obs.dropped, 2);
+        obs.close(4, Some(ReadWindowEnd::NextUser));
+        assert!(obs.dropped > 2); // missing window ends are not silently complete
+    }
+
+    #[test]
+    fn read_observation_literal_cat_is_deliberately_narrow() {
+        assert!(literal_cat("/bin/cat -- /tmp/safe-file_1.log"));
+        for command in [
+            "cat /tmp/file",
+            "/bin/cat /tmp/file",
+            "/bin/cat -- /tmp/file | wc",
+            "/bin/cat -- /tmp/$x",
+            "/bin/cat -- /tmp/file; true",
+            "/bin/cat -- /tmp/a /tmp/b",
+            "/bin/cat -- relative",
+            "/bin/cat -- /tmp/'a'",
+            "/bin/cat -- /tmp/a\n",
+        ] {
+            assert!(!literal_cat(command), "{command}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_observation_real_controlled_reads_succeed_and_fail() {
+        let (h, _) = session(
+            "read-observation-controlled",
+            json!({"shell":"bash", "tool_output_max_chars":60}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.read_observations = Some(ReadObservations::new());
+        let command = "printf 'READ_PRIVATE_MARKER'; head -c 200 /dev/zero | tr '\\000' x";
+        let shown = agent
+            .tool_bash(&obj(json!({"command":command})), 1)
+            .await
+            .unwrap();
+        let id = shown
+            .split("[Captured output snapshot: ")
+            .nth(1)
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let ok = agent
+            .tool_read_output_snapshot(&obj(json!({"snapshot_id":id,"offset":0,"max_bytes":16})))
+            .unwrap();
+        assert!(serde_json::from_str::<Value>(&ok).unwrap()["data_base64"].is_string());
+        let bad = agent
+            .tool_read_output_snapshot(&obj(json!({"snapshot_id":id,"offset":0,"max_bytes":0})))
+            .unwrap();
+        assert!(bad.contains("unavailable"));
+        let unknown = agent
+            .tool_read_output_snapshot(&obj(
+                json!({"snapshot_id":"PRIVATE_UNKNOWN_ID","offset":0,"max_bytes":1}),
+            ))
+            .unwrap();
+        assert!(unknown.contains("unavailable"));
+        let obs = agent.read_observations.as_ref().unwrap();
+        let candidate = obs.windows[0].id;
+        assert!(obs.events.iter().any(|event| matches!(
+            event,
+            ReadMetricEvent::Read {
+                source: ObservedReadSource::BashUnobserved,
+                candidate: None,
+                outcome: ObservedReadResult::Unknown,
+                ..
+            }
+        )));
+        let reads: Vec<_> = obs
+            .events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    ReadMetricEvent::Read {
+                        source: ObservedReadSource::ControlledSnapshot,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(reads.len(), 3);
+        assert!(
+            matches!(reads[0], ReadMetricEvent::Read { candidate: Some(id), outcome: ObservedReadResult::Success, .. } if *id == candidate)
+        );
+        assert!(
+            matches!(reads[1], ReadMetricEvent::Read { candidate: Some(id), outcome: ObservedReadResult::Failure, .. } if *id == candidate)
+        );
+        assert!(matches!(
+            reads[2],
+            ReadMetricEvent::Read {
+                candidate: None,
+                outcome: ObservedReadResult::Failure,
+                ..
+            }
+        ));
+        let json = serde_json::to_string(&obs.events).unwrap();
+        for secret in [
+            command,
+            "READ_PRIVATE_MARKER",
+            "PRIVATE_UNKNOWN_ID",
+            id,
+            h.to_str().unwrap(),
+        ] {
+            assert!(!json.contains(secret));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_observation_real_bash_success_and_failure_are_unknown() {
+        let (h, _) = session("read-observation-bash", json!({"shell":"bash"}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.read_observations = Some(ReadObservations::new());
+        let file = h.join("private-input");
+        std::fs::write(&file, "PRIVATE_CONTENT").unwrap();
+        let command = format!("/bin/cat -- {}", file.display());
+        let ok = agent
+            .tool_bash(&obj(json!({"command":command})), 1)
+            .await
+            .unwrap();
+        assert!(ok.contains("PRIVATE_CONTENT"));
+        assert!(ok.contains("[exit 0,"));
+        std::fs::remove_file(&file).unwrap();
+        let failed = agent
+            .tool_bash(&obj(json!({"command":command})), 2)
+            .await
+            .unwrap();
+        assert!(failed.contains("[exit 1,"));
+        let obs = agent.read_observations.as_ref().unwrap();
+        let reads: Vec<_> = obs
+            .events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    ReadMetricEvent::Read {
+                        source: ObservedReadSource::LiteralCat,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(reads.len(), 2);
+        assert!(reads.iter().all(|event| matches!(
+            event,
+            ReadMetricEvent::Read {
+                candidate: None,
+                outcome: ObservedReadResult::Unknown,
+                ..
+            }
+        )));
+        let json = serde_json::to_string(&obs.events).unwrap();
+        assert!(!json.contains(&command));
+        assert!(!json.contains("PRIVATE_CONTENT"));
+        assert!(!json.contains(file.to_str().unwrap()));
     }
 
     // This is a sealed test replay, not an observer of arbitrary production reads.

@@ -53,6 +53,8 @@ mod gap_probe;
 #[allow(dead_code)]
 mod gap_reread;
 #[allow(dead_code)]
+mod gap_reread_ledger;
+#[allow(dead_code)]
 mod gap_snapshot;
 #[allow(dead_code)]
 mod gitflow;
