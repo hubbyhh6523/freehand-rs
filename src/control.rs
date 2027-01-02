@@ -1214,6 +1214,11 @@ struct State {
     last_snap: Option<SnapshotEvent>,
     retry: Option<Map<String, Value>>,
     doing: Option<Map<String, Value>>,
+    phase_since: Option<f64>,
+    last_progress_at: Option<f64>,
+    progress_source: Option<String>,
+    active_tools: HashMap<String, Map<String, Value>>,
+    last_turn_result: Option<Map<String, Value>>,
     /// Live tool output keyed by call_id, retained until tool_end so a cancelled
     /// end event can carry the output already shown to the interface.
     tool_output: HashMap<String, String>,
@@ -1243,6 +1248,104 @@ struct State {
     interrupted_event: Option<Map<String, Value>>,
     shell_proc: Option<Vec<inputs::ShellProcess>>,
     shell_cancel: Option<Arc<AtomicBool>>,
+}
+
+fn progress_source(event: &Map<String, Value>) -> Option<&'static str> {
+    let kind = event
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match kind {
+        "model_call" => Some("model_call"),
+        "text"
+            if event
+                .get("delta")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty()) =>
+        {
+            Some("text_delta")
+        }
+        "reasoning"
+            if event
+                .get("delta")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty()) =>
+        {
+            Some("reasoning_delta")
+        }
+        "tool_start" => Some("tool_start"),
+        "tool_output"
+            if event
+                .get("delta")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty()) =>
+        {
+            Some("tool_output")
+        }
+        "tool_end" => Some("tool_end"),
+        "retry" => Some("retry"),
+        "compaction_start" | "compaction" => Some("compaction"),
+        "turn_end" => Some("turn_end"),
+        _ => None,
+    }
+}
+
+fn update_activity(state: &mut State, event: &Map<String, Value>, at: f64) {
+    let previous_phase = state
+        .doing
+        .as_ref()
+        .and_then(|doing| doing.get("kind"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    state.doing = doing(event, state.doing.as_ref());
+    let phase = state
+        .doing
+        .as_ref()
+        .and_then(|doing| doing.get("kind"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if phase != previous_phase {
+        state.phase_since = Some(at);
+    }
+    if let Some(source) = progress_source(event) {
+        state.last_progress_at = Some(at);
+        state.progress_source = Some(source.to_string());
+    }
+    match event
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+    {
+        "tool_start" => {
+            if let Some(id) = event
+                .get("call_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                let mut tool = obj(json!({"call_id":id, "name":event.get("name"),
+                    "started_at":event.get("started_at_ms").and_then(Value::as_f64).map(|ms| ms / 1000.0)}));
+                if tool.get("started_at") == Some(&Value::Null) {
+                    tool.shift_remove("started_at");
+                }
+                state.active_tools.insert(id.to_string(), tool);
+            }
+        }
+        "tool_end" => {
+            if let Some(id) = event.get("call_id").and_then(Value::as_str) {
+                state.active_tools.remove(id);
+            }
+        }
+        "turn_end" | "idle" => state.active_tools.clear(),
+        _ => {}
+    }
+    if event.get("type").and_then(Value::as_str) == Some("turn_end") {
+        state.last_turn_result = Some(obj(json!({
+            "turn_id":event.get("turn").filter(|turn| !turn.is_null()).cloned()
+                .or_else(|| state.last_turn.map(|turn| json!(turn))).unwrap_or(Value::Null),
+            "status":event.get("status").cloned().unwrap_or(Value::Null),
+            "ended_at":at,
+        })));
+    }
 }
 
 impl State {
@@ -1345,6 +1448,12 @@ impl Inner {
                     "outcome": event.get("status").cloned().unwrap_or(Value::Null),
                     "time": now_s(),
                     "turn_id": turn,
+                    "last_turn": {
+                        "turn_id": event.get("turn").filter(|turn| !turn.is_null()).cloned()
+                            .or_else(|| self.state().last_turn.map(|turn| json!(turn))).unwrap_or(Value::Null),
+                        "status": event.get("status").cloned().unwrap_or(Value::Null),
+                        "ended_at": now_s(),
+                    },
                     "summary": event.get("summary").and_then(Value::as_str)
                         .unwrap_or_default().chars().take(300).collect::<String>(),
                 }),
@@ -1403,7 +1512,7 @@ impl Inner {
             ) {
                 state.retry = None;
             }
-            state.doing = doing(&event, state.doing.as_ref());
+            update_activity(&mut state, &event, now_s());
             // Keep the metadata snapshot and its event cursor under the same lock.
             // A failed/retried attempt is discarded before its replacement arrives.
             if matches!(
@@ -2302,6 +2411,20 @@ impl Controller {
                 last_snap: None,
                 retry: None,
                 doing: None,
+                phase_since: None,
+                last_progress_at: None,
+                progress_source: None,
+                active_tools: HashMap::new(),
+                last_turn_result: marker
+                    .get("last_turn")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .or_else(|| {
+                        marker.get("outcome").and_then(Value::as_str).map(|status| {
+                            obj(json!({"turn_id": marker.get("turn_id"), "status": status,
+                                "ended_at": marker.get("time")}))
+                        })
+                    }),
                 tool_output: HashMap::new(),
                 thought_traces: Vec::new(),
                 pending_turn_summary: None,
@@ -2899,6 +3022,12 @@ impl Inner {
             pending,
             lifecycle,
             plan,
+            phase_since,
+            last_progress_at,
+            progress_source,
+            active_tools,
+            last_turn_result,
+            doing,
         ) = {
             let state = self.state();
             (
@@ -2915,8 +3044,32 @@ impl Inner {
                 state.pending.clone(),
                 state.lifecycle,
                 state.plan.clone(),
+                state.phase_since,
+                state.last_progress_at,
+                state.progress_source.clone(),
+                state.active_tools.values().cloned().collect::<Vec<_>>(),
+                state.last_turn_result.clone(),
+                state.doing.clone(),
             )
         };
+        let phase = if busy {
+            doing
+                .as_ref()
+                .and_then(|d| d.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("thinking")
+        } else {
+            "idle"
+        };
+        let phase_since = if busy {
+            phase_since.or_else(|| (asked_at > 0.0).then_some(asked_at))
+        } else {
+            None
+        };
+        let activity = json!({"phase":phase, "phase_since":phase_since,
+            "last_progress_at":last_progress_at, "progress_source":progress_source,
+            "active_tools":active_tools,
+            "retry": retry.as_ref().map(|r| Value::Object(r.clone())).unwrap_or(Value::Null)});
         let provider = {
             let name = py_str(cfg.get("provider"));
             if name.is_empty() {
@@ -2936,6 +3089,8 @@ impl Inner {
             "project": session::project_path(&info).unwrap_or(Value::Null),
             "stopping": stopping,
             "retry": retry.map(Value::Object).unwrap_or(Value::Null),
+            "activity": activity,
+            "last_turn": last_turn_result.map(Value::Object).unwrap_or(Value::Null),
             "transport_notice": transport_notice.map(Value::Object).unwrap_or(Value::Null),
             "elsewhere": elsewhere && !busy,
             "pinned": truthy(info.get("pinned")),
@@ -5053,6 +5208,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn activity_tracks_progress_and_parallel_tool_ids_with_controlled_time() {
+        let root = temp_root("activity");
+        let ctl = open_controller(&root);
+        let send = |kind: &str, fields: Value, at: f64| {
+            let mut event = fields.as_object().cloned().unwrap_or_default();
+            event.insert("type".into(), json!(kind));
+            update_activity(&mut ctl.inner.state(), &event, at);
+        };
+        send("model_call", json!({}), 10.0);
+        assert_eq!(ctl.inner.state().last_progress_at, Some(10.0));
+        send(
+            "tool_start",
+            json!({"call_id":"a", "name":"bash", "started_at_ms":11000}),
+            11.0,
+        );
+        send(
+            "tool_start",
+            json!({"call_id":"b", "name":"spawn_subagent", "started_at_ms":12000}),
+            12.0,
+        );
+        assert_eq!(ctl.inner.state().active_tools.len(), 2);
+        send("tool_output", json!({"call_id":"a", "delta":""}), 99.0);
+        assert_eq!(ctl.inner.state().last_progress_at, Some(12.0));
+        send(
+            "tool_output",
+            json!({"call_id":"a", "delta":"still working"}),
+            100.0,
+        );
+        assert_eq!(ctl.inner.state().last_progress_at, Some(100.0));
+        send("tool_end", json!({"call_id":"unknown"}), 101.0);
+        assert_eq!(ctl.inner.state().active_tools.len(), 2);
+        send("tool_end", json!({"call_id":"a"}), 102.0);
+        assert_eq!(ctl.inner.state().active_tools.len(), 1);
+        send("retry", json!({}), 103.0);
+        assert_eq!(ctl.inner.state().progress_source.as_deref(), Some("retry"));
+        send("turn_end", json!({"status":"interrupted", "turn":7}), 104.0);
+        let last = ctl.inner.state().last_turn_result.clone().unwrap();
+        assert_eq!(last["status"], "interrupted");
+        assert_eq!(last["turn_id"], 7);
+        assert!(ctl.inner.state().active_tools.is_empty());
+    }
+
+    #[test]
+    fn state_projection_starts_unknown_and_keeps_terminal_status_without_live_phase() {
+        let root = temp_root("activity-projection");
+        let ctl = open_controller(&root);
+        let initial = ctl.state();
+        assert_eq!(initial["activity"]["phase"], "idle");
+        assert_eq!(initial["activity"]["phase_since"], Value::Null);
+        assert_eq!(initial["activity"]["last_progress_at"], Value::Null);
+        assert_eq!(initial["last_turn"], Value::Null);
+        ctl.inner.state().set_lifecycle(Lifecycle::Running);
+        ctl.emit(obj(json!({"type":"model_call", "turn":4})));
+        let running = ctl.state();
+        assert_eq!(running["activity"]["phase"], "thinking");
+        assert!(running["activity"]["last_progress_at"].as_f64().is_some());
+        ctl.emit(obj(json!({"type":"turn_end", "status":"context_full"})));
+        ctl.inner.state().set_lifecycle(Lifecycle::Idle);
+        let ended = ctl.state();
+        assert_eq!(ended["activity"]["phase"], "idle");
+        assert_eq!(ended["activity"]["phase_since"], Value::Null);
+        assert_eq!(ended["last_turn"]["turn_id"], 4);
+        assert_eq!(ended["last_turn"]["status"], "context_full");
     }
 
     #[test]

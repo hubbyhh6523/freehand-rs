@@ -3830,7 +3830,21 @@ function sessionRow(s, meta) {
     name.prepend(pin);
   }
   // the dot already says a conversation is working: the row keeps its time rather than repeating it in words
-  row.append(name, el("span", "meta", s.archived ? `archived · ${meta}` : meta), more);
+  const details = [s.archived ? `archived · ${meta}` : meta];
+  if (s.handoff?.status === "recovery-required") details.push("Recovery required");
+  else if (s.elsewhere) details.push("Elsewhere");
+  else if (s.busy && s.stopping) details.push("Stopping");
+  else if (s.busy && s.retry) details.push("Retrying");
+  else if (s.busy) {
+    const last = s.activity?.last_progress_at;
+    const quiet = typeof last === "number" && Number.isFinite(last) && last > 0
+      ? Math.floor(Date.now() / 1000 - last) : null;
+    if (quiet !== null && quiet >= 60) details.push(`Possibly no progress for ${quiet} seconds`);
+    else if (s.activity?.phase) details.push(s.activity.phase);
+  } else if (s.last_turn?.status) details.push(s.last_turn.status);
+  const queued = Array.isArray(s.queued_messages) ? s.queued_messages.length : 0;
+  if (queued) details.push(`${queued} messages queued`);
+  row.append(name, el("span", "meta", details.join(" · ")), more);
   const open = async () => {
     $("app").classList.remove("nav");
     drawSideButtons();

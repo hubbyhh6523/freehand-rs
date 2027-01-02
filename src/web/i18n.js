@@ -258,6 +258,7 @@
     [/^Reconnecting (\d+\/\d+)$/, "正在重新连接 $1"],
     [/^Retrying request (\d+\/\d+)$/, "正在重试请求 $1"],
     [/^Retrying empty reply (\d+\/\d+)$/, "正在重试空回复 $1"],
+    [/^Possibly no progress for (\d+) seconds$/, "疑似无进展 $1 秒"],
     [/^Changes since “(.+)”$/, "自“$1”以来的改动"], [/^(\d+) files? · $/, "$1 个文件 · "],
     [/^ since “(.+)”$/, " 自“$1”以来"],
     [/^Worked for (.+)$/, "已工作 $1"], [/^(\d+) commands?$/, "$1 条命令"], [/^(\d+) failed$/, "$1 条失败"],
@@ -283,7 +284,9 @@
     "Medium": "中", "Low": "低", "Minimal": "最低", "Max": "最高", "Extra high": "极高" });
   // What a walk through every page in Chinese still found in English: page bodies, tooltips, the pickers.
   Object.assign(zh, {
-    "Context": "上下文", "Hide the sidebar": "隐藏侧栏", "Close the sidebar": "关闭侧栏",
+    "Context": "上下文", "Stopping": "正在停止", "Retrying": "正在重试",
+    "Elsewhere": "在其他位置运行", "Recovery required": "需要恢复",
+    "Possibly no progress for": "疑似无进展", "Hide the sidebar": "隐藏侧栏", "Close the sidebar": "关闭侧栏",
     "Show the sidebar": "显示侧栏", "New conversation without a project": "新建不属于项目的会话",
     "Add a project": "添加项目", "Add a project: a folder to work in": "添加项目：选择一个工作文件夹",
     "Resize sessions sidebar": "调整侧栏宽度", "Resize details panel": "调整侧边面板宽度",

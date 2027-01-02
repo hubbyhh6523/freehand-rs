@@ -1354,6 +1354,7 @@ impl Hub {
     /// A session as the sidebar lists it.
     pub fn row(&self, session_info: &Map<String, Value>) -> Map<String, Value> {
         let controller = self.controller_opt(&py_str(session_info.get("id")));
+        let controller_state = controller.as_ref().map(|c| c.state());
         let folder = session::project_path(session_info)
             .and_then(|v| v.as_str().map(str::to_string))
             .filter(|f| !f.is_empty());
@@ -1375,6 +1376,13 @@ impl Hub {
             "branch": branch,
             "calls": session_info.get("turns").cloned().unwrap_or(json!(0)),
             "busy": controller.as_ref().is_some_and(|c| c.busy() || c.elsewhere()),
+            "activity": controller_state.as_ref().and_then(|state| state.get("activity")).cloned().unwrap_or(Value::Null),
+            "last_turn": controller_state.as_ref().and_then(|state| state.get("last_turn")).cloned().unwrap_or(Value::Null),
+            "stopping": controller_state.as_ref().is_some_and(|state| state.get("stopping") == Some(&Value::Bool(true))),
+            "elsewhere": controller_state.as_ref().is_some_and(|state| state.get("elsewhere") == Some(&Value::Bool(true))),
+            "handoff": controller_state.as_ref().and_then(|state| state.get("handoff")).cloned().unwrap_or(Value::Null),
+            "retry": controller_state.as_ref().and_then(|state| state.get("retry")).cloned().unwrap_or(Value::Null),
+            "queued_messages": controller_state.as_ref().and_then(|state| state.get("queued_messages")).cloned().unwrap_or(Value::Null),
             "pinned": truthy(session_info.get("pinned")),
             "archived": truthy(session_info.get("archived")),
         }))
@@ -4306,7 +4314,11 @@ fn events(controller: &Arc<Controller>, after: Option<i64>, stream: &mut TcpStre
                         continue; // already replayed above
                     }
                 }
-                let id = seq.map(|seq| format!("id: {seq}\n")).unwrap_or_default();
+                let id = if event.get("type").and_then(Value::as_str) == Some("hello") {
+                    String::new() // Snapshot cursor must not advance EventSource before replay.
+                } else {
+                    seq.map(|seq| format!("id: {seq}\n")).unwrap_or_default()
+                };
                 format!(
                     "{id}data: {}\n\n",
                     serde_json::to_string(event).unwrap_or_default()
@@ -6545,11 +6557,14 @@ mod tests {
                     }
                     if line.is_empty() {
                         if let Some(event) = data.take() {
-                            assert_eq!(
-                                id,
-                                event["seq"].as_i64(),
-                                "SSE id must be the sequence, not plan revision"
-                            );
+                            if event["type"] == "hello" {
+                                assert!(
+                                    id.is_none(),
+                                    "hello snapshot must not advance Last-Event-ID"
+                                );
+                            } else if event["seq"].as_i64().is_some() {
+                                assert_eq!(id, event["seq"].as_i64(), "event IDs follow sequence");
+                            }
                             return event;
                         }
                         id = None;
@@ -6610,6 +6625,24 @@ mod tests {
             fx.server = make_server(&fx.project, 0).unwrap();
             let server = Arc::clone(&fx.server);
             std::thread::spawn(move || server.serve_forever());
+        }
+
+        #[test]
+        fn hello_snapshot_does_not_advance_cursor_before_replayed_events() {
+            let fx = fixture("hello-cursor");
+            let sid = fx.create_session();
+            let controller = fx.server.hub().controller(&sid).unwrap();
+            controller.emit(obj(json!({"type":"text", "delta":"first"})));
+            controller.emit(obj(json!({"type":"text", "delta":"second"})));
+            let mut stream = PlanEventStream::open(&fx, &sid, "?after=0", None);
+            let hello = stream.next();
+            assert_eq!(hello["seq"], 2);
+            let first = stream.next();
+            let second = stream.next();
+            assert_eq!(first["seq"], 1);
+            assert_eq!(second["seq"], 2);
+            assert_eq!(first["type"], "text");
+            assert_eq!(second["type"], "text");
         }
 
         #[test]
