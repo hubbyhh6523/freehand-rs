@@ -1218,6 +1218,8 @@ struct State {
     last_progress_at: Option<f64>,
     progress_source: Option<String>,
     active_tools: HashMap<String, Map<String, Value>>,
+    jobs: Vec<Map<String, Value>>,
+    jobs_revision: u64,
     last_turn_result: Option<Map<String, Value>>,
     /// Live tool output keyed by call_id, retained until tool_end so a cancelled
     /// end event can carry the output already shown to the interface.
@@ -1248,6 +1250,107 @@ struct State {
     interrupted_event: Option<Map<String, Value>>,
     shell_proc: Option<Vec<inputs::ShellProcess>>,
     shell_cancel: Option<Arc<AtomicBool>>,
+}
+
+fn load_jobs(session_dir: &Path) -> Vec<Map<String, Value>> {
+    let path = session_dir.join(".state").join("jobs.json");
+    let Ok(text) = crate::osutil::read_text(&path) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(items) = value.get("items").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let stored_revision = value.get("revision").and_then(Value::as_u64).unwrap_or(0);
+    let mut changed = false;
+    let session_id = session_dir
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let mut recovered = items
+        .iter()
+        .filter_map(|item| item.as_object().cloned())
+        .map(|mut job| {
+            const PUBLIC_JOB_KEYS: &[&str] = &[
+                "job_id",
+                "session_id",
+                "kind",
+                "label",
+                "state",
+                "started_at",
+                "ended_at",
+                "stop_capability",
+                "revision",
+            ];
+            let before = job.len();
+            job.retain(|key, _| PUBLIC_JOB_KEYS.contains(&key.as_str()));
+            changed |= job.len() != before;
+            if !job.contains_key("session_id") {
+                job.insert("session_id".into(), json!(session_id));
+                changed = true;
+            }
+            if !job.contains_key("kind") {
+                job.insert("kind".into(), json!("controlled_command"));
+                changed = true;
+            }
+            if !job.contains_key("label") {
+                job.insert("label".into(), json!("Background job"));
+                changed = true;
+            }
+            if !job.contains_key("started_at") {
+                job.insert("started_at".into(), json!(now_s()));
+                changed = true;
+            }
+            if !job.contains_key("stop_capability") {
+                job.insert("stop_capability".into(), json!(false));
+                changed = true;
+            }
+            if matches!(
+                job.get("state").and_then(Value::as_str),
+                Some("queued" | "running" | "stopping")
+            ) {
+                job.insert("state".into(), json!("unknown"));
+                job.insert("stop_capability".into(), json!(false));
+                job.insert("ended_at".into(), json!(now_s()));
+                changed = true;
+            }
+            job
+        })
+        .collect::<Vec<_>>();
+    if changed {
+        let revision = stored_revision.saturating_add(1).max(1);
+        for job in &mut recovered {
+            job.insert("revision".into(), json!(revision));
+        }
+        save_jobs(session_dir, revision, &recovered);
+    }
+    recovered
+}
+
+fn jobs_revision(session_dir: &Path) -> u64 {
+    crate::osutil::read_text(&session_dir.join(".state").join("jobs.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("revision").and_then(Value::as_u64))
+        .unwrap_or(0)
+}
+
+fn save_jobs(session_dir: &Path, revision: u64, jobs: &[Map<String, Value>]) {
+    let _ = session::_atomic_write_json(
+        &session_dir.join(".state").join("jobs.json"),
+        &json!({"revision": revision, "items": jobs}),
+    );
+}
+
+fn command_may_detach_process(command: &str) -> bool {
+    command
+        .split(|character: char| {
+            character.is_whitespace()
+                || matches!(character, ';' | '&' | '|' | '(' | ')' | '<' | '>')
+        })
+        .any(|word| matches!(word.trim_matches(['\'', '"']), "nohup" | "setsid"))
 }
 
 fn progress_source(event: &Map<String, Value>) -> Option<&'static str> {
@@ -1940,6 +2043,78 @@ impl Inner {
         }
     }
 
+    fn update_job(&self, data: &Map<String, Value>, terminal: bool) {
+        let Some(id) = data.get("job_id").and_then(Value::as_str) else {
+            return;
+        };
+        let (revision, job) = {
+            let mut state = self.state();
+            if let Some(job) = state
+                .jobs
+                .iter_mut()
+                .find(|job| job.get("job_id").and_then(Value::as_str) == Some(id))
+            {
+                let old_state = job
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let incoming_state = data
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or(old_state);
+                if matches!(old_state, "completed" | "failed" | "cancelled" | "unknown") {
+                    return;
+                }
+                if terminal
+                    && !matches!(
+                        incoming_state,
+                        "completed" | "failed" | "cancelled" | "unknown"
+                    )
+                {
+                    return;
+                }
+                for key in ["state", "ended_at", "stop_capability"] {
+                    if let Some(value) = data.get(key) {
+                        job.insert(key.into(), value.clone());
+                    }
+                }
+            } else {
+                let mut job = obj(json!({
+                    "job_id": id, "session_id": self.dir.file_name().unwrap_or_default().to_string_lossy(),
+                    "kind": data.get("kind").cloned().unwrap_or(json!("subtask")),
+                    "label": data.get("label").cloned().unwrap_or(json!("Subtask")),
+                    "state": data.get("state").cloned().unwrap_or(json!("queued")),
+                    "started_at": data.get("started_at").cloned().unwrap_or(json!(now_s())),
+                    "stop_capability": data.get("stop_capability").cloned().unwrap_or(json!(false)),
+                }));
+                if let Some(value) = data.get("ended_at") {
+                    job.insert("ended_at".into(), value.clone());
+                }
+                state.jobs.push(job);
+            }
+            state.jobs_revision = state.jobs_revision.saturating_add(1);
+            let revision = state.jobs_revision;
+            if let Some(job) = state
+                .jobs
+                .iter_mut()
+                .find(|job| job.get("job_id").and_then(Value::as_str) == Some(id))
+            {
+                job.insert("revision".into(), json!(revision));
+            }
+            let job = state
+                .jobs
+                .iter()
+                .find(|job| job.get("job_id").and_then(Value::as_str) == Some(id))
+                .cloned()
+                .unwrap_or_default();
+            save_jobs(&self.dir, revision, &state.jobs);
+            (revision, job)
+        };
+        self.emit(obj(
+            json!({"type":"jobs_updated","revision":revision,"upsert":[job],"remove":[]}),
+        ));
+    }
+
     fn observe(&self, kind: &str, data: &Value) {
         if matches!(kind, "judge_decision" | "model_call" | "turn_summary") {
             self.publish_turn_identity();
@@ -2011,8 +2186,27 @@ impl Inner {
                     _ => {}
                 }
             }
+            "job_start" | "job_end" => {
+                self.update_job(&data, kind == "job_end");
+            }
             "tool_start" => {
                 let name = data.get("name").cloned().unwrap_or(Value::Null);
+                if data.get("name").and_then(Value::as_str) == Some("bash") {
+                    if let (Some(id), Some(started)) = (
+                        data.get("call_id").and_then(Value::as_str),
+                        data.get("started_at_ms").and_then(Value::as_i64),
+                    ) {
+                        let detachable = data
+                            .get("args")
+                            .and_then(|args| args.get("command"))
+                            .and_then(Value::as_str)
+                            .is_some_and(command_may_detach_process);
+                        self.update_job(&obj(json!({"job_id":id,"kind":"controlled_command",
+                            "label":"Background command","state":"running","started_at":started as f64 / 1000.0,
+                            "stop_capability":!detachable && (cfg!(unix) || cfg!(windows))})), false);
+                    }
+                }
+
                 let mut event = obj(json!({
                     "type": "tool_start", "name": name,
                     "args": data.get("args").cloned().unwrap_or(Value::Null),
@@ -2064,6 +2258,26 @@ impl Inner {
                     } else { status },
                 }));
                 copy_trace_wire_fields(&data, &mut event);
+                if data.get("name").and_then(Value::as_str) == Some("bash") {
+                    if let Some(id) = data.get("call_id").and_then(Value::as_str) {
+                        let may_have_detached = data
+                            .get("args")
+                            .and_then(|args| args.get("command"))
+                            .and_then(Value::as_str)
+                            .is_some_and(command_may_detach_process);
+                        let state = if may_have_detached {
+                            "unknown"
+                        } else {
+                            match data.get("tool_state").and_then(Value::as_str).unwrap_or("") {
+                                "cancelled" => "cancelled",
+                                "success" => "completed",
+                                "failed" | "timed_out" => "failed",
+                                _ => "unknown",
+                            }
+                        };
+                        self.update_job(&obj(json!({"job_id":id,"state":state,"ended_at":now_s(),"stop_capability":false})), true);
+                    }
+                }
                 self.emit(event);
                 if let Some(call_id) = call_id {
                     self.state().tool_output.remove(&call_id);
@@ -2460,6 +2674,8 @@ impl Controller {
                 last_progress_at: None,
                 progress_source: None,
                 active_tools: HashMap::new(),
+                jobs: load_jobs(session_dir),
+                jobs_revision: jobs_revision(session_dir),
                 last_turn_result: marker
                     .get("last_turn")
                     .and_then(Value::as_object)
@@ -2779,6 +2995,159 @@ impl Controller {
         Ok("started".into())
     }
 
+    fn record_stop_audit(&self, job_id: &str, result: &str) -> Result<(), ApiError> {
+        let audit = json!({
+            "job_id": job_id,
+            "session_id": self.inner.dir.file_name().unwrap_or_default().to_string_lossy(),
+            "at": now_s(),
+            "action": "stop_requested",
+            "result": result,
+        });
+        let result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            std::fs::create_dir_all(self.inner.dir.join(".state"))?;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.inner.dir.join(".state").join("jobs.audit.jsonl"))?;
+            let line = serde_json::to_string(&audit).map_err(std::io::Error::other)?;
+            writeln!(file, "{line}")?;
+            file.sync_data()
+        })();
+        result
+            .map_err(|error| ApiError::new(500, format!("Could not record stop request: {error}")))
+    }
+
+    pub(crate) fn stop_job(&self, job_id: &str) -> Result<Map<String, Value>, ApiError> {
+        let initial = {
+            let state = self.inner.state();
+            let Some(job) = state
+                .jobs
+                .iter()
+                .find(|job| job.get("job_id").and_then(Value::as_str) == Some(job_id))
+            else {
+                return Err(ApiError::new(404, "No such job in this session."));
+            };
+            job.clone()
+        };
+        let current = initial
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        if matches!(current, "completed" | "failed" | "cancelled" | "unknown") {
+            self.record_stop_audit(job_id, "already_terminal")?;
+            return Ok(initial);
+        }
+        if initial.get("stop_capability") != Some(&Value::Bool(true)) {
+            self.record_stop_audit(job_id, "rejected_not_stoppable")?;
+            return Err(ApiError::new(409, "This job cannot be stopped safely."));
+        }
+        let initial_stop = current == "stopping";
+        self.record_stop_audit(
+            job_id,
+            if initial_stop {
+                "already_stopping"
+            } else {
+                "requested"
+            },
+        )?;
+
+        let (revision, job, should_cancel) = {
+            let mut state = self.inner.state();
+            let Some(index) = state
+                .jobs
+                .iter()
+                .position(|job| job.get("job_id").and_then(Value::as_str) == Some(job_id))
+            else {
+                return Err(ApiError::new(404, "No such job in this session."));
+            };
+            let job = &mut state.jobs[index];
+            let current = job
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if matches!(current, "completed" | "failed" | "cancelled" | "unknown") {
+                return Ok(job.clone());
+            }
+            if job.get("stop_capability") != Some(&Value::Bool(true)) {
+                return Err(ApiError::new(409, "This job cannot be stopped safely."));
+            }
+            let already_stopping = current == "stopping";
+            if already_stopping {
+                return Ok(job.clone());
+            }
+            job.insert("state".into(), json!("stopping"));
+            let job = job.clone();
+            state.jobs_revision = state.jobs_revision.saturating_add(1);
+            let revision = state.jobs_revision;
+            if let Some(job) = state
+                .jobs
+                .iter_mut()
+                .find(|entry| entry.get("job_id").and_then(Value::as_str) == Some(job_id))
+            {
+                job.insert("revision".into(), json!(revision));
+            }
+            let job = state
+                .jobs
+                .iter()
+                .find(|entry| entry.get("job_id").and_then(Value::as_str) == Some(job_id))
+                .cloned()
+                .unwrap_or(job);
+            save_jobs(&self.inner.dir, revision, &state.jobs);
+            (revision, job, !already_stopping)
+        };
+        self.inner.emit(obj(
+            json!({"type":"jobs_updated","revision":revision,"upsert":[job],"remove":[]}),
+        ));
+        if should_cancel && !self.inner.shared.cancel_call(job_id) {
+            // The tool may have completed between projection and cancellation. Preserve
+            // a terminal event that already won the race; otherwise state is unknown.
+            if let Some(job) = self
+                .inner
+                .state()
+                .jobs
+                .iter()
+                .find(|entry| entry.get("job_id").and_then(Value::as_str) == Some(job_id))
+                .filter(|entry| {
+                    matches!(
+                        entry.get("state").and_then(Value::as_str),
+                        Some("completed" | "failed" | "cancelled" | "unknown")
+                    )
+                })
+                .cloned()
+            {
+                return Ok(job);
+            }
+            let (revision, unknown) =
+                {
+                    let mut state = self.inner.state();
+                    let Some(index) = state.jobs.iter().position(|entry| {
+                        entry.get("job_id").and_then(Value::as_str) == Some(job_id)
+                    }) else {
+                        return Err(ApiError::new(404, "No such job in this session."));
+                    };
+                    state.jobs[index].insert("state".into(), json!("unknown"));
+                    state.jobs[index].insert("stop_capability".into(), json!(false));
+                    state.jobs[index].insert("ended_at".into(), json!(now_s()));
+                    state.jobs_revision = state.jobs_revision.saturating_add(1);
+                    let revision = state.jobs_revision;
+                    state.jobs[index].insert("revision".into(), json!(revision));
+                    let unknown = state.jobs[index].clone();
+                    save_jobs(&self.inner.dir, revision, &state.jobs);
+                    (revision, unknown)
+                };
+            self.inner.emit(obj(
+                json!({"type":"jobs_updated","revision":revision,"upsert":[unknown],"remove":[]}),
+            ));
+            return Err(ApiError::code(
+                409,
+                "The job owner no longer confirms a stoppable call; its state is unknown.",
+                "job_owner_lost",
+            ));
+        }
+        Ok(job)
+    }
+
     pub fn interrupt(&self) {
         {
             let (shell, cancel) = {
@@ -3076,6 +3445,8 @@ impl Inner {
             last_progress_at,
             progress_source,
             active_tools,
+            jobs,
+            jobs_revision,
             last_turn_result,
             doing,
         ) = {
@@ -3098,6 +3469,8 @@ impl Inner {
                 state.last_progress_at,
                 state.progress_source.clone(),
                 state.active_tools.values().cloned().collect::<Vec<_>>(),
+                state.jobs.clone(),
+                state.jobs_revision,
                 state.last_turn_result.clone(),
                 state.doing.clone(),
             )
@@ -3140,6 +3513,7 @@ impl Inner {
             "stopping": stopping,
             "retry": retry.map(Value::Object).unwrap_or(Value::Null),
             "activity": activity,
+            "jobs": {"revision": jobs_revision, "items": jobs},
             "last_turn": last_turn_result.map(Value::Object).unwrap_or(Value::Null),
             "transport_notice": transport_notice.map(Value::Object).unwrap_or(Value::Null),
             "elsewhere": elsewhere && !busy,
@@ -6573,13 +6947,17 @@ mod tests {
             "call_id":"partial", "tool_state":"cancelled", "ended_at_ms":14}),
         );
         let events = ctl.replay_after(0).unwrap();
-        assert_eq!(events[0]["status"], json!("cancelled"));
-        assert_eq!(events[0]["output"], Value::Null);
-        assert_eq!(events[0]["ok"], json!(false));
-        assert_eq!(events[1]["output"], Value::Null);
-        assert_ne!(events[1]["status"], json!("not run"));
-        assert_eq!(events[3]["output"], json!("partial"));
-        assert_eq!(events[3]["status"], json!("cancelled"));
+        let tools = events
+            .iter()
+            .filter(|event| event["type"] == "tool_end")
+            .collect::<Vec<_>>();
+        assert_eq!(tools[0]["status"], json!("cancelled"));
+        assert_eq!(tools[0]["output"], Value::Null);
+        assert_eq!(tools[0]["ok"], json!(false));
+        assert_eq!(tools[1]["output"], Value::Null);
+        assert_ne!(tools[1]["status"], json!("not run"));
+        assert_eq!(tools[2]["output"], json!("partial"));
+        assert_eq!(tools[2]["status"], json!("cancelled"));
         ctl.set_closed();
         let _ = std::fs::remove_dir_all(root);
     }
@@ -7238,6 +7616,253 @@ mod tests {
                 .unwrap(),
             Some(0)
         );
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detached_bash_commands_are_never_projected_as_stoppable_or_terminal() {
+        let root = temp_root("jobs-detached-command");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+        let call_id = "detached-call";
+        let command = "nohup long-job > log 2>&1 &";
+        ctl.inner.observe(
+            "tool_start",
+            &json!({"name":"bash","call_id":call_id,"started_at_ms":1000,
+                    "args":{"command":command}}),
+        );
+        let started = ctl.state();
+        let job = &started["jobs"]["items"][0];
+        assert_eq!(job["state"], "running");
+        assert_eq!(job["stop_capability"], false);
+
+        ctl.inner.observe(
+            "tool_end",
+            &json!({"name":"bash","call_id":call_id,"args":{"command":command},
+                    "tool_state":"success","result":"[exit 0, 0.1s]"}),
+        );
+        let ended = ctl.state();
+        let job = &ended["jobs"]["items"][0];
+        assert_eq!(job["state"], "unknown");
+        assert_eq!(job["stop_capability"], false);
+        assert!(job["ended_at"].is_number());
+        assert_eq!(ctl.stop_job(call_id).unwrap()["state"], "unknown");
+
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_job_state_never_moves_backward_after_completion_or_cancellation() {
+        let root = temp_root("jobs-terminal-race");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+
+        ctl.inner.observe(
+            "job_start",
+            &json!({"job_id":"complete-first","kind":"subtask","label":"first",
+                    "state":"running","started_at":1.0,"stop_capability":true}),
+        );
+        ctl.inner.observe(
+            "job_end",
+            &json!({"job_id":"complete-first","state":"completed","ended_at":2.0,
+                    "stop_capability":false}),
+        );
+        let completed_revision = ctl.state()["jobs"]["revision"].as_u64().unwrap();
+        ctl.inner.observe(
+            "job_end",
+            &json!({"job_id":"complete-first","state":"cancelled","ended_at":3.0,
+                    "stop_capability":false}),
+        );
+        let state = ctl.state();
+        let completed = state["jobs"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["job_id"] == "complete-first")
+            .unwrap();
+        assert_eq!(completed["state"], "completed");
+        assert_eq!(state["jobs"]["revision"], completed_revision);
+
+        ctl.inner.observe(
+            "job_start",
+            &json!({"job_id":"cancel-first","kind":"subtask","label":"second",
+                    "state":"running","started_at":4.0,"stop_capability":true}),
+        );
+        ctl.inner.observe(
+            "job_end",
+            &json!({"job_id":"cancel-first","state":"cancelled","ended_at":5.0,
+                    "stop_capability":false}),
+        );
+        let cancelled_revision = ctl.state()["jobs"]["revision"].as_u64().unwrap();
+        ctl.inner.observe(
+            "job_end",
+            &json!({"job_id":"cancel-first","state":"completed","ended_at":6.0,
+                    "stop_capability":false}),
+        );
+        let state = ctl.state();
+        let cancelled = state["jobs"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["job_id"] == "cancel-first")
+            .unwrap();
+        assert_eq!(cancelled["state"], "cancelled");
+        assert_eq!(state["jobs"]["revision"], cancelled_revision);
+
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restart_marks_unverifiable_jobs_unknown_advances_revision_and_scrubs_private_fields() {
+        let root = temp_root("jobs-restart");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let directory = session::create(Some(&root), true, None, true, None, false).unwrap();
+        let dir = directory.join(".state");
+        std::fs::create_dir_all(&dir).unwrap();
+        let jobs = json!({"revision":7,"items":[
+            {"job_id":"live","session_id":"s","kind":"controlled_command",
+             "label":"Background command","state":"running","started_at":10.0,
+             "stop_capability":true,"command":"COMMAND_SENTINEL","output":"OUTPUT_SENTINEL",
+             "argv":["SECRET"],"cwd":"/secret"},
+            {"job_id":"done","session_id":"s","kind":"controlled_command",
+             "label":"Background command","state":"completed","started_at":1.0,
+             "ended_at":2.0,"stop_capability":false,"command":"DONE_COMMAND_SENTINEL",
+             "output":"DONE_OUTPUT_SENTINEL"}
+        ]});
+        session::_atomic_write_json(&dir.join("jobs.json"), &jobs).unwrap();
+
+        let ctl = Controller::new(&directory, &root).unwrap();
+        let state = ctl.state();
+        assert_eq!(state["jobs"]["revision"], 8);
+        let items = state["jobs"]["items"].as_array().unwrap();
+        assert_eq!(items[0]["state"], "unknown");
+        assert_eq!(items[0]["stop_capability"], false);
+        assert_eq!(items[0]["revision"], 8);
+        assert_eq!(items[1]["state"], "completed");
+        for job in items {
+            for private in ["command", "output", "argv", "cwd"] {
+                assert!(
+                    job.get(private).is_none(),
+                    "private key {private} leaked: {job}"
+                );
+            }
+        }
+
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("jobs.json")).unwrap()).unwrap();
+        assert_eq!(saved["revision"], 8);
+        let serialized = saved.to_string();
+        for sentinel in [
+            "COMMAND_SENTINEL",
+            "OUTPUT_SENTINEL",
+            "DONE_COMMAND_SENTINEL",
+            "DONE_OUTPUT_SENTINEL",
+            "SECRET",
+            "/secret",
+        ] {
+            assert!(
+                !serialized.contains(sentinel),
+                "persisted private sentinel leaked: {sentinel}"
+            );
+        }
+
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repeated_stop_while_actually_stopping_is_revision_idempotent() {
+        let root = temp_root("jobs-stop-idempotent");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+        {
+            let mut state = ctl.inner.state();
+            state.jobs_revision = 10;
+            state.jobs.push(obj(json!({
+                "job_id":"owned","session_id":"s","kind":"controlled_command",
+                "label":"Background command","state":"running","started_at":1.0,
+                "stop_capability":true,"revision":10
+            })));
+        }
+        let owner = ctl.inner.shared.register_test_call("owned");
+        let first = ctl.stop_job("owned").unwrap();
+        assert_eq!(first["state"], "stopping");
+        assert!(owner.is_cancelled());
+        let after_first = ctl.state()["jobs"]["revision"].as_u64().unwrap();
+        assert_eq!(after_first, 11);
+
+        let second = ctl.stop_job("owned").unwrap();
+        assert_eq!(second["state"], "stopping");
+        assert_eq!(ctl.state()["jobs"]["revision"], after_first);
+        assert_eq!(second["revision"], first["revision"]);
+        ctl.inner.shared.finish_test_call("owned");
+
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stop_audit_is_strict_metadata_only_and_unowned_jobs_become_unknown() {
+        use std::collections::BTreeSet;
+
+        let root = temp_root("jobs-stop-audit");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+        {
+            let mut state = ctl.inner.state();
+            state.jobs.push(obj(json!({
+                "job_id":"live","session_id":"s","kind":"controlled_command",
+                "label":"Background command","state":"running","started_at":1.0,
+                "stop_capability":true,"command":"COMMAND_SENTINEL","output":"OUTPUT_SENTINEL"
+            })));
+            state.jobs.push(obj(json!({
+                "job_id":"not-stoppable","session_id":"s","kind":"subtask",
+                "label":"Subtask","state":"running","started_at":1.0,
+                "stop_capability":false,"command":"SECOND_COMMAND_SENTINEL",
+                "output":"SECOND_OUTPUT_SENTINEL"
+            })));
+        }
+
+        let first = ctl.stop_job("live").unwrap_err();
+        assert_eq!(first.status, 409);
+        assert_eq!(first.payload.get("code"), Some(&json!("job_owner_lost")));
+        let state = ctl.state();
+        let live = state["jobs"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["job_id"] == "live")
+            .unwrap();
+        assert_eq!(live["state"], "unknown");
+        assert_eq!(live["stop_capability"], false);
+
+        let terminal = ctl.stop_job("live").unwrap();
+        assert_eq!(terminal["state"], "unknown");
+        assert_eq!(ctl.stop_job("not-stoppable").unwrap_err().status, 409);
+        assert_eq!(ctl.stop_job("missing").unwrap_err().status, 404);
+
+        let audit = std::fs::read_to_string(ctl.inner.dir.join(".state/jobs.audit.jsonl")).unwrap();
+        assert!(!audit.contains("COMMAND_SENTINEL"));
+        assert!(!audit.contains("OUTPUT_SENTINEL"));
+        let expected: BTreeSet<&str> = ["job_id", "session_id", "at", "action", "result"]
+            .into_iter()
+            .collect();
+        let rows = audit
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            let object = row.as_object().unwrap();
+            let keys = object.keys().map(String::as_str).collect::<BTreeSet<_>>();
+            assert_eq!(keys, expected, "unexpected audit schema: {row}");
+            assert_eq!(row["action"], "stop_requested");
+            assert!(row["at"].is_number());
+        }
+
         ctl.set_closed();
         let _ = std::fs::remove_dir_all(&root);
     }

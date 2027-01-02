@@ -194,6 +194,16 @@
     },
     {
       "method": "POST",
+      "path": "/api/sessions/{}/jobs/stop",
+      "handler": "src/server.rs:3336"
+    },
+    {
+      "method": "POST",
+      "path": "/api/sessions/{}/jobs/{}/stop",
+      "handler": "src/server.rs:3336"
+    },
+    {
+      "method": "POST",
       "path": "/api/sessions/{}/{}",
       "handler": "src/server.rs:3287",
       "actions": [
@@ -271,6 +281,14 @@
     {
       "route": "POST /api/workbench/state",
       "reason": "JS 真调用但覆盖口径看不见：state.js:54 字面量 fetch POST /api/workbench/state（草稿同步），另 desktop/main.js:364 同调。workbench action 覆盖只认 panels/workbench 动态名，字面量方法不可判，故登记；非死端点。"
+    },
+    {
+      "route": "POST /api/sessions/{}/jobs/stop",
+      "reason": "The incomplete stop path exists only to return a clear missing-job-ID error; the Web UI sends only complete job stop paths."
+    },
+    {
+      "route": "POST /api/sessions/{}/jobs/{}/stop",
+      "reason": "The UI builds this POST through at() and a template literal; the static route scanner cannot resolve that dynamic path."
     }
   ]
 }

@@ -111,6 +111,10 @@
     <div id="dock">
       <button id="latest" class="chip" type="button" hidden>Back to latest ↓</button>
       <section id="outbox" aria-label="Waiting messages" hidden></section>
+      <section id="background-jobs" aria-labelledby="background-jobs-title" hidden>
+        <h2 id="background-jobs-title">Background jobs</h2>
+        <ul id="background-jobs-list"></ul>
+      </section>
       <div id="notice" hidden></div>
       <div id="popup" class="menu" role="listbox" aria-label="Suggestions" hidden></div>
       <form id="composer" autocomplete="off">
@@ -156,6 +160,7 @@
 <script src="/trace-view.js"></script>
 <script src="/trace-disclosure.js"></script>
 <script src="/session-status-view.js"></script>
+  <script src="/background-jobs.js"></script>
 <script src="/app.js"></script>
 <script src="/suggestions.js"></script>
 <script src="/i18n.js"></script>

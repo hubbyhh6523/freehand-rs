@@ -11,7 +11,7 @@
 //! raising; `main()` crash handling lives with the CLI slice; auth refresh/Google tokens are the
 //! auth slice (see auth.rs). Prompt and tool text are byte-identical to the baseline.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::io::{Read as _, Write as _};
@@ -2380,6 +2380,7 @@ pub fn retry_delay(attempt: i64) -> f64 {
 #[derive(Debug)]
 pub enum AgentError {
     Cancelled,
+    CallCancelled,
     SessionBusy(String),
     Other(String),
 }
@@ -2388,6 +2389,7 @@ impl fmt::Display for AgentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cancelled => write!(f, "cancelled"),
+            Self::CallCancelled => write!(f, "tool call cancelled"),
             Self::SessionBusy(m) | Self::Other(m) => write!(f, "{m}"),
         }
     }
@@ -2476,6 +2478,11 @@ struct StreamState {
     compacting: bool,
 }
 
+struct ActiveCall {
+    token: CancellationToken,
+    pid: Option<i32>,
+}
+
 pub struct Shared {
     cancel: Mutex<CancellationToken>,
     inbox: Mutex<Vec<(String, Vec<Value>)>>,
@@ -2488,6 +2495,7 @@ pub struct Shared {
     req: Mutex<Option<i64>>,
     accounted: Mutex<Vec<Value>>,
     proc_pid: Mutex<Option<i32>>,
+    active_calls: Mutex<HashMap<String, ActiveCall>>,
     #[cfg(all(test, target_os = "linux"))]
     timeout_failure: Mutex<Option<TimeoutFailure>>,
     #[cfg(all(test, target_os = "linux"))]
@@ -2523,6 +2531,7 @@ impl Shared {
             req: Mutex::new(None),
             accounted: Mutex::new(Vec::new()),
             proc_pid: Mutex::new(None),
+            active_calls: Mutex::new(HashMap::new()),
             #[cfg(all(test, target_os = "linux"))]
             timeout_failure: Mutex::new(None),
             #[cfg(all(test, target_os = "linux"))]
@@ -2616,15 +2625,79 @@ impl Shared {
         self.cancel.lock().unwrap().is_cancelled()
     }
 
-    /// Stop the running turn from another thread (control.interrupt): cut the model
-    /// response, kill the running command.
-    pub fn cancel(&self) {
-        // Serialize cancellation with leader reaping and registration. If the
-        // group is still registered, signal it before its leader can be reaped.
-        let active = self.proc_pid.lock().unwrap();
-        self.token().cancel();
-        if let Some(pid) = *active {
+    /// Register one tool invocation independently from the enclosing turn.
+    fn register_call(&self, call_id: &str) -> CancellationToken {
+        let token = self.token().child_token();
+        self.active_calls.lock().unwrap().insert(
+            call_id.to_string(),
+            ActiveCall {
+                token: token.clone(),
+                pid: None,
+            },
+        );
+        token
+    }
+
+    fn register_child_call(&self, call_id: &str, parent: &CancellationToken) -> CancellationToken {
+        let token = parent.child_token();
+        self.active_calls.lock().unwrap().insert(
+            call_id.to_string(),
+            ActiveCall {
+                token: token.clone(),
+                pid: None,
+            },
+        );
+        token
+    }
+
+    fn finish_call(&self, call_id: &str) {
+        self.active_calls.lock().unwrap().remove(call_id);
+    }
+
+    fn register_call_pid(&self, call_id: &str, pid: i32) {
+        let mut calls = self.active_calls.lock().unwrap();
+        if let Some(call) = calls.get_mut(call_id) {
+            call.pid = Some(pid);
+            if call.token.is_cancelled() {
+                kill_group(pid);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_test_call(&self, call_id: &str) -> CancellationToken {
+        self.register_call(call_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_test_call(&self, call_id: &str) {
+        self.finish_call(call_id);
+    }
+
+    /// Cancel one owned tool invocation. False means the call is not active.
+    pub(crate) fn cancel_call(&self, call_id: &str) -> bool {
+        // Hold ownership through signalling so the group cannot be reaped/reused first.
+        let calls = self.active_calls.lock().unwrap();
+        let Some(call) = calls.get(call_id) else {
+            return false;
+        };
+        call.token.cancel();
+        if let Some(pid) = call.pid {
             kill_group(pid);
+        }
+        true
+    }
+
+    /// Stop the running turn from another thread (control.interrupt): cut the model
+    /// response and cancel every active invocation, without changing single-call stop.
+    pub fn cancel(&self) {
+        self.token().cancel();
+        let calls = self.active_calls.lock().unwrap();
+        for call in calls.values() {
+            call.token.cancel();
+            if let Some(pid) = call.pid {
+                kill_group(pid);
+            }
         }
     }
 
@@ -12322,7 +12395,8 @@ impl Agent {
     /// Direct callers receive the same normalization and validation as local dispatch.
     pub async fn tool_bash(&mut self, args: &Map<String, Value>, k: usize) -> AgentResult<String> {
         let observation = BashAliasObservation::capture_map(self, Some("bash"), args);
-        self.tool_bash_observed(args, k, observation).await
+        let token = self.shared.token();
+        self.tool_bash_observed(args, k, observation, token).await
     }
 
     async fn tool_bash_observed(
@@ -12330,6 +12404,7 @@ impl Agent {
         args: &Map<String, Value>,
         k: usize,
         mut observation: BashAliasObservation,
+        call_token: CancellationToken,
     ) -> AgentResult<String> {
         let mut normalized = Value::Object(args.clone());
         normalize_tool_arguments(Some("bash"), &mut normalized);
@@ -12344,6 +12419,13 @@ impl Agent {
         if let Some(gate) = self.tools_gate.clone() {
             while !gate.load(Ordering::SeqCst) {
                 self.check_cancel()?;
+                if call_token.is_cancelled() {
+                    return Err(if self.shared.is_cancelled() {
+                        AgentError::Cancelled
+                    } else {
+                        AgentError::CallCancelled
+                    });
+                }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
@@ -12474,9 +12556,20 @@ impl Agent {
         observation.dispatched(&cmd, timeout);
         drop(observation);
         let pid = child.id() as i32;
-        *self.shared.proc_pid.lock().unwrap() = Some(pid);
+        let call_id = self
+            .shared
+            .tool_trace()
+            .map(|trace| trace.call_id)
+            .unwrap_or_default();
+        self.shared.register_call_pid(&call_id, pid);
+        {
+            let mut active = self.shared.proc_pid.lock().unwrap();
+            if active.is_none() {
+                *active = Some(pid);
+            }
+        }
         let mut cancel_killed = false;
-        if self.shared.is_cancelled() {
+        if self.shared.is_cancelled() || call_token.is_cancelled() {
             kill_group(pid);
             cancel_killed = true;
         }
@@ -12504,7 +12597,7 @@ impl Agent {
         let (rc, exit_state) = loop {
             #[cfg(target_os = "linux")]
             if let Some(until) = timeout_grace {
-                if self.shared.is_cancelled() {
+                if self.shared.is_cancelled() || call_token.is_cancelled() {
                     kill_group(pid);
                     cancel_killed = true;
                     timeout_grace = None;
@@ -12562,10 +12655,14 @@ impl Agent {
             // try_wait reaps the leader. The canceller holds this same lock while
             // signalling the group.
             let status = {
-                let mut active = self.shared.proc_pid.lock().unwrap();
+                let mut calls = self.shared.active_calls.lock().unwrap();
                 let status = child.try_wait();
                 if !matches!(&status, Ok(None)) {
-                    *active = None;
+                    calls.remove(&call_id);
+                    let mut active = self.shared.proc_pid.lock().unwrap();
+                    if *active == Some(pid) {
+                        *active = None;
+                    }
                 }
                 status?
             };
@@ -12574,6 +12671,8 @@ impl Agent {
                 // Unregister while cancellation is excluded. The unreaped child pins
                 // the group ID until this point; no later cancellation may signal it.
                 {
+                    let mut calls = self.shared.active_calls.lock().unwrap();
+                    calls.remove(&call_id);
                     let mut active = self.shared.proc_pid.lock().unwrap();
                     if *active == Some(pid) {
                         *active = None;
@@ -12615,7 +12714,10 @@ impl Agent {
                     let now = Instant::now();
                     if now >= deadline && !killed {
                         #[cfg(target_os = "linux")]
-                        if !cancel_killed && !self.shared.is_cancelled() {
+                        if !cancel_killed
+                            && !self.shared.is_cancelled()
+                            && !call_token.is_cancelled()
+                        {
                             if let Some(call) = health_call.take() {
                                 call.on_timeout();
                             }
@@ -12647,7 +12749,7 @@ impl Agent {
                         #[cfg(not(target_os = "linux"))]
                         kill_group(pid);
                     }
-                    if self.shared.is_cancelled() && !cancel_killed {
+                    if (self.shared.is_cancelled() || call_token.is_cancelled()) && !cancel_killed {
                         if refresh.take().is_some() {
                             self.last_wire = None;
                         }
@@ -12731,6 +12833,10 @@ impl Agent {
         // file actually passed to the child; do not infer source stability.
         let archive_identity = file.metadata().ok();
         drop(file);
+        self.shared.finish_call(&call_id);
+        if call_token.is_cancelled() && !self.shared.is_cancelled() {
+            return Err(AgentError::CallCancelled);
+        }
         self.check_cancel()?; // cancel() killed it: the turn ends, output is not shown
         self.shared.set_tool_state(if killed {
             ToolState::TimedOut
@@ -12922,6 +13028,15 @@ impl Agent {
     /// session cancels the children (they share its cancellation token); one child's
     /// failure is reported in its slot and does not stop the others.
     pub async fn tool_spawn_subagent(&mut self, args: &Map<String, Value>) -> AgentResult<String> {
+        self.tool_spawn_subagent_call(args, self.shared.token())
+            .await
+    }
+
+    async fn tool_spawn_subagent_call(
+        &mut self,
+        args: &Map<String, Value>,
+        call_token: CancellationToken,
+    ) -> AgentResult<String> {
         if self.subagent_depth > 0 {
             self.shared.set_tool_state(ToolState::Failed);
             return Ok(
@@ -12980,16 +13095,40 @@ impl Agent {
             ));
             dirs.push(dir.to_string_lossy().into_owned());
             let child = self.child_agent(&dir, model.as_deref());
+            let call_id = self
+                .shared
+                .tool_trace()
+                .map(|trace| trace.call_id)
+                .unwrap_or_default();
+            let job_id = format!("{call_id}:{index}");
+            let token = self.shared.register_child_call(&job_id, &call_token);
+            self.observe(
+                "job_start",
+                json!({"job_id":job_id,"kind":"subtask",
+                "label":format!("Subtask {}", index + 1),"state":"queued",
+                "started_at":now_ms() as f64 / 1000.0,"stop_capability":true}),
+            );
+            let shared = Arc::clone(&self.shared);
             let slots = slots.clone();
-            let token = self.shared.token();
             let (tx, rx) = tokio::sync::oneshot::channel();
             receivers.push(rx);
             std::thread::spawn(move || {
                 let outcome = (|| -> Result<(String, bool), AgentError> {
                     let mut child = child?;
+                    *child.shared.cancel.lock().unwrap() = token.clone();
                     if !slots.acquire(&token) {
-                        return Err(AgentError::Cancelled);
+                        return Err(if shared.is_cancelled() {
+                            AgentError::Cancelled
+                        } else {
+                            AgentError::CallCancelled
+                        });
                     }
+                    shared.observe(
+                        "job_start",
+                        &json!({"job_id":job_id,"kind":"subtask",
+                        "label":format!("Subtask {}", index + 1),"state":"running",
+                        "stop_capability":true}),
+                    );
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -13009,10 +13148,29 @@ impl Agent {
                                 success,
                             ))
                         }
+                        Err(AgentError::Cancelled)
+                            if !shared.is_cancelled() && token.is_cancelled() =>
+                        {
+                            Err(AgentError::CallCancelled)
+                        }
                         Err(AgentError::Cancelled) => Err(AgentError::Cancelled),
                         Err(e) => Ok((format!("[subagent failed] {e}"), false)),
                     }
                 })();
+                let terminal = match &outcome {
+                    Ok((_, true)) => "completed",
+                    Ok((_, false)) => "failed",
+                    Err(AgentError::Cancelled | AgentError::CallCancelled) => "cancelled",
+                    Err(_) => "failed",
+                };
+                // Publish terminal state while ownership is still registered so a concurrent
+                // stop can observe the terminal transition rather than infer process death.
+                shared.observe(
+                    "job_end",
+                    &json!({"job_id":job_id,"state":terminal,
+                    "ended_at":now_ms() as f64 / 1000.0,"stop_capability":false}),
+                );
+                shared.finish_call(&job_id);
                 let _ = tx.send(outcome);
             });
         }
@@ -13023,6 +13181,10 @@ impl Agent {
                 Ok(Ok((text, success))) => {
                     all_succeeded &= success;
                     results.push(text);
+                }
+                Ok(Err(AgentError::CallCancelled)) => {
+                    all_succeeded = false;
+                    results.push("[subagent cancelled]".to_string());
                 }
                 Ok(Err(AgentError::Cancelled)) => return Err(AgentError::Cancelled),
                 Ok(Err(e)) => {
@@ -13881,6 +14043,7 @@ impl Agent {
                 let k = index + 1;
                 self.check_cancel()?;
                 let trace = self.shared.begin_tool_trace();
+                let call_token = self.shared.register_call(&trace.call_id);
                 let name = call.get("name").and_then(Value::as_str).map(str::to_string);
                 let (mut args, mut result) = match call.get("arguments") {
                     Some(Value::String(s)) if !s.is_empty() => {
@@ -13979,17 +14142,26 @@ impl Agent {
                                         &args_obj,
                                         k,
                                         alias_observation.take().expect("bash observation exists"),
+                                        call_token.clone(),
                                     )
                                     .await
                                 }
                                 "read_output_snapshot" => self.tool_read_output_snapshot(&args_obj),
-                                _ => self.tool_spawn_subagent(&args_obj).await,
+                                _ => {
+                                    self.tool_spawn_subagent_call(&args_obj, call_token.clone())
+                                        .await
+                                }
                             };
                             match outcome {
                                 Ok(result) => {
                                     result_produced = true;
                                     tool_state = self.shared.tool_state();
                                     result
+                                }
+                                Err(AgentError::CallCancelled) => {
+                                    result_produced = true;
+                                    tool_state = ToolState::Cancelled;
+                                    "[cancelled]".to_string()
                                 }
                                 Err(AgentError::Cancelled) => {
                                     self.finish_tool_boundary(
@@ -13998,6 +14170,7 @@ impl Agent {
                                         None,
                                         ToolState::Cancelled,
                                     );
+                                    self.shared.finish_call(&trace.call_id);
                                     return Err(AgentError::Cancelled);
                                 }
                                 Err(e) => {
@@ -14029,6 +14202,7 @@ impl Agent {
                 }
                 self.items.push(item);
                 self.finish_tool_boundary(name.as_deref(), &args, Some(&result), tool_state);
+                self.shared.finish_call(&trace.call_id);
             }
             // The next disposable Copilot session imports the new tool output
             // too. Keep this estimate out of billing (upstream 25f2c75).
@@ -14623,6 +14797,47 @@ impl Drop for SessionLock {
 }
 
 #[cfg(test)]
+mod call_cancellation_tests {
+    use super::*;
+
+    #[test]
+    fn cancelling_one_registered_call_does_not_cancel_its_sibling_or_turn() {
+        let shared = Shared::new();
+        let first = shared.register_call("first");
+        let second = shared.register_call("second");
+        assert!(shared.cancel_call("first"));
+        assert!(first.is_cancelled());
+        assert!(!second.is_cancelled());
+        assert!(!shared.is_cancelled());
+        assert!(!shared.cancel_call("unknown"));
+    }
+
+    #[test]
+    fn turn_cancellation_propagates_to_every_registered_call() {
+        let shared = Shared::new();
+        let first = shared.register_call("first");
+        let second = shared.register_call("second");
+        shared.cancel();
+        assert!(first.is_cancelled());
+        assert!(second.is_cancelled());
+        assert!(shared.is_cancelled());
+    }
+
+    #[test]
+    fn child_call_cancellation_is_independent_and_parent_propagates() {
+        let shared = Shared::new();
+        let parent = shared.register_call("parent");
+        let child = shared.register_child_call("parent:0", &parent);
+        assert!(shared.cancel_call("parent:0"));
+        assert!(child.is_cancelled());
+        assert!(!parent.is_cancelled());
+        let sibling = shared.register_child_call("parent:1", &parent);
+        parent.cancel();
+        assert!(sibling.is_cancelled());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn credential_probe_constructor_has_no_read_observation_stream() {
@@ -15204,8 +15419,11 @@ mod tests {
             .map(PathBuf::from)
             .or_else(|| {
                 current.ancestors().find_map(|path| {
-                    (path.file_name().and_then(|name| name.to_str()) == Some("debug"))
-                        .then(|| path.join("freehand-gap-report"))
+                    matches!(
+                        path.file_name().and_then(|name| name.to_str()),
+                        Some("debug" | "release")
+                    )
+                    .then(|| path.join("freehand-gap-report"))
                 })
             })
             .expect("locate freehand-gap-report");
@@ -17218,6 +17436,77 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelling_registered_bash_call_kills_only_its_process_group() {
+        let (h, work) = session("per-call-cancel", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let trace = agent.shared.begin_tool_trace();
+        let call_id = trace.call_id.clone();
+        let call_token = agent.shared.register_call(&call_id);
+        let turn_token = agent.shared.token();
+        let sibling = agent.shared.register_call("sibling-call");
+        let shared = Arc::clone(&agent.shared);
+        let command = r#"echo $$ > leader.pid
+sleep 30 &
+echo $! > child.pid
+wait"#;
+        let args = obj(json!({"command": command, "timeout_s": 30, "description": "wait"}));
+        let observation = BashAliasObservation::capture_map(&agent, Some("bash"), &args);
+        let work_for_cancel = work.clone();
+        let cancel = tokio::spawn(async move {
+            for _ in 0..100_000 {
+                let leader = std::fs::read_to_string(work_for_cancel.join("leader.pid"))
+                    .ok()
+                    .and_then(|value| value.trim().parse::<i32>().ok());
+                let child = std::fs::read_to_string(work_for_cancel.join("child.pid"))
+                    .ok()
+                    .and_then(|value| value.trim().parse::<i32>().ok());
+                if let (Some(leader), Some(child)) = (leader, child) {
+                    assert!(shared.cancel_call(&call_id));
+                    return (leader, child);
+                }
+                tokio::task::yield_now().await;
+            }
+            panic!("bash did not publish process ids before cancellation");
+        });
+        let result = agent
+            .tool_bash_observed(&args, 1, observation, call_token)
+            .await;
+        let (leader, child) = cancel.await.unwrap();
+        assert!(matches!(result, Err(AgentError::CallCancelled)));
+        assert!(
+            !turn_token.is_cancelled(),
+            "single-call cancellation cancelled the turn"
+        );
+        assert!(
+            !sibling.is_cancelled(),
+            "single-call cancellation cancelled a sibling"
+        );
+        for _ in 0..100_000 {
+            if !test_process_is_running(leader) && !test_process_is_running(child) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !test_process_is_running(leader),
+            "bash leader {leader} survived call cancellation"
+        );
+        assert!(
+            !test_process_is_running(child),
+            "background member {child} survived call cancellation"
+        );
+        assert!(agent.shared.proc_pid.lock().unwrap().is_none());
+        assert!(
+            !agent.shared.cancel_call(&trace.call_id),
+            "finished call stayed registered"
+        );
+        agent.shared.finish_call("sibling-call");
+        let _ = std::fs::remove_dir_all(h.parent().unwrap());
+    }
+
     #[tokio::test]
     async fn bash_timeout_kills_the_process_group() {
         let (h, work) = session("timeout", json!({}));
@@ -19027,7 +19316,7 @@ wait"#;
         let observation = BashAliasObservation::capture(&agent, Some("bash"), &original);
         let actual = obj(json!({"command": "exit 1", "timeout_s": "5"}));
         let output = agent
-            .tool_bash_observed(&actual, 1, observation)
+            .tool_bash_observed(&actual, 1, observation, agent.shared.token())
             .await
             .unwrap();
         assert!(output.contains("[exit 1"), "{output}");

@@ -1569,6 +1569,7 @@ function setWorking(on) {
 
 function tick() {
   drawStatusSummary();
+  if (jobsById.size) renderJobs();
   const titles = log.querySelectorAll(".turn.live > summary > .shimmer");
   const title = titles[titles.length - 1];
   if (title && title.dataset.label !== liveLabel()) {
@@ -2172,10 +2173,62 @@ const FOLDS_LIVE = new Set(["model_call", "tool_start", "tool_end", "context_edi
 const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "assistant", "context_edit", "turn_end", "interrupt",
   "retry_end", "transport_fallback"]);
 
+let jobsRevision = -1;
+let jobsById = new Map();
+function resetJobs() { jobsRevision = -1; jobsById = new Map(); renderJobs(); }
+function applyJobsSnapshot(state) {
+  const projection = state?.jobs;
+  const accepted = FreehandBackgroundJobs.snapshot(projection);
+  if (!accepted || accepted.revision < jobsRevision) return;
+  jobsRevision = accepted.revision; jobsById = accepted.items; renderJobs();
+}
+function applyJobsDelta(event) {
+  if (event.session && event.session !== view.session) return;
+  if (!Number.isSafeInteger(event.revision) || event.revision <= jobsRevision) return;
+  if (jobsRevision >= 0 && event.revision !== jobsRevision + 1) {
+    api(at("state")).then((reply) => { if (reply.state?.id === view.session) applyJobsSnapshot(reply.state); }).catch(() => {});
+    return;
+  }
+  const accepted = FreehandBackgroundJobs.delta({ revision: jobsRevision, items: jobsById }, event);
+  if (!accepted) return;
+  jobsRevision = accepted.revision; jobsById = accepted.items; renderJobs();
+}
+function renderJobs() {
+  const section = $("background-jobs"), list = $("background-jobs-list");
+  if (!section || !list) return;
+  section.hidden = jobsById.size === 0;
+  const active = document.activeElement;
+  const focusedId = active?.dataset?.jobId;
+  const focused = active?.classList?.contains("background-job-stop");
+  list.replaceChildren();
+  for (const job of jobsById.values()) {
+    const row = el("li", "background-job");
+    const label = el("span", "background-job-label"); label.textContent = job.label;
+    const state = el("span", "background-job-state");
+    state.textContent = ({ queued:"Queued", running:"Running", stopping:"Stopping", completed:"Completed",
+      failed:"Failed", cancelled:"Cancelled", unknown:"Unknown" })[job.state] || "Unknown";
+    const time = el("span", "background-job-time");
+    const started = Number(job.started_at);
+    time.textContent = Number.isFinite(started) ? duration(Math.max(0, (Date.now() / 1000 - started))) : "—";
+    row.append(label, state, time);
+    if (job.stop_capability === true && ["queued", "running", "stopping"].includes(job.state)) {
+      const stop = el("button", "background-job-stop", "Stop job"); stop.type = "button";
+      stop.setAttribute("aria-label", `Stop job: ${job.label}`); stop.dataset.jobId = job.job_id;
+      stop.disabled = job.state === "stopping";
+      stop.addEventListener("click", () => api(at(`jobs/${encodeURIComponent(job.job_id)}/stop`), {})
+        .then((reply) => applyJobsSnapshot(reply.state)).catch((error) => notice(error.message)));
+      row.append(stop);
+    }
+    list.append(row);
+  }
+  if (focused && focusedId) list.querySelector(`[data-job-id="${CSS.escape(focusedId)}"]`)?.focus({ preventScroll: true });
+}
+
 function show(ev) {
   if (Number.isSafeInteger(ev.seq)) {
     view.lastSeq = view.lastSeq === null ? ev.seq : Math.max(view.lastSeq, ev.seq);
   }
+  if (ev.type === "jobs_updated") { applyJobsDelta(ev); return; }
   if (!view.replaying && ev.type === "tool_output" && Number.isSafeInteger(ev.seq)) {
     view.traceOutputSeqs ||= new Set();
     if (view.traceOutputSeqs.has(ev.seq)) return;
@@ -3397,7 +3450,7 @@ function drawSendButton() {
     : busy ? "Steer (Enter)"
       : view.state && view.state.elsewhere ? "The model works on this session elsewhere; send once it is done"
         : "Send (Enter)";
-  send.setAttribute("aria-label", stop ? (stopping ? "Stopping…" : "Stop") : "Send");
+  send.setAttribute("aria-label", stop ? (stopping ? "Stopping…" : "Stop the entire session") : "Send");
 }
 function drawStopping() {
   // State refreshes must use the same label path as tool events, not overwrite a model-provided description.
@@ -3412,6 +3465,7 @@ function setStopping(on) {
 }
 function setState(state) {
   view.state = state;
+  applyJobsSnapshot(state);
   if (syncModels() && state) prefetchModels();
   syncWaiting(state);
   queueMicrotask(() => dispatchEvent(new Event("freehand-state")));   // workspace tools follow the current session
@@ -4453,6 +4507,7 @@ function pickProject(anchor) {
 
 // ---- sessions -----------------------------------------------------------------------------------------------------
 function stopListening() {
+  resetJobs();
   lifecycle.invalidate();                            // even two loads of the same session can finish out of order
   view.lastSeq = null;                               // the next stream's hello says where it stands
   clearTimeout(view.assetTimer);

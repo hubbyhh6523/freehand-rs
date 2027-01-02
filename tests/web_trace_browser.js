@@ -16,6 +16,8 @@ const i18n = fs.readFileSync(path.join(root, "src/web/i18n.js"), "utf8");
 const indexHtml = fs.readFileSync(path.join(root, "src/web/index.html"), "utf8");
 const traceView = fs.readFileSync(path.join(root, "src/web/trace-view.js"), "utf8");
 const sessionLifecycle = fs.readFileSync(path.join(root, "src/web/session-lifecycle.js"), "utf8");
+const sessionEventGate = fs.readFileSync(path.join(root, "src/web/session-event-gate.js"), "utf8");
+const backgroundJobs = fs.readFileSync(path.join(root, "src/web/background-jobs.js"), "utf8");
 const traceDisclosure = fs.readFileSync(path.join(root, "src/web/trace-disclosure.js"), "utf8");
 const sessionStatusView = fs.readFileSync(path.join(root, "src/web/session-status-view.js"), "utf8");
 function extract(name) {
@@ -25,7 +27,7 @@ function extract(name) {
   if (!match) throw new Error(`Missing function ${name} in src/web/app.js`);
   return match[0];
 }
-const names = ["planCounts", "normalizePlan", "canonicalPlan", "samePlan", "planProgress", "planCardNode", "renderPlanCard", "requestPlanSnapshot", "resetPlanState", "applyPlanSnapshot", "stopListening", "openSession", "add", "closeBlocks", "group", "traceId", "traceTime", "traceMetadata", "traceThought", "traceJudge", "bindTurnIdentity", "flushPendingJudges", "traceEndThought", "traceTool", "traceUpdate",
+const names = ["planCounts", "normalizePlan", "canonicalPlan", "samePlan", "planProgress", "planCardNode", "renderPlanCard", "requestPlanSnapshot", "resetPlanState", "applyPlanSnapshot", "resetJobs", "applyJobsSnapshot", "applyJobsDelta", "renderJobs", "stopListening", "openSession", "add", "closeBlocks", "group", "traceId", "traceTime", "traceMetadata", "traceThought", "traceJudge", "bindTurnIdentity", "flushPendingJudges", "traceEndThought", "traceTool", "traceUpdate",
   "closeMenus", "sameMenu", "toggleMenuClosed", "leaveMenu", "watchMenu", "growFrom", "popMenu", "sessionMenu", "endGroup", "step", "toolDescription", "addTool", "endTool", "activeTool", "rollbackCall", "show", "showEvent", "replay", "olderFragment", "drawHistory", "drawOpening", "streamBootChanged", "drawUsage", "drawSessionElapsed", "drawStatusSummary", "applyTheme", "showMatch"];
 const planConstants = source.match(/^const PLAN_STATUSES = .*;$/m)[0] + "\n" + source.match(/^const PLAN_ID = .*;$/m)[0];
 const app = planConstants + "\n" + names.map(extract).join("\n\n");
@@ -88,6 +90,7 @@ const backlog = { at: -1 };
 const setWorking = () => {}, findAgain = () => {}, welcome = () => el("div", "welcome");
 function reset() {
   lifecycle.invalidate(); lifecycle.disconnect();
+  resetJobs();
   apiHandler = null; announcements.length = diagnostics.length = EventSource.instances.length = 0;
   document.querySelectorAll(".pop").forEach(p => { p._cleanup?.(); p.remove(); });
   log.replaceChildren();
@@ -1302,7 +1305,88 @@ function planFixture(revision = 1, title = 'Current plan', boot = 'boot') {
 function openingFixture(revision = 1, title, boot = 'boot') {
   return { ...planFixture(revision, title, boot), history:[], state:{cwd:'project'}, seq:1, asset_ticket:'fixture-ticket' };
 }
+function jobFixture(id, revision, state = 'running', stopCapability = true, session = 'session-a') {
+  return {job_id:id, session_id:session, kind:'subtask', label:'Job '+id, state,
+    started_at:Math.floor(Date.now()/1000)-5, stop_capability:stopCapability, revision};
+}
+function jobsState(session, revision, items) { return {id:session, cwd:'project', jobs:{revision, items}}; }
 async function flushFixture() { await new Promise(resolve => setTimeout(resolve, 0)); }
+
+test('background jobs clear on disconnect and session switch', () => {
+  view.session = 'session-a';
+  applyJobsSnapshot(jobsState('session-a', 1, [jobFixture('a', 1)]));
+  eq(jobsRevision, 1, 'job revision loaded');
+  count($('background-jobs-list'), '.background-job', 1);
+  check(!$('background-jobs').hidden, 'jobs shown before disconnect');
+  stopListening();
+  eq(jobsRevision, -1, 'disconnect resets jobs revision');
+  count($('background-jobs-list'), '.background-job', 0);
+  check($('background-jobs').hidden, 'disconnect hides jobs');
+  view.session = 'session-a';
+  applyJobsSnapshot(jobsState('session-a', 2, [jobFixture('b', 2)]));
+  count($('background-jobs-list'), '.background-job', 1);
+  stopListening();
+  view.session = 'session-b';
+  eq(jobsRevision, -1, 'session switch starts without old jobs revision');
+  count($('background-jobs-list'), '.background-job', 0);
+  check($('background-jobs').hidden, 'session switch does not retain old jobs');
+});
+
+test('background jobs revision gap fetches authoritative state snapshot', async () => {
+  view.session = 'session-a';
+  applyJobsSnapshot(jobsState('session-a', 4, [jobFixture('a', 4)]));
+  const requested = [];
+  apiHandler = url => {
+    requested.push(url);
+    return Promise.resolve({state:jobsState('session-a', 8, [jobFixture('fresh', 8)])});
+  };
+  applyJobsDelta({type:'jobs_updated', session:'session-a', revision:6, upsert:[jobFixture('skipped', 6)], remove:[]});
+  await flushFixture();
+  eq(requested.length, 1, 'gap requests exactly one state snapshot');
+  eq(requested[0], '/api/sessions/session-a/state', 'gap requests current session state');
+  eq(jobsRevision, 8, 'authoritative snapshot revision replaces stale projection');
+  count($('background-jobs-list'), '.background-job', 1);
+  eq($('background-jobs-list').querySelector('.background-job-label').textContent, 'Job fresh', 'snapshot replaces jobs after gap');
+  check(!$('background-jobs-list').textContent.includes('skipped'), 'skipped delta never renders');
+});
+
+test('old-session jobs events are ignored', () => {
+  view.session = 'session-b';
+  applyJobsSnapshot(jobsState('session-b', 3, [jobFixture('current', 3, 'running', true, 'session-b')]));
+  show({type:'jobs_updated', session:'session-a', revision:4,
+    upsert:[jobFixture('old', 4, 'running', true, 'session-a')], remove:[]});
+  eq(jobsRevision, 3, 'old session event cannot advance revision');
+  count($('background-jobs-list'), '.background-job', 1);
+  eq($('background-jobs-list').querySelector('.background-job-label').textContent, 'Job current', 'old session event cannot replace current rows');
+});
+
+test('background job stop control follows server snapshot state exactly', () => {
+  view.session = 'session-a';
+  applyJobsSnapshot(jobsState('session-a', 1, [jobFixture('unknown', 1, 'unknown', true)]));
+  let row = $('background-jobs-list').querySelector('.background-job');
+  eq(row.querySelector('.background-job-state').textContent, 'Unknown', 'restart unknown state shown');
+  count(row, '.background-job-stop', 0);
+
+  applyJobsSnapshot(jobsState('session-a', 2, [jobFixture('running', 2, 'running', true)]));
+  row = $('background-jobs-list').querySelector('.background-job');
+  const runningStop = row.querySelector('.background-job-stop');
+  check(runningStop, 'running job shows stop');
+  eq(runningStop.disabled, false, 'running stop enabled');
+  eq(runningStop.getAttribute('aria-label'), 'Stop job: Job running', 'running stop has exact accessible label');
+
+  applyJobsSnapshot(jobsState('session-a', 3, [jobFixture('stopping', 3, 'stopping', true)]));
+  row = $('background-jobs-list').querySelector('.background-job');
+  const stoppingStop = row.querySelector('.background-job-stop');
+  check(stoppingStop, 'stopping job keeps stop control visible');
+  eq(stoppingStop.disabled, true, 'stopping stop disabled');
+
+  for (const [revision, state] of [[4,'completed'], [5,'failed'], [6,'cancelled']]) {
+    applyJobsSnapshot(jobsState('session-a', revision, [jobFixture(state, revision, state, true)]));
+    row = $('background-jobs-list').querySelector('.background-job');
+    eq(row.querySelector('.background-job-state').textContent, state[0].toUpperCase()+state.slice(1), state+' label');
+    count(row, '.background-job-stop', 0);
+  }
+});
 
 test('opening, hello replay, replacement, old pages and clears keep one current card', () => {
   view.session = 'session-a';
@@ -1573,7 +1657,7 @@ async function main() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "freehand-trace-browser-"));
   try {
     const fixture = path.join(dir, "trace.html");
-    const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css.replace(/<\/style/gi, "<\\/style")}</style></head><body><header id="head"><button id="menu"></button><div class="head-context"><span id="crumb"></span><div class="title-capsule"><h1 id="title" tabindex="0">Conversation</h1><span id="session-elapsed" hidden></span></div></div><div class="head-tools"><button id="more"></button></div></header><main>${densityMarkup}<div id="log"></div></main><div id="session-status" role="group" aria-label="Session status"></div><input id="input"><input id="findtext"><span id="findcount"></span><pre id="results">NOT_RUN</pre><script>${(sessionLifecycle + "\n" + traceView + "\n" + traceDisclosure + "\n" + sessionStatusView + "\n" + harness + "\n" + indexFixture + "\n" + app + "\n" + moreHandler + "\n" + i18n + "\n" + tests).replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
+    const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css.replace(/<\/style/gi, "<\\/style")}</style></head><body><header id="head"><button id="menu"></button><div class="head-context"><span id="crumb"></span><div class="title-capsule"><h1 id="title" tabindex="0">Conversation</h1><span id="session-elapsed" hidden></span></div></div><div class="head-tools"><button id="more"></button></div></header><main>${densityMarkup}<div id="log"></div></main><div id="session-status" role="group" aria-label="Session status"></div><section id="background-jobs" aria-labelledby="background-jobs-title" hidden><h2 id="background-jobs-title">Background jobs</h2><ul id="background-jobs-list"></ul></section><input id="input"><input id="findtext"><span id="findcount"></span><pre id="results">NOT_RUN</pre><script>${(sessionLifecycle + "\n" + sessionEventGate + "\n" + backgroundJobs + "\n" + traceView + "\n" + traceDisclosure + "\n" + sessionStatusView + "\n" + harness + "\n" + indexFixture + "\n" + app + "\n" + moreHandler + "\n" + i18n + "\n" + tests).replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
     // Chrome has a minimum outer window width, so use a real 320px iframe viewport.
     const escaped = html.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
     fs.writeFileSync(fixture, `<!doctype html><html><body><pre id="results">NOT_RUN</pre><iframe style="border:0;width:320px;height:800px" srcdoc="${escaped}"></iframe></body></html>`);
