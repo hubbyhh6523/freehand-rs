@@ -1483,6 +1483,7 @@ function retryState(ev) {
     until: ev.retry_at ? ev.retry_at * 1000 : Date.now() + (ev.wait_s || 0) * 1000 };
   ensureLive();
   drawRetry();
+  drawStatusSummary();
 }
 
 function transportNotice(ev) {
@@ -1567,6 +1568,8 @@ function setWorking(on) {
 }
 
 function tick() {
+  drawStatusSummary();
+  if (jobsById.size) renderJobs();
   const titles = log.querySelectorAll(".turn.live > summary > .shimmer");
   const title = titles[titles.length - 1];
   if (title && title.dataset.label !== liveLabel()) {
@@ -2109,6 +2112,70 @@ function contextLine(what, note, cls = "") {
   return line;
 }
 
+function drawStatusSummary() {
+  const host = $("session-status");
+  if (!host) return;
+  if (!view.state) { host.replaceChildren(); delete host.dataset.signature; return; }
+  const status = FreehandSessionStatusView.sessionStatus(view.state, view.retry);
+  const tools = view.reconnecting ? [] : FreehandSessionStatusView.activeTools(view.traceActiveTools);
+  const usage = FreehandSessionStatusView.contextUsage(view.state);
+  const signature = JSON.stringify([status, view.reconnecting, tools.map(tool => [tool.callId, tool.name, tool.startedAtMs]), usage]);
+  if (host.dataset.signature !== signature) {
+    host.dataset.signature = signature;
+    host.replaceChildren();
+    const label = status.kind === "busy" ? "Working"
+      : status.kind === "elsewhere" ? "Working elsewhere"
+        : status.kind === "stopping" ? "Stopping"
+          : status.kind === "retry" ? "Retrying"
+            : status.kind === "idle" ? "Idle" : "Status unknown";
+    host.append(el("span", `session-status-label ${status.kind}`, label));
+    if (status.queued) host.append(el("span", "session-queued", `${status.queued} messages queued`));
+    for (const tool of tools) {
+      const row = el("span", "active-tool", tool.name === "bash" ? "Active command" : "Active subagent call");
+      const time = el("span", "active-tool-time");
+      row.append(time);
+      host.append(row);
+      tool.statusRow = time;
+    }
+    if (usage) {
+      const context = el("button", `context-usage${usage.stale ? " stale" : ""}`);
+      context.type = "button";
+      const source = usage.source === "provider_context" ? "provider context"
+        : usage.source === "provider_report" ? "provider report"
+          : usage.source === "compaction_estimate" ? "compaction estimate"
+            : usage.source === "legacy_meta" ? "legacy estimate" : "unknown source";
+      const sampled = usage.sampledAt === null ? "sample time unknown" : `sampled ${clockTime(usage.sampledAt)}`;
+      const freshness = usage.stale ? "stale" : "recent";
+      context.title = `Most recently known context sample · ${source} · ${sampled} · ${freshness}. Open the context drawer for an approximate item breakdown.`;
+      context.setAttribute("aria-label", context.title);
+      const ratio = usage.window === null ? `~${tokens(usage.tokens)} / window unknown`
+        : `~${tokens(usage.tokens)} / ${tokens(usage.window)} (~${usage.percent}%)${usage.over ? " · over window" : ""}`;
+      const label = el("span", "context-usage-label", `Recent context ${ratio} · ${source} · ${sampled}${usage.stale ? " · stale" : ""}`);
+      context.append(label);
+      if (usage.percent !== null) {
+        const meter = el("span", "context-meter");
+        meter.setAttribute("role", "meter");
+        meter.setAttribute("aria-valuemin", "0");
+        meter.setAttribute("aria-valuemax", "100");
+        meter.setAttribute("aria-valuenow", String(Math.min(100, usage.percent)));
+        meter.setAttribute("aria-valuetext", label.textContent);
+        meter.append(el("span", "context-meter-fill"));
+        meter.firstChild.style.width = `${Math.min(100, usage.percent)}%`;
+        context.append(meter);
+      }
+      context.addEventListener("click", () => showContext());
+      host.append(context);
+    } else if (view.state) {
+      host.append(el("span", "context-usage unknown", "Recent context unknown · source unknown"));
+    }
+  }
+  for (const tool of tools) {
+    if (!tool.statusRow?.isConnected) continue;
+    const ms = FreehandSessionStatusView.elapsed(tool.startedAtMs, Date.now());
+    tool.statusRow.textContent = ms === null ? "Duration unknown" : duration(ms / 1000);
+  }
+}
+
 // Whether the model works on this session: here, or in another Freehand process (the terminal, another window).
 const atWork = (state) => Boolean(state && (state.busy || state.elsewhere));
 
@@ -2117,10 +2184,62 @@ const FOLDS_LIVE = new Set(["model_call", "tool_start", "tool_end", "context_edi
 const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "assistant", "context_edit", "turn_end", "interrupt",
   "retry_end", "transport_fallback"]);
 
+let jobsRevision = -1;
+let jobsById = new Map();
+function resetJobs() { jobsRevision = -1; jobsById = new Map(); renderJobs(); }
+function applyJobsSnapshot(state) {
+  const projection = state?.jobs;
+  const accepted = FreehandBackgroundJobs.snapshot(projection);
+  if (!accepted || accepted.revision < jobsRevision) return;
+  jobsRevision = accepted.revision; jobsById = accepted.items; renderJobs();
+}
+function applyJobsDelta(event) {
+  if (event.session && event.session !== view.session) return;
+  if (!Number.isSafeInteger(event.revision) || event.revision <= jobsRevision) return;
+  if (jobsRevision >= 0 && event.revision !== jobsRevision + 1) {
+    api(at("state")).then((reply) => { if (reply.state?.id === view.session) applyJobsSnapshot(reply.state); }).catch(() => {});
+    return;
+  }
+  const accepted = FreehandBackgroundJobs.delta({ revision: jobsRevision, items: jobsById }, event);
+  if (!accepted) return;
+  jobsRevision = accepted.revision; jobsById = accepted.items; renderJobs();
+}
+function renderJobs() {
+  const section = $("background-jobs"), list = $("background-jobs-list");
+  if (!section || !list) return;
+  section.hidden = jobsById.size === 0;
+  const active = document.activeElement;
+  const focusedId = active?.dataset?.jobId;
+  const focused = active?.classList?.contains("background-job-stop");
+  list.replaceChildren();
+  for (const job of jobsById.values()) {
+    const row = el("li", "background-job");
+    const label = el("span", "background-job-label"); label.textContent = job.label;
+    const state = el("span", "background-job-state");
+    state.textContent = ({ queued:"Queued", running:"Running", stopping:"Stopping", completed:"Completed",
+      failed:"Failed", cancelled:"Cancelled", unknown:"Unknown" })[job.state] || "Unknown";
+    const time = el("span", "background-job-time");
+    const started = Number(job.started_at);
+    time.textContent = Number.isFinite(started) ? duration(Math.max(0, (Date.now() / 1000 - started))) : "—";
+    row.append(label, state, time);
+    if (job.stop_capability === true && ["queued", "running", "stopping"].includes(job.state)) {
+      const stop = el("button", "background-job-stop", "Stop job"); stop.type = "button";
+      stop.setAttribute("aria-label", `Stop job: ${job.label}`); stop.dataset.jobId = job.job_id;
+      stop.disabled = job.state === "stopping";
+      stop.addEventListener("click", () => api(at(`jobs/${encodeURIComponent(job.job_id)}/stop`), {})
+        .then((reply) => applyJobsSnapshot(reply.state)).catch((error) => notice(error.message)));
+      row.append(stop);
+    }
+    list.append(row);
+  }
+  if (focused && focusedId) list.querySelector(`[data-job-id="${CSS.escape(focusedId)}"]`)?.focus({ preventScroll: true });
+}
+
 function show(ev) {
   if (Number.isSafeInteger(ev.seq)) {
     view.lastSeq = view.lastSeq === null ? ev.seq : Math.max(view.lastSeq, ev.seq);
   }
+  if (ev.type === "jobs_updated") { applyJobsDelta(ev); return; }
   if (!view.replaying && ev.type === "tool_output" && Number.isSafeInteger(ev.seq)) {
     view.traceOutputSeqs ||= new Set();
     if (view.traceOutputSeqs.has(ev.seq)) return;
@@ -2143,11 +2262,17 @@ function show(ev) {
     view.unseenContent = true;
     syncLatest();
   }
-  if (view.retry && CALL_THROUGH.has(ev.type)) { view.retry = null; drawRetry(); }
+  if (view.retry && CALL_THROUGH.has(ev.type)) { view.retry = null; drawRetry(); drawStatusSummary(); }
   showEvent(ev);
   if (ev.turn_summary) {
     if (ev.type === "assistant") { closeBlocks(); endGroup(); }
     drawUsage(ev.turn_summary);
+    const snapshot = ev.context_snapshot || ev.turn_summary.context_snapshot;
+    if (!view.replaying && view.state) {
+      const current = view.state.context_snapshot;
+      const selected = FreehandSessionStatusView.newerContextSnapshot(current, snapshot);
+      if (selected && selected !== current) setState({ ...view.state, context_snapshot: selected });
+    }
   }
   const busy = atWork(view.state);
   if ((ev.type === "user" || ev.type === "model_call") && (busy || ev.type === "model_call")) ensureLive();
@@ -2384,13 +2509,16 @@ function showEvent(ev) {
       if (tool && !tool.box.parentNode) { view.traceToolIds.delete(id); tool = null; }
       if (!tool) {
         tool = addTool(ev.name, ev.args || {});
-        if (id) view.traceToolIds.set(id, tool);
+        if (id) { tool.callId = id; view.traceToolIds.set(id, tool); }
         traceTool(tool);
       }
       traceMetadata(tool.box, ev);
+      if (id) tool.callId = id;
+      tool.startedAtMs = traceTime(ev.started_at_ms);
       const ms = traceTime(ev.duration_ms);
       if (ms !== null && !tool.finished) { tool.durationMs = ms; tool.status.textContent = `running · ${duration(ms / 1000)}`; }
       if (!tool.finished) activeTool(tool, true);
+      drawStatusSummary();
       view.workDescription = toolDescription(ev.args) || view.workDescription;
       working(toolDescription(ev.args) || "working");
       if (/transcript\.json/.test(tool.command)) {
@@ -2417,6 +2545,7 @@ function showEvent(ev) {
       if (tool && !tool.finished) {
         endTool(tool, ev);
         if (ev.tool_state == null ? ev.done !== false : !["running", "unknown"].includes(ev.tool_state)) { tool.finished = true; activeTool(tool, false); }
+        drawStatusSummary();
       }
       working("thinking");
       if (!view.replaying) refreshChangedSoon();
@@ -2437,9 +2566,11 @@ function showEvent(ev) {
       if (tool && !tool.box.parentNode) { view.traceToolIds.delete(id); tool = null; }
       if (!tool) {
         tool = addTool(ev.name, ev.args || {});
-        if (id) view.traceToolIds.set(id, tool);
+        if (id) { tool.callId = id; view.traceToolIds.set(id, tool); }
         traceTool(tool);
       }
+      if (id) tool.callId = id;
+      if (traceTime(ev.started_at_ms) !== null) tool.startedAtMs = traceTime(ev.started_at_ms);
       if (!tool.finished) {
         endTool(tool, ev);
         tool.finished = ev.tool_state == null ? ev.done !== false : !["running", "unknown"].includes(ev.tool_state);
@@ -2536,7 +2667,10 @@ function showEvent(ev) {
       break;
     case "turn_end": {
       view.traceThoughtPrefixes?.clear();
-      if (ev.state && !view.replaying) setState(ev.state);
+      if (ev.state && !view.replaying) {
+        const snapshot = FreehandSessionStatusView.newerContextSnapshot(view.state?.context_snapshot, ev.state.context_snapshot);
+        setState(snapshot && snapshot !== ev.state.context_snapshot ? { ...ev.state, context_snapshot: snapshot } : ev.state);
+      }
       if (["error", "stopped_usage_limit", "stopped_refusal", "context_full"].includes(ev.status)) rollbackCall();
       view.callNodes = new Set();
       const cut = ev.status === "interrupted" && view.text && !view.replaying ? view.text.node : null;
@@ -3336,7 +3470,7 @@ function drawSendButton() {
     : busy ? "Steer (Enter)"
       : view.state && view.state.elsewhere ? "The model works on this session elsewhere; send once it is done"
         : "Send (Enter)";
-  send.setAttribute("aria-label", stop ? (stopping ? "Stopping…" : "Stop") : "Send");
+  send.setAttribute("aria-label", stop ? (stopping ? "Stopping…" : "Stop the entire session") : "Send");
 }
 function drawStopping() {
   // State refreshes must use the same label path as tool events, not overwrite a model-provided description.
@@ -3351,6 +3485,7 @@ function setStopping(on) {
 }
 function setState(state) {
   view.state = state;
+  applyJobsSnapshot(state);
   if (syncModels() && state) prefetchModels();
   syncWaiting(state);
   queueMicrotask(() => dispatchEvent(new Event("freehand-state")));   // workspace tools follow the current session
@@ -3361,6 +3496,7 @@ function setState(state) {
   $("title").classList.toggle("archived", Boolean(state && state.archived));
   drawTitle();
   drawStopping();
+  drawStatusSummary();
   // how long the turn has run, from when it started (the server knows; a page opened mid-turn does not)
   if (busy && state.since) view.turnStart = state.since * 1000;
   setWorking(busy);
@@ -3768,7 +3904,19 @@ function sessionRow(s, meta) {
     name.prepend(pin);
   }
   // the dot already says a conversation is working: the row keeps its time rather than repeating it in words
-  row.append(name, el("span", "meta", s.archived ? `archived · ${meta}` : meta), more);
+  const details = [s.archived ? `archived · ${meta}` : meta];
+  if (s.handoff?.status === "recovery-required") details.push("Recovery required");
+  else if (s.elsewhere) details.push("Elsewhere");
+  else if (s.busy && s.stopping) details.push("Stopping");
+  else if (s.busy && s.retry) details.push("Retrying");
+  else if (s.busy) {
+    const quiet = FreehandSessionStatusView.quietWarning(s.activity, Date.now() / 1000);
+    if (quiet !== null) details.push(`Possibly no progress for ${quiet} seconds`);
+    else if (s.activity?.phase) details.push(s.activity.phase);
+  } else if (s.last_turn?.status) details.push(s.last_turn.status);
+  const queued = Array.isArray(s.queued_messages) ? s.queued_messages.length : 0;
+  if (queued) details.push(`${queued} messages queued`);
+  row.append(name, el("span", "meta", details.join(" · ")), more);
   const open = async () => {
     $("app").classList.remove("nav");
     drawSideButtons();
@@ -4379,6 +4527,7 @@ function pickProject(anchor) {
 
 // ---- sessions -----------------------------------------------------------------------------------------------------
 function stopListening() {
+  resetJobs();
   lifecycle.invalidate();                            // even two loads of the same session can finish out of order
   view.lastSeq = null;                               // the next stream's hello says where it stands
   clearTimeout(view.assetTimer);
@@ -4604,6 +4753,7 @@ async function openSession(id, carry = false, onOpen) {
   const lease = lifecycle.attach(load, stream);
   if (!lease) return false;
   let greeted = false, streamBoot = data.boot;
+  const eventGate = FreehandSessionEventGate.create({ session: id, boot: streamBoot, after: data.seq });
   stream.onmessage = (message) => {
     if (!current() || view.session !== id || !lifecycle.owns(load, stream)) {
       stream.close();
@@ -4616,7 +4766,10 @@ async function openSession(id, carry = false, onOpen) {
       return;
     }
     if (typeof ev.boot === "string" && ev.boot) streamBoot = ev.boot;
-    if (typeof notice === "function" && view.reconnecting) { view.reconnecting = false; notice(""); }
+    if (!eventGate.accept(ev)) return;
+    if (typeof notice === "function" && view.reconnecting && (ev.type !== "hello" || ev.snapshot)) {
+      view.reconnecting = false; drawStatusSummary(); notice("");
+    }
     if (ev.type === "hello") {
       if (ev.snapshot) drawOpening({ ...ev.snapshot, state: ev.state, boot: ev.boot });
       else if (greeted && !ev.resumed) {             // older servers cannot replace an expired snapshot in place
@@ -4631,6 +4784,7 @@ async function openSession(id, carry = false, onOpen) {
   stream.onerror = () => {
     if (greeted && current() && lifecycle.owns(load, stream) && typeof notice === "function") {
       view.reconnecting = true;
+      drawStatusSummary();
       notice("Connection interrupted — reconnecting…");
       // The browser gives up when the server refuses (it restarted with a new address) and keeps trying while it
       // is gone: either way, ask the server, and say what the person can do, or pick up again once it is back.
@@ -5221,6 +5375,7 @@ function syncWaiting(state) {
     return i < 0 ? waitingNode(entry) : previous.splice(i, 1)[0];
   });
   syncOutbox();
+  drawStatusSummary();
 }
 
 async function send(mode = "steer") {
@@ -6537,9 +6692,12 @@ const showContext = guard(async () => {
   const request = ++drawerRequest;
   const data = await api(at("context"));
   if (load !== lifecycle.revision || request !== drawerRequest) return;
-  const used = data.tokens || data.items.reduce((n, i) => n + i.tokens, 0);
-  const lede = el("p", "lede", `${plural(data.items.length, "item")}, about ${tokens(used)} tokens`
-    + (data.window ? ` of ${tokens(data.window)}. ` : ". ")
+  const snapshot = data.context_snapshot && typeof data.context_snapshot === "object" ? data.context_snapshot : null;
+  const known = Number.isSafeInteger(data.tokens) && data.tokens >= 0;
+  const used = known ? data.tokens : data.items.reduce((n, i) => n + i.tokens, 0);
+  const estimate = snapshot?.precision === "exact" ? "reported" : "about";
+  const lede = el("p", "lede", `${plural(data.items.length, "item")}, ${estimate} ${tokens(used)} tokens`
+    + (Number.isSafeInteger(data.window) && data.window > 0 ? ` of ${tokens(data.window)}. ` : "; window unknown. ")
     + "This is the transcript the model reads on every step and edits itself: when something is no longer needed, "
     + "it cuts it out. Nothing here changes it.");
   const strip = el("div", "strip");
@@ -6556,7 +6714,7 @@ const showContext = guard(async () => {
     block.dataset.kind = item.kind;
     block.style.background = KINDS[item.kind][1];
     block.style.flexGrow = String(Math.max(item.tokens, 1));
-    block.title = `${KINDS[item.kind][0]} · ${tokens(item.tokens)}`;
+    block.title = `${KINDS[item.kind][0]} · ~${tokens(item.tokens)} (estimated)`;
     strip.append(block);
   }
   for (const [kind, [label, colour]] of Object.entries(KINDS)) {
@@ -6564,7 +6722,7 @@ const showContext = guard(async () => {
     const entry = el("span");
     const dot = el("i");
     dot.style.background = colour;
-    entry.append(dot, `${label} ${tokens(sums[kind])}`);
+    entry.append(dot, `${label} ~${tokens(sums[kind])}`);
     legend.append(entry);
   }
   const table = el("table", "items");
@@ -6572,7 +6730,7 @@ const showContext = guard(async () => {
     const row = el("tr");
     const kind = el("td", "kind", KINDS[item.kind][0]);
     kind.style.color = KINDS[item.kind][1];
-    row.append(kind, el("td", "size", tokens(item.tokens)),
+    row.append(kind, el("td", "size", `~${tokens(item.tokens)}`),
                el("td", "prev", item.preview + (item.images ? `  [${plural(item.images, "image")}]` : "")));
     table.append(row);
   });

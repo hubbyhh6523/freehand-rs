@@ -215,6 +215,52 @@ fn now_s() -> f64 {
         .unwrap_or(0.0)
 }
 
+const CONTEXT_SNAPSHOT_STALE_MS: i64 = 5 * 60 * 1000;
+
+fn projected_context_snapshot(meta: &Map<String, Value>, cfg: &Map<String, Value>) -> Value {
+    let now_ms = (now_s() * 1000.0).round() as i64;
+    if let Some(snapshot) = meta.get("context_snapshot").and_then(Value::as_object) {
+        let mut out = snapshot.clone();
+        let stale = snapshot
+            .get("sampled_at")
+            .and_then(Value::as_i64)
+            .map(|sampled_at| {
+                sampled_at < 0
+                    || sampled_at > now_ms.saturating_add(CONTEXT_SNAPSHOT_STALE_MS)
+                    || now_ms.saturating_sub(sampled_at) > CONTEXT_SNAPSHOT_STALE_MS
+            })
+            .unwrap_or(true);
+        out.insert("stale".into(), json!(stale));
+        return Value::Object(out);
+    }
+
+    // Older sessions only stored a last-context counter. Treat it as an estimate,
+    // not as a provider sample; zero is ambiguous in that legacy schema and stays unknown.
+    let mut out = obj(json!({
+        "source": "legacy_meta",
+        "precision": "estimated",
+        "stale": true,
+        "window_source": "configuration",
+        "window_precision": "declared"
+    }));
+    if let Some(tokens) = meta
+        .get("last_context_tokens")
+        .and_then(Value::as_i64)
+        .filter(|v| *v > 0)
+    {
+        out.insert("tokens".into(), json!(tokens));
+    }
+    if let Some(window) = cfg
+        .get("context_window")
+        .and_then(Value::as_i64)
+        .filter(|v| *v > 0)
+    {
+        out.insert("window".into(), json!(window));
+    }
+    out.insert("sampled_at".into(), Value::Null);
+    Value::Object(out)
+}
+
 /// The session so far as the events an interface shows, from its journal. "at" is when
 /// each happened, where the journal says: how long a turn took is read from it.
 pub fn history(d: &Path) -> Vec<Map<String, Value>> {
@@ -1214,6 +1260,13 @@ struct State {
     last_snap: Option<SnapshotEvent>,
     retry: Option<Map<String, Value>>,
     doing: Option<Map<String, Value>>,
+    phase_since: Option<f64>,
+    last_progress_at: Option<f64>,
+    progress_source: Option<String>,
+    active_tools: HashMap<String, Map<String, Value>>,
+    jobs: Vec<Map<String, Value>>,
+    jobs_revision: u64,
+    last_turn_result: Option<Map<String, Value>>,
     /// Live tool output keyed by call_id, retained until tool_end so a cancelled
     /// end event can carry the output already shown to the interface.
     tool_output: HashMap<String, String>,
@@ -1243,6 +1296,205 @@ struct State {
     interrupted_event: Option<Map<String, Value>>,
     shell_proc: Option<Vec<inputs::ShellProcess>>,
     shell_cancel: Option<Arc<AtomicBool>>,
+}
+
+fn load_jobs(session_dir: &Path) -> Vec<Map<String, Value>> {
+    let path = session_dir.join(".state").join("jobs.json");
+    let Ok(text) = crate::osutil::read_text(&path) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(items) = value.get("items").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let stored_revision = value.get("revision").and_then(Value::as_u64).unwrap_or(0);
+    let mut changed = false;
+    let session_id = session_dir
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let mut recovered = items
+        .iter()
+        .filter_map(|item| item.as_object().cloned())
+        .map(|mut job| {
+            const PUBLIC_JOB_KEYS: &[&str] = &[
+                "job_id",
+                "session_id",
+                "kind",
+                "label",
+                "state",
+                "started_at",
+                "ended_at",
+                "stop_capability",
+                "revision",
+            ];
+            let before = job.len();
+            job.retain(|key, _| PUBLIC_JOB_KEYS.contains(&key.as_str()));
+            changed |= job.len() != before;
+            if !job.contains_key("session_id") {
+                job.insert("session_id".into(), json!(session_id));
+                changed = true;
+            }
+            if !job.contains_key("kind") {
+                job.insert("kind".into(), json!("controlled_command"));
+                changed = true;
+            }
+            if !job.contains_key("label") {
+                job.insert("label".into(), json!("Background job"));
+                changed = true;
+            }
+            if !job.contains_key("started_at") {
+                job.insert("started_at".into(), json!(now_s()));
+                changed = true;
+            }
+            if !job.contains_key("stop_capability") {
+                job.insert("stop_capability".into(), json!(false));
+                changed = true;
+            }
+            if matches!(
+                job.get("state").and_then(Value::as_str),
+                Some("queued" | "running" | "stopping")
+            ) {
+                job.insert("state".into(), json!("unknown"));
+                job.insert("stop_capability".into(), json!(false));
+                job.insert("ended_at".into(), json!(now_s()));
+                changed = true;
+            }
+            job
+        })
+        .collect::<Vec<_>>();
+    if changed {
+        let revision = stored_revision.saturating_add(1).max(1);
+        for job in &mut recovered {
+            job.insert("revision".into(), json!(revision));
+        }
+        save_jobs(session_dir, revision, &recovered);
+    }
+    recovered
+}
+
+fn jobs_revision(session_dir: &Path) -> u64 {
+    crate::osutil::read_text(&session_dir.join(".state").join("jobs.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("revision").and_then(Value::as_u64))
+        .unwrap_or(0)
+}
+
+fn save_jobs(session_dir: &Path, revision: u64, jobs: &[Map<String, Value>]) {
+    let _ = session::_atomic_write_json(
+        &session_dir.join(".state").join("jobs.json"),
+        &json!({"revision": revision, "items": jobs}),
+    );
+}
+
+fn command_may_detach_process(command: &str) -> bool {
+    command
+        .split(|character: char| {
+            character.is_whitespace()
+                || matches!(character, ';' | '&' | '|' | '(' | ')' | '<' | '>')
+        })
+        .any(|word| matches!(word.trim_matches(['\'', '"']), "nohup" | "setsid"))
+}
+
+fn progress_source(event: &Map<String, Value>) -> Option<&'static str> {
+    let kind = event
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match kind {
+        "model_call" => Some("model_call"),
+        "text"
+            if event
+                .get("delta")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty()) =>
+        {
+            Some("text_delta")
+        }
+        "reasoning"
+            if event
+                .get("delta")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty()) =>
+        {
+            Some("reasoning_delta")
+        }
+        "tool_start" => Some("tool_start"),
+        "tool_output"
+            if event
+                .get("delta")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty()) =>
+        {
+            Some("tool_output")
+        }
+        "tool_end" => Some("tool_end"),
+        "retry" => Some("retry"),
+        "compaction_start" | "compaction" => Some("compaction"),
+        "turn_end" => Some("turn_end"),
+        _ => None,
+    }
+}
+
+fn update_activity(state: &mut State, event: &Map<String, Value>, at: f64) {
+    let previous_phase = state
+        .doing
+        .as_ref()
+        .and_then(|doing| doing.get("kind"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    state.doing = doing(event, state.doing.as_ref());
+    let phase = state
+        .doing
+        .as_ref()
+        .and_then(|doing| doing.get("kind"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if phase != previous_phase {
+        state.phase_since = Some(at);
+    }
+    if let Some(source) = progress_source(event) {
+        state.last_progress_at = Some(at);
+        state.progress_source = Some(source.to_string());
+    }
+    match event
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+    {
+        "tool_start" => {
+            if let Some(id) = event
+                .get("call_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                let mut tool = obj(json!({"call_id":id, "name":event.get("name"),
+                    "started_at":event.get("started_at_ms").and_then(Value::as_f64).map(|ms| ms / 1000.0)}));
+                if tool.get("started_at") == Some(&Value::Null) {
+                    tool.shift_remove("started_at");
+                }
+                state.active_tools.insert(id.to_string(), tool);
+            }
+        }
+        "tool_end" => {
+            if let Some(id) = event.get("call_id").and_then(Value::as_str) {
+                state.active_tools.remove(id);
+            }
+        }
+        "turn_end" | "idle" => state.active_tools.clear(),
+        _ => {}
+    }
+    if event.get("type").and_then(Value::as_str) == Some("turn_end") {
+        state.last_turn_result = Some(obj(json!({
+            "turn_id":event.get("turn").filter(|turn| !turn.is_null()).cloned()
+                .or_else(|| state.last_turn.map(|turn| json!(turn))).unwrap_or(Value::Null),
+            "status":event.get("status").cloned().unwrap_or(Value::Null),
+            "ended_at":at,
+        })));
+    }
 }
 
 impl State {
@@ -1276,6 +1528,7 @@ struct Inner {
     shared: Arc<Shared>,
     snaps: Snapshots,
     listeners: Mutex<Vec<(u64, Arc<Listener>)>>,
+    dispatch: Mutex<DispatchState>,
     self_weak: Mutex<Option<Weak<Inner>>>,
     next_listener: Mutex<u64>,
     state: Mutex<State>,
@@ -1294,6 +1547,16 @@ type Subscription = (
     Map<String, Value>,
 );
 
+struct QueuedDispatch {
+    event: Map<String, Value>,
+    listeners: Vec<Arc<Listener>>,
+}
+
+struct DispatchState {
+    queue: VecDeque<QueuedDispatch>,
+    running: bool,
+}
+
 pub struct Controller {
     inner: Arc<Inner>,
 }
@@ -1308,6 +1571,10 @@ impl Inner {
     }
 
     fn emit_with_plan_authority(&self, mut event: Map<String, Value>, reconcile: bool) {
+        // Serialize state mutation, sequence assignment, and listener enqueueing.
+        // Listener callbacks run outside this lock; a callback that emits again only
+        // appends to the queue and cannot deadlock or overtake the current event.
+        let mut dispatch = self.dispatch.lock().unwrap_or_else(|e| e.into_inner());
         let pending_identity = if event.get("type").and_then(Value::as_str) == Some("user")
             && !truthy(event.get("queued"))
         {
@@ -1322,6 +1589,12 @@ impl Inner {
             let summary = { self.state().pending_turn_summary.take() };
             if let Some(summary) = summary {
                 event.insert("turn_summary".into(), summary);
+                if let Some(snapshot) = event
+                    .get("turn_summary")
+                    .and_then(|value| value.get("context_snapshot"))
+                {
+                    event.insert("context_snapshot".into(), snapshot.clone());
+                }
             }
             // Even a rejected submit has a terminal event; restore the previous
             // completed-turn sum instead of leaving a live partial caption behind.
@@ -1345,6 +1618,12 @@ impl Inner {
                     "outcome": event.get("status").cloned().unwrap_or(Value::Null),
                     "time": now_s(),
                     "turn_id": turn,
+                    "last_turn": {
+                        "turn_id": event.get("turn").filter(|turn| !turn.is_null()).cloned()
+                            .or_else(|| self.state().last_turn.map(|turn| json!(turn))).unwrap_or(Value::Null),
+                        "status": event.get("status").cloned().unwrap_or(Value::Null),
+                        "ended_at": now_s(),
+                    },
                     "summary": event.get("summary").and_then(Value::as_str)
                         .unwrap_or_default().chars().take(300).collect::<String>(),
                 }),
@@ -1403,7 +1682,7 @@ impl Inner {
             ) {
                 state.retry = None;
             }
-            state.doing = doing(&event, state.doing.as_ref());
+            update_activity(&mut state, &event, now_s());
             // Keep the metadata snapshot and its event cursor under the same lock.
             // A failed/retried attempt is discarded before its replacement arrives.
             if matches!(
@@ -1524,9 +1803,35 @@ impl Inner {
                 .map(|(_, listener)| Arc::clone(listener))
                 .collect()
         };
-        // Listeners are called outside the lock; one that went away must not stop the turn.
-        for listener in listeners {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(&event)));
+        dispatch
+            .queue
+            .push_back(QueuedDispatch { event, listeners });
+        if dispatch.running {
+            return;
+        }
+        dispatch.running = true;
+        drop(dispatch);
+        loop {
+            let item = {
+                let mut dispatch = self.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+                match dispatch.queue.pop_front() {
+                    Some(item) => Some(item),
+                    None => {
+                        dispatch.running = false;
+                        None
+                    }
+                }
+            };
+            let Some(queued) = item else {
+                break;
+            };
+            // Listeners are called outside all controller locks; one that went away
+            // must not stop the turn, and a reentrant emit is safely queued.
+            for listener in queued.listeners {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    listener(&queued.event)
+                }));
+            }
         }
     }
 
@@ -1790,6 +2095,78 @@ impl Inner {
         }
     }
 
+    fn update_job(&self, data: &Map<String, Value>, terminal: bool) {
+        let Some(id) = data.get("job_id").and_then(Value::as_str) else {
+            return;
+        };
+        let (revision, job) = {
+            let mut state = self.state();
+            if let Some(job) = state
+                .jobs
+                .iter_mut()
+                .find(|job| job.get("job_id").and_then(Value::as_str) == Some(id))
+            {
+                let old_state = job
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let incoming_state = data
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or(old_state);
+                if matches!(old_state, "completed" | "failed" | "cancelled" | "unknown") {
+                    return;
+                }
+                if terminal
+                    && !matches!(
+                        incoming_state,
+                        "completed" | "failed" | "cancelled" | "unknown"
+                    )
+                {
+                    return;
+                }
+                for key in ["state", "ended_at", "stop_capability"] {
+                    if let Some(value) = data.get(key) {
+                        job.insert(key.into(), value.clone());
+                    }
+                }
+            } else {
+                let mut job = obj(json!({
+                    "job_id": id, "session_id": self.dir.file_name().unwrap_or_default().to_string_lossy(),
+                    "kind": data.get("kind").cloned().unwrap_or(json!("subtask")),
+                    "label": data.get("label").cloned().unwrap_or(json!("Subtask")),
+                    "state": data.get("state").cloned().unwrap_or(json!("queued")),
+                    "started_at": data.get("started_at").cloned().unwrap_or(json!(now_s())),
+                    "stop_capability": data.get("stop_capability").cloned().unwrap_or(json!(false)),
+                }));
+                if let Some(value) = data.get("ended_at") {
+                    job.insert("ended_at".into(), value.clone());
+                }
+                state.jobs.push(job);
+            }
+            state.jobs_revision = state.jobs_revision.saturating_add(1);
+            let revision = state.jobs_revision;
+            if let Some(job) = state
+                .jobs
+                .iter_mut()
+                .find(|job| job.get("job_id").and_then(Value::as_str) == Some(id))
+            {
+                job.insert("revision".into(), json!(revision));
+            }
+            let job = state
+                .jobs
+                .iter()
+                .find(|job| job.get("job_id").and_then(Value::as_str) == Some(id))
+                .cloned()
+                .unwrap_or_default();
+            save_jobs(&self.dir, revision, &state.jobs);
+            (revision, job)
+        };
+        self.emit(obj(
+            json!({"type":"jobs_updated","revision":revision,"upsert":[job],"remove":[]}),
+        ));
+    }
+
     fn observe(&self, kind: &str, data: &Value) {
         if matches!(kind, "judge_decision" | "model_call" | "turn_summary") {
             self.publish_turn_identity();
@@ -1861,8 +2238,27 @@ impl Inner {
                     _ => {}
                 }
             }
+            "job_start" | "job_end" => {
+                self.update_job(&data, kind == "job_end");
+            }
             "tool_start" => {
                 let name = data.get("name").cloned().unwrap_or(Value::Null);
+                if data.get("name").and_then(Value::as_str) == Some("bash") {
+                    if let (Some(id), Some(started)) = (
+                        data.get("call_id").and_then(Value::as_str),
+                        data.get("started_at_ms").and_then(Value::as_i64),
+                    ) {
+                        let detachable = data
+                            .get("args")
+                            .and_then(|args| args.get("command"))
+                            .and_then(Value::as_str)
+                            .is_some_and(command_may_detach_process);
+                        self.update_job(&obj(json!({"job_id":id,"kind":"controlled_command",
+                            "label":"Background command","state":"running","started_at":started as f64 / 1000.0,
+                            "stop_capability":!detachable && (cfg!(unix) || cfg!(windows))})), false);
+                    }
+                }
+
                 let mut event = obj(json!({
                     "type": "tool_start", "name": name,
                     "args": data.get("args").cloned().unwrap_or(Value::Null),
@@ -1914,6 +2310,26 @@ impl Inner {
                     } else { status },
                 }));
                 copy_trace_wire_fields(&data, &mut event);
+                if data.get("name").and_then(Value::as_str) == Some("bash") {
+                    if let Some(id) = data.get("call_id").and_then(Value::as_str) {
+                        let may_have_detached = data
+                            .get("args")
+                            .and_then(|args| args.get("command"))
+                            .and_then(Value::as_str)
+                            .is_some_and(command_may_detach_process);
+                        let state = if may_have_detached {
+                            "unknown"
+                        } else {
+                            match data.get("tool_state").and_then(Value::as_str).unwrap_or("") {
+                                "cancelled" => "cancelled",
+                                "success" => "completed",
+                                "failed" | "timed_out" => "failed",
+                                _ => "unknown",
+                            }
+                        };
+                        self.update_job(&obj(json!({"job_id":id,"state":state,"ended_at":now_s(),"stop_capability":false})), true);
+                    }
+                }
                 self.emit(event);
                 if let Some(call_id) = call_id {
                     self.state().tool_output.remove(&call_id);
@@ -2269,6 +2685,10 @@ impl Controller {
             shared,
             snaps,
             listeners: Mutex::new(Vec::new()),
+            dispatch: Mutex::new(DispatchState {
+                queue: VecDeque::new(),
+                running: false,
+            }),
             next_listener: Mutex::new(0),
             self_weak: Mutex::new(None),
             state: Mutex::new(State {
@@ -2302,6 +2722,22 @@ impl Controller {
                 last_snap: None,
                 retry: None,
                 doing: None,
+                phase_since: None,
+                last_progress_at: None,
+                progress_source: None,
+                active_tools: HashMap::new(),
+                jobs: load_jobs(session_dir),
+                jobs_revision: jobs_revision(session_dir),
+                last_turn_result: marker
+                    .get("last_turn")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .or_else(|| {
+                        marker.get("outcome").and_then(Value::as_str).map(|status| {
+                            obj(json!({"turn_id": marker.get("turn_id"), "status": status,
+                                "ended_at": marker.get("time")}))
+                        })
+                    }),
                 tool_output: HashMap::new(),
                 thought_traces: Vec::new(),
                 pending_turn_summary: None,
@@ -2405,6 +2841,11 @@ impl Controller {
     }
 
     pub fn add_listener(&self, listener: Listener) -> u64 {
+        let _dispatch = self
+            .inner
+            .dispatch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut next = self
             .inner
             .next_listener
@@ -2604,6 +3045,159 @@ impl Controller {
         };
         *self.inner.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker);
         Ok("started".into())
+    }
+
+    fn record_stop_audit(&self, job_id: &str, result: &str) -> Result<(), ApiError> {
+        let audit = json!({
+            "job_id": job_id,
+            "session_id": self.inner.dir.file_name().unwrap_or_default().to_string_lossy(),
+            "at": now_s(),
+            "action": "stop_requested",
+            "result": result,
+        });
+        let result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            std::fs::create_dir_all(self.inner.dir.join(".state"))?;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.inner.dir.join(".state").join("jobs.audit.jsonl"))?;
+            let line = serde_json::to_string(&audit).map_err(std::io::Error::other)?;
+            writeln!(file, "{line}")?;
+            file.sync_data()
+        })();
+        result
+            .map_err(|error| ApiError::new(500, format!("Could not record stop request: {error}")))
+    }
+
+    pub(crate) fn stop_job(&self, job_id: &str) -> Result<Map<String, Value>, ApiError> {
+        let initial = {
+            let state = self.inner.state();
+            let Some(job) = state
+                .jobs
+                .iter()
+                .find(|job| job.get("job_id").and_then(Value::as_str) == Some(job_id))
+            else {
+                return Err(ApiError::new(404, "No such job in this session."));
+            };
+            job.clone()
+        };
+        let current = initial
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        if matches!(current, "completed" | "failed" | "cancelled" | "unknown") {
+            self.record_stop_audit(job_id, "already_terminal")?;
+            return Ok(initial);
+        }
+        if initial.get("stop_capability") != Some(&Value::Bool(true)) {
+            self.record_stop_audit(job_id, "rejected_not_stoppable")?;
+            return Err(ApiError::new(409, "This job cannot be stopped safely."));
+        }
+        let initial_stop = current == "stopping";
+        self.record_stop_audit(
+            job_id,
+            if initial_stop {
+                "already_stopping"
+            } else {
+                "requested"
+            },
+        )?;
+
+        let (revision, job, should_cancel) = {
+            let mut state = self.inner.state();
+            let Some(index) = state
+                .jobs
+                .iter()
+                .position(|job| job.get("job_id").and_then(Value::as_str) == Some(job_id))
+            else {
+                return Err(ApiError::new(404, "No such job in this session."));
+            };
+            let job = &mut state.jobs[index];
+            let current = job
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if matches!(current, "completed" | "failed" | "cancelled" | "unknown") {
+                return Ok(job.clone());
+            }
+            if job.get("stop_capability") != Some(&Value::Bool(true)) {
+                return Err(ApiError::new(409, "This job cannot be stopped safely."));
+            }
+            let already_stopping = current == "stopping";
+            if already_stopping {
+                return Ok(job.clone());
+            }
+            job.insert("state".into(), json!("stopping"));
+            let job = job.clone();
+            state.jobs_revision = state.jobs_revision.saturating_add(1);
+            let revision = state.jobs_revision;
+            if let Some(job) = state
+                .jobs
+                .iter_mut()
+                .find(|entry| entry.get("job_id").and_then(Value::as_str) == Some(job_id))
+            {
+                job.insert("revision".into(), json!(revision));
+            }
+            let job = state
+                .jobs
+                .iter()
+                .find(|entry| entry.get("job_id").and_then(Value::as_str) == Some(job_id))
+                .cloned()
+                .unwrap_or(job);
+            save_jobs(&self.inner.dir, revision, &state.jobs);
+            (revision, job, !already_stopping)
+        };
+        self.inner.emit(obj(
+            json!({"type":"jobs_updated","revision":revision,"upsert":[job],"remove":[]}),
+        ));
+        if should_cancel && !self.inner.shared.cancel_call(job_id) {
+            // The tool may have completed between projection and cancellation. Preserve
+            // a terminal event that already won the race; otherwise state is unknown.
+            if let Some(job) = self
+                .inner
+                .state()
+                .jobs
+                .iter()
+                .find(|entry| entry.get("job_id").and_then(Value::as_str) == Some(job_id))
+                .filter(|entry| {
+                    matches!(
+                        entry.get("state").and_then(Value::as_str),
+                        Some("completed" | "failed" | "cancelled" | "unknown")
+                    )
+                })
+                .cloned()
+            {
+                return Ok(job);
+            }
+            let (revision, unknown) =
+                {
+                    let mut state = self.inner.state();
+                    let Some(index) = state.jobs.iter().position(|entry| {
+                        entry.get("job_id").and_then(Value::as_str) == Some(job_id)
+                    }) else {
+                        return Err(ApiError::new(404, "No such job in this session."));
+                    };
+                    state.jobs[index].insert("state".into(), json!("unknown"));
+                    state.jobs[index].insert("stop_capability".into(), json!(false));
+                    state.jobs[index].insert("ended_at".into(), json!(now_s()));
+                    state.jobs_revision = state.jobs_revision.saturating_add(1);
+                    let revision = state.jobs_revision;
+                    state.jobs[index].insert("revision".into(), json!(revision));
+                    let unknown = state.jobs[index].clone();
+                    save_jobs(&self.inner.dir, revision, &state.jobs);
+                    (revision, unknown)
+                };
+            self.inner.emit(obj(
+                json!({"type":"jobs_updated","revision":revision,"upsert":[unknown],"remove":[]}),
+            ));
+            return Err(ApiError::code(
+                409,
+                "The job owner no longer confirms a stoppable call; its state is unknown.",
+                "job_owner_lost",
+            ));
+        }
+        Ok(job)
     }
 
     pub fn interrupt(&self) {
@@ -2899,6 +3493,14 @@ impl Inner {
             pending,
             lifecycle,
             plan,
+            phase_since,
+            last_progress_at,
+            progress_source,
+            active_tools,
+            jobs,
+            jobs_revision,
+            last_turn_result,
+            doing,
         ) = {
             let state = self.state();
             (
@@ -2915,8 +3517,34 @@ impl Inner {
                 state.pending.clone(),
                 state.lifecycle,
                 state.plan.clone(),
+                state.phase_since,
+                state.last_progress_at,
+                state.progress_source.clone(),
+                state.active_tools.values().cloned().collect::<Vec<_>>(),
+                state.jobs.clone(),
+                state.jobs_revision,
+                state.last_turn_result.clone(),
+                state.doing.clone(),
             )
         };
+        let phase = if busy {
+            doing
+                .as_ref()
+                .and_then(|d| d.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("thinking")
+        } else {
+            "idle"
+        };
+        let phase_since = if busy {
+            phase_since.or_else(|| (asked_at > 0.0).then_some(asked_at))
+        } else {
+            None
+        };
+        let activity = json!({"phase":phase, "phase_since":phase_since,
+            "last_progress_at":last_progress_at, "progress_source":progress_source,
+            "active_tools":active_tools,
+            "retry": retry.as_ref().map(|r| Value::Object(r.clone())).unwrap_or(Value::Null)});
         let provider = {
             let name = py_str(cfg.get("provider"));
             if name.is_empty() {
@@ -2936,6 +3564,9 @@ impl Inner {
             "project": session::project_path(&info).unwrap_or(Value::Null),
             "stopping": stopping,
             "retry": retry.map(Value::Object).unwrap_or(Value::Null),
+            "activity": activity,
+            "jobs": {"revision": jobs_revision, "items": jobs},
+            "last_turn": last_turn_result.map(Value::Object).unwrap_or(Value::Null),
             "transport_notice": transport_notice.map(Value::Object).unwrap_or(Value::Null),
             "elsewhere": elsewhere && !busy,
             "pinned": truthy(info.get("pinned")),
@@ -2963,6 +3594,7 @@ impl Inner {
             "context_tokens": meta.get("last_context_tokens").cloned()
                 .filter(|v| truthy(Some(v))).unwrap_or(json!(0)),
             "context_window": cfg.get("context_window").cloned().unwrap_or(Value::Null),
+            "context_snapshot": projected_context_snapshot(&meta, &cfg),
             "context_share": present::context_share(&cfg, &meta),
             "cost": present::cost_text_meta(&meta, false),
             "model_calls": meta.get("model_calls").cloned().unwrap_or(json!(0)),
@@ -3511,6 +4143,11 @@ impl Controller {
     /// after *after*, the listener id, and the seq at subscription, with no
     /// event able to slip between the replay and the subscription.
     pub fn subscribe(&self, after: Option<i64>, listener: Listener) -> Subscription {
+        let _dispatch = self
+            .inner
+            .dispatch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let state = self.inner.state();
         let missed = after.and_then(|after| Self::replay_locked(&state, after));
         let seq = state.seq;
@@ -4284,21 +4921,30 @@ impl Controller {
             .map(|r| py_int(r.get("chars")))
             .sum::<i64>()
             .max(1);
-        let tokens = py_int(inner.agent_meta().get("last_context_tokens"));
+        let meta = inner.agent_meta();
+        let cfg = inner.agent_cfg();
+        let snapshot = projected_context_snapshot(&meta, &cfg);
+        let tokens = snapshot.get("tokens").and_then(Value::as_i64);
+        let item_source = if snapshot.get("precision").and_then(Value::as_str) == Some("exact") {
+            "allocated_estimate"
+        } else {
+            "character_estimate"
+        };
         for row in &mut rows {
-            // The API counts tokens for the whole; an item gets its share.
+            // Providers report a request total, not item-level tokens; this split stays labeled estimated.
             let chars = py_int(row.get("chars"));
-            let share = if tokens != 0 {
-                (tokens as f64 * chars as f64 / total as f64).round() as i64
-            } else {
-                (chars as f64 / 4.0).round() as i64
-            };
+            let share = tokens
+                .map(|tokens| (tokens as f64 * chars as f64 / total as f64).round() as i64)
+                .unwrap_or_else(|| (chars as f64 / 4.0).round() as i64);
             row.insert("tokens".into(), json!(share));
+            row.insert("tokens_source".into(), json!(item_source));
+            row.insert("tokens_precision".into(), json!("estimated"));
         }
         obj(json!({
             "items": rows,
-            "tokens": tokens,
-            "window": inner.agent_cfg().get("context_window").cloned().unwrap_or(Value::Null),
+            "tokens": snapshot.get("tokens").cloned().unwrap_or(Value::Null),
+            "window": snapshot.get("window").cloned().unwrap_or(Value::Null),
+            "context_snapshot": snapshot,
             "path": inner.dir.join("transcript.json").to_string_lossy(),
         }))
     }
@@ -5056,8 +5702,300 @@ mod tests {
     }
 
     #[test]
+    fn activity_tracks_progress_and_parallel_tool_ids_with_controlled_time() {
+        let root = temp_root("activity");
+        let ctl = open_controller(&root);
+        let send = |kind: &str, fields: Value, at: f64| {
+            let mut event = fields.as_object().cloned().unwrap_or_default();
+            event.insert("type".into(), json!(kind));
+            update_activity(&mut ctl.inner.state(), &event, at);
+        };
+        send("model_call", json!({}), 10.0);
+        assert_eq!(ctl.inner.state().last_progress_at, Some(10.0));
+        send(
+            "tool_start",
+            json!({"call_id":"a", "name":"bash", "started_at_ms":11000}),
+            11.0,
+        );
+        send(
+            "tool_start",
+            json!({"call_id":"b", "name":"spawn_subagent", "started_at_ms":12000}),
+            12.0,
+        );
+        assert_eq!(ctl.inner.state().active_tools.len(), 2);
+        send("tool_output", json!({"call_id":"a", "delta":""}), 99.0);
+        assert_eq!(ctl.inner.state().last_progress_at, Some(12.0));
+        send(
+            "tool_output",
+            json!({"call_id":"a", "delta":"still working"}),
+            100.0,
+        );
+        assert_eq!(ctl.inner.state().last_progress_at, Some(100.0));
+        send("tool_end", json!({"call_id":"unknown"}), 101.0);
+        assert_eq!(ctl.inner.state().active_tools.len(), 2);
+        send("tool_end", json!({"call_id":"a"}), 102.0);
+        assert_eq!(ctl.inner.state().active_tools.len(), 1);
+        send("retry", json!({}), 103.0);
+        assert_eq!(ctl.inner.state().progress_source.as_deref(), Some("retry"));
+        send("turn_end", json!({"status":"interrupted", "turn":7}), 104.0);
+        let last = ctl.inner.state().last_turn_result.clone().unwrap();
+        assert_eq!(last["status"], "interrupted");
+        assert_eq!(last["turn_id"], 7);
+        assert!(ctl.inner.state().active_tools.is_empty());
+    }
+
+    #[test]
+    fn stage5_snapshot_projection_marks_old_and_expired_samples_without_inventing_values() {
+        let now = (now_s() * 1000.0).round() as i64;
+        let meta = obj(json!({"context_snapshot": {
+            "tokens": 50, "window": 100, "sampled_at": now - CONTEXT_SNAPSHOT_STALE_MS - 1,
+            "source": "provider_report", "precision": "exact", "stale": false
+        }}));
+        let cfg = obj(json!({"context_window": 200}));
+        let expired = projected_context_snapshot(&meta, &cfg);
+        assert_eq!(expired["stale"], true);
+        assert_eq!(expired["tokens"], 50);
+        assert_eq!(
+            expired["window"], 100,
+            "sampled window is retained, not replaced by config"
+        );
+
+        let legacy = projected_context_snapshot(&obj(json!({"last_context_tokens": 0})), &cfg);
+        assert_eq!(legacy["source"], "legacy_meta");
+        assert_eq!(legacy["precision"], "estimated");
+        assert_eq!(legacy["stale"], true);
+        assert!(legacy.get("tokens").is_none(), "legacy zero is ambiguous");
+        assert_eq!(legacy["window"], 200);
+
+        let unknown = projected_context_snapshot(&Map::new(), &Map::new());
+        assert!(unknown.get("tokens").is_none());
+        assert!(unknown.get("window").is_none());
+    }
+
+    #[test]
+    fn stage5_context_and_state_expose_snapshot_and_keep_legacy_history_unknown() {
+        let root = temp_root("stage5-context-api");
+        let ctl = open_controller(&root);
+        {
+            let mut agent = ctl.inner.agent.lock().unwrap_or_else(|e| e.into_inner());
+            agent.meta.insert(
+                "context_snapshot".into(),
+                json!({
+                    "tokens": 150, "window": 100, "sampled_at": (now_s() * 1000.0) as i64,
+                    "source": "provider_report", "precision": "exact", "stale": false
+                }),
+            );
+            agent.meta.insert("last_context_tokens".into(), json!(150));
+            agent.cfg.insert("context_window".into(), json!(100));
+        }
+        let state = ctl.state();
+        assert_eq!(state["context_snapshot"]["tokens"], 150);
+        assert_eq!(state["context_snapshot"]["stale"], false);
+        let context = ctl.context();
+        assert_eq!(context["context_snapshot"]["tokens"], 150);
+        assert_eq!(context["tokens"], 150);
+        assert_eq!(context["window"], 100);
+        assert!(context["items"].as_array().unwrap().iter().all(|item| {
+            item["tokens_precision"] == "estimated"
+                && (item["tokens_source"] == "allocated_estimate"
+                    || item["tokens_source"] == "character_estimate")
+        }));
+
+        let legacy =
+            projected_context_snapshot(&obj(json!({"last_context_tokens": 0})), &obj(json!({})));
+        assert!(legacy.get("tokens").is_none());
+        assert!(legacy.get("window").is_none());
+        assert_eq!(legacy["source"], "legacy_meta");
+        assert_eq!(legacy["stale"], true);
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn state_projection_starts_unknown_and_keeps_terminal_status_without_live_phase() {
+        let root = temp_root("activity-projection");
+        let ctl = open_controller(&root);
+        let initial = ctl.state();
+        assert_eq!(initial["activity"]["phase"], "idle");
+        assert_eq!(initial["activity"]["phase_since"], Value::Null);
+        assert_eq!(initial["activity"]["last_progress_at"], Value::Null);
+        assert_eq!(initial["last_turn"], Value::Null);
+        ctl.inner.state().set_lifecycle(Lifecycle::Running);
+        ctl.emit(obj(json!({"type":"model_call", "turn":4})));
+        let running = ctl.state();
+        assert_eq!(running["activity"]["phase"], "thinking");
+        assert!(running["activity"]["last_progress_at"].as_f64().is_some());
+        ctl.emit(obj(json!({"type":"turn_end", "status":"context_full"})));
+        ctl.inner.state().set_lifecycle(Lifecycle::Idle);
+        let ended = ctl.state();
+        assert_eq!(ended["activity"]["phase"], "idle");
+        assert_eq!(ended["activity"]["phase_since"], Value::Null);
+        assert_eq!(ended["last_turn"]["turn_id"], 4);
+        assert_eq!(ended["last_turn"]["status"], "context_full");
+    }
+
+    #[test]
+    fn activity_preserves_every_terminal_status_and_idle_never_invents_success() {
+        let root = temp_root("activity-terminals");
+        let ctl = open_controller(&root);
+        for (index, status) in ["replied", "done", "error", "interrupted", "context_full"]
+            .into_iter()
+            .enumerate()
+        {
+            ctl.inner.state().set_lifecycle(Lifecycle::Running);
+            ctl.emit(obj(json!({"type":"model_call", "turn":index as i64 + 1})));
+            ctl.emit(obj(json!({"type":"turn_end", "status":status})));
+            let mut state = ctl.inner.state();
+            assert_eq!(state.last_turn_result.as_ref().unwrap()["status"], status);
+            assert_eq!(
+                state.last_turn_result.as_ref().unwrap()["turn_id"],
+                index as i64 + 1
+            );
+            state.set_lifecycle(Lifecycle::Idle);
+            drop(state);
+            assert_eq!(ctl.state()["activity"]["phase"], "idle");
+            assert_eq!(ctl.state()["last_turn"]["status"], status);
+        }
+        let root2 = temp_root("activity-idle");
+        let idle = open_controller(&root2);
+        assert_eq!(idle.state()["last_turn"], Value::Null);
+    }
+
+    #[test]
+    fn activity_retry_cancel_timeout_elsewhere_and_recovery_keep_distinct_meanings() {
+        let root = temp_root("activity-states");
+        let ctl = open_controller(&root);
+        ctl.inner.state().set_lifecycle(Lifecycle::Running);
+        let mut retry = obj(json!({"type":"retry", "attempt":2}));
+        {
+            let mut state = ctl.inner.state();
+            state.retry = Some(retry.clone());
+            update_activity(&mut state, &retry, 20.0);
+        }
+        let retry_state = ctl.state();
+        assert_eq!(retry_state["activity"]["progress_source"], "retry");
+        assert_eq!(retry_state["retry"]["attempt"], 2);
+        retry.insert("type".into(), json!("retry_end"));
+        update_activity(&mut ctl.inner.state(), &retry, 21.0);
+        assert_eq!(ctl.state()["activity"]["phase"], "thinking");
+        for (status, at) in [("interrupted", 22.0), ("error", 23.0)] {
+            let mut event = obj(json!({"type":"turn_end", "status":status}));
+            if status == "error" {
+                event.insert("summary".into(), json!("provider timeout"));
+            }
+            update_activity(&mut ctl.inner.state(), &event, at);
+            assert_eq!(ctl.state()["last_turn"]["status"], status);
+        }
+        {
+            let mut state = ctl.inner.state();
+            state.elsewhere = true;
+            state.set_lifecycle(Lifecycle::Idle);
+        }
+        assert_eq!(ctl.state()["elsewhere"], true);
+        assert_eq!(ctl.state()["lifecycle"], "idle");
+        {
+            let mut state = ctl.inner.state();
+            state.elsewhere = false;
+            state.set_lifecycle(Lifecycle::RecoveryRequired);
+            state.handoff =
+                json!({"status":"recovery-required", "problem":{"message":"switch failed"}});
+        }
+        assert_eq!(ctl.state()["lifecycle"], "recovery-required");
+        assert_eq!(ctl.state()["busy"], false);
+        assert_eq!(ctl.state()["handoff"]["status"], "recovery-required");
+    }
+
+    #[test]
+    fn queued_messages_are_annotations_not_session_scheduling_state() {
+        let root = temp_root("activity-queue");
+        let ctl = open_controller(&root);
+        {
+            let mut state = ctl.inner.state();
+            state.set_lifecycle(Lifecycle::Running);
+            state.waiting = vec![obj(json!({"id":"q1", "text":"later"}))];
+        }
+        let state = ctl.state();
+        assert_eq!(state["busy"], true);
+        assert_eq!(state["queued_messages"].as_array().unwrap().len(), 1);
+        assert_eq!(state["activity"]["phase"], "thinking");
+        assert_ne!(state["lifecycle"], "queued");
+    }
+
+    #[test]
+    fn old_workbench_marker_recovers_only_known_terminal_fields() {
+        let root = temp_root("activity-old-marker");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let dir = session::create(Some(&root), true, None, true, None, false).unwrap();
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        std::fs::write(
+            dir.join(".state/workbench.json"),
+            r#"{"outcome":"context_full","time":1234.5,"turn_id":"legacy-marker"}"#,
+        )
+        .unwrap();
+        let ctl = Controller::new(&dir, &root).unwrap();
+        let state = ctl.state();
+        assert_eq!(state["last_turn"]["status"], "context_full");
+        assert_eq!(state["last_turn"]["ended_at"], 1234.5);
+        assert_eq!(state["activity"]["active_tools"], json!([]));
+        assert_eq!(state["activity"]["last_progress_at"], Value::Null);
+    }
+
+    #[test]
+    fn concurrent_emits_are_delivered_to_one_listener_in_sequence_order() {
+        let root = temp_root("dispatch-order");
+        let ctl = Arc::new(open_controller(&root));
+        let seen = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let seen_listener = Arc::clone(&seen);
+        ctl.add_listener(Box::new(move |event| {
+            seen_listener
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(event["seq"].as_i64().unwrap());
+        }));
+        let threads = 32;
+        std::thread::scope(|scope| {
+            for index in 0..threads {
+                let ctl = Arc::clone(&ctl);
+                scope.spawn(move || {
+                    ctl.emit(obj(json!({"type":"block_end", "index":index})));
+                });
+            }
+        });
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(seen.len(), threads);
+        assert!(seen.windows(2).all(|pair| pair[0] < pair[1]), "{seen:?}");
+        assert_eq!(seen, (1..=threads as i64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn listener_reentrant_emit_is_queued_after_the_current_event() {
+        let root = temp_root("dispatch-reentrant");
+        let ctl = Arc::new(open_controller(&root));
+        let seen = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let nested = Arc::clone(&ctl);
+        let seen_listener = Arc::clone(&seen);
+        let emitted = Arc::new(AtomicBool::new(false));
+        let emitted_listener = Arc::clone(&emitted);
+        ctl.add_listener(Box::new(move |event| {
+            seen_listener
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(event["seq"].as_i64().unwrap());
+            if !emitted_listener.swap(true, Ordering::SeqCst) {
+                nested.emit(obj(json!({"type":"block_end", "nested":true})));
+            }
+        }));
+        ctl.emit(obj(json!({"type":"block_end", "outer":true})));
+        assert_eq!(
+            seen.lock().unwrap_or_else(|e| e.into_inner()).as_slice(),
+            [1, 2]
+        );
+    }
+
+    #[test]
     fn plan_snapshot_and_subscription_share_event_cursor() {
         let root = temp_root("plan-snapshot");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
         let ctl = open_controller(&root);
         assert!(!ctl.state().contains_key("plan_touched"));
         let plan = json!({"plan_id":"plan-0123456789abcdef0123456789abcdef", "revision":1,
@@ -6139,13 +7077,17 @@ mod tests {
             "call_id":"partial", "tool_state":"cancelled", "ended_at_ms":14}),
         );
         let events = ctl.replay_after(0).unwrap();
-        assert_eq!(events[0]["status"], json!("cancelled"));
-        assert_eq!(events[0]["output"], Value::Null);
-        assert_eq!(events[0]["ok"], json!(false));
-        assert_eq!(events[1]["output"], Value::Null);
-        assert_ne!(events[1]["status"], json!("not run"));
-        assert_eq!(events[3]["output"], json!("partial"));
-        assert_eq!(events[3]["status"], json!("cancelled"));
+        let tools = events
+            .iter()
+            .filter(|event| event["type"] == "tool_end")
+            .collect::<Vec<_>>();
+        assert_eq!(tools[0]["status"], json!("cancelled"));
+        assert_eq!(tools[0]["output"], Value::Null);
+        assert_eq!(tools[0]["ok"], json!(false));
+        assert_eq!(tools[1]["output"], Value::Null);
+        assert_ne!(tools[1]["status"], json!("not run"));
+        assert_eq!(tools[2]["output"], json!("partial"));
+        assert_eq!(tools[2]["status"], json!("cancelled"));
         ctl.set_closed();
         let _ = std::fs::remove_dir_all(root);
     }
@@ -6804,6 +7746,253 @@ mod tests {
                 .unwrap(),
             Some(0)
         );
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detached_bash_commands_are_never_projected_as_stoppable_or_terminal() {
+        let root = temp_root("jobs-detached-command");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+        let call_id = "detached-call";
+        let command = "nohup long-job > log 2>&1 &";
+        ctl.inner.observe(
+            "tool_start",
+            &json!({"name":"bash","call_id":call_id,"started_at_ms":1000,
+                    "args":{"command":command}}),
+        );
+        let started = ctl.state();
+        let job = &started["jobs"]["items"][0];
+        assert_eq!(job["state"], "running");
+        assert_eq!(job["stop_capability"], false);
+
+        ctl.inner.observe(
+            "tool_end",
+            &json!({"name":"bash","call_id":call_id,"args":{"command":command},
+                    "tool_state":"success","result":"[exit 0, 0.1s]"}),
+        );
+        let ended = ctl.state();
+        let job = &ended["jobs"]["items"][0];
+        assert_eq!(job["state"], "unknown");
+        assert_eq!(job["stop_capability"], false);
+        assert!(job["ended_at"].is_number());
+        assert_eq!(ctl.stop_job(call_id).unwrap()["state"], "unknown");
+
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_job_state_never_moves_backward_after_completion_or_cancellation() {
+        let root = temp_root("jobs-terminal-race");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+
+        ctl.inner.observe(
+            "job_start",
+            &json!({"job_id":"complete-first","kind":"subtask","label":"first",
+                    "state":"running","started_at":1.0,"stop_capability":true}),
+        );
+        ctl.inner.observe(
+            "job_end",
+            &json!({"job_id":"complete-first","state":"completed","ended_at":2.0,
+                    "stop_capability":false}),
+        );
+        let completed_revision = ctl.state()["jobs"]["revision"].as_u64().unwrap();
+        ctl.inner.observe(
+            "job_end",
+            &json!({"job_id":"complete-first","state":"cancelled","ended_at":3.0,
+                    "stop_capability":false}),
+        );
+        let state = ctl.state();
+        let completed = state["jobs"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["job_id"] == "complete-first")
+            .unwrap();
+        assert_eq!(completed["state"], "completed");
+        assert_eq!(state["jobs"]["revision"], completed_revision);
+
+        ctl.inner.observe(
+            "job_start",
+            &json!({"job_id":"cancel-first","kind":"subtask","label":"second",
+                    "state":"running","started_at":4.0,"stop_capability":true}),
+        );
+        ctl.inner.observe(
+            "job_end",
+            &json!({"job_id":"cancel-first","state":"cancelled","ended_at":5.0,
+                    "stop_capability":false}),
+        );
+        let cancelled_revision = ctl.state()["jobs"]["revision"].as_u64().unwrap();
+        ctl.inner.observe(
+            "job_end",
+            &json!({"job_id":"cancel-first","state":"completed","ended_at":6.0,
+                    "stop_capability":false}),
+        );
+        let state = ctl.state();
+        let cancelled = state["jobs"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["job_id"] == "cancel-first")
+            .unwrap();
+        assert_eq!(cancelled["state"], "cancelled");
+        assert_eq!(state["jobs"]["revision"], cancelled_revision);
+
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restart_marks_unverifiable_jobs_unknown_advances_revision_and_scrubs_private_fields() {
+        let root = temp_root("jobs-restart");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let directory = session::create(Some(&root), true, None, true, None, false).unwrap();
+        let dir = directory.join(".state");
+        std::fs::create_dir_all(&dir).unwrap();
+        let jobs = json!({"revision":7,"items":[
+            {"job_id":"live","session_id":"s","kind":"controlled_command",
+             "label":"Background command","state":"running","started_at":10.0,
+             "stop_capability":true,"command":"COMMAND_SENTINEL","output":"OUTPUT_SENTINEL",
+             "argv":["SECRET"],"cwd":"/secret"},
+            {"job_id":"done","session_id":"s","kind":"controlled_command",
+             "label":"Background command","state":"completed","started_at":1.0,
+             "ended_at":2.0,"stop_capability":false,"command":"DONE_COMMAND_SENTINEL",
+             "output":"DONE_OUTPUT_SENTINEL"}
+        ]});
+        session::_atomic_write_json(&dir.join("jobs.json"), &jobs).unwrap();
+
+        let ctl = Controller::new(&directory, &root).unwrap();
+        let state = ctl.state();
+        assert_eq!(state["jobs"]["revision"], 8);
+        let items = state["jobs"]["items"].as_array().unwrap();
+        assert_eq!(items[0]["state"], "unknown");
+        assert_eq!(items[0]["stop_capability"], false);
+        assert_eq!(items[0]["revision"], 8);
+        assert_eq!(items[1]["state"], "completed");
+        for job in items {
+            for private in ["command", "output", "argv", "cwd"] {
+                assert!(
+                    job.get(private).is_none(),
+                    "private key {private} leaked: {job}"
+                );
+            }
+        }
+
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("jobs.json")).unwrap()).unwrap();
+        assert_eq!(saved["revision"], 8);
+        let serialized = saved.to_string();
+        for sentinel in [
+            "COMMAND_SENTINEL",
+            "OUTPUT_SENTINEL",
+            "DONE_COMMAND_SENTINEL",
+            "DONE_OUTPUT_SENTINEL",
+            "SECRET",
+            "/secret",
+        ] {
+            assert!(
+                !serialized.contains(sentinel),
+                "persisted private sentinel leaked: {sentinel}"
+            );
+        }
+
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repeated_stop_while_actually_stopping_is_revision_idempotent() {
+        let root = temp_root("jobs-stop-idempotent");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+        {
+            let mut state = ctl.inner.state();
+            state.jobs_revision = 10;
+            state.jobs.push(obj(json!({
+                "job_id":"owned","session_id":"s","kind":"controlled_command",
+                "label":"Background command","state":"running","started_at":1.0,
+                "stop_capability":true,"revision":10
+            })));
+        }
+        let owner = ctl.inner.shared.register_test_call("owned");
+        let first = ctl.stop_job("owned").unwrap();
+        assert_eq!(first["state"], "stopping");
+        assert!(owner.is_cancelled());
+        let after_first = ctl.state()["jobs"]["revision"].as_u64().unwrap();
+        assert_eq!(after_first, 11);
+
+        let second = ctl.stop_job("owned").unwrap();
+        assert_eq!(second["state"], "stopping");
+        assert_eq!(ctl.state()["jobs"]["revision"], after_first);
+        assert_eq!(second["revision"], first["revision"]);
+        ctl.inner.shared.finish_test_call("owned");
+
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stop_audit_is_strict_metadata_only_and_unowned_jobs_become_unknown() {
+        use std::collections::BTreeSet;
+
+        let root = temp_root("jobs-stop-audit");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let ctl = open_controller(&root);
+        {
+            let mut state = ctl.inner.state();
+            state.jobs.push(obj(json!({
+                "job_id":"live","session_id":"s","kind":"controlled_command",
+                "label":"Background command","state":"running","started_at":1.0,
+                "stop_capability":true,"command":"COMMAND_SENTINEL","output":"OUTPUT_SENTINEL"
+            })));
+            state.jobs.push(obj(json!({
+                "job_id":"not-stoppable","session_id":"s","kind":"subtask",
+                "label":"Subtask","state":"running","started_at":1.0,
+                "stop_capability":false,"command":"SECOND_COMMAND_SENTINEL",
+                "output":"SECOND_OUTPUT_SENTINEL"
+            })));
+        }
+
+        let first = ctl.stop_job("live").unwrap_err();
+        assert_eq!(first.status, 409);
+        assert_eq!(first.payload.get("code"), Some(&json!("job_owner_lost")));
+        let state = ctl.state();
+        let live = state["jobs"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["job_id"] == "live")
+            .unwrap();
+        assert_eq!(live["state"], "unknown");
+        assert_eq!(live["stop_capability"], false);
+
+        let terminal = ctl.stop_job("live").unwrap();
+        assert_eq!(terminal["state"], "unknown");
+        assert_eq!(ctl.stop_job("not-stoppable").unwrap_err().status, 409);
+        assert_eq!(ctl.stop_job("missing").unwrap_err().status, 404);
+
+        let audit = std::fs::read_to_string(ctl.inner.dir.join(".state/jobs.audit.jsonl")).unwrap();
+        assert!(!audit.contains("COMMAND_SENTINEL"));
+        assert!(!audit.contains("OUTPUT_SENTINEL"));
+        let expected: BTreeSet<&str> = ["job_id", "session_id", "at", "action", "result"]
+            .into_iter()
+            .collect();
+        let rows = audit
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            let object = row.as_object().unwrap();
+            let keys = object.keys().map(String::as_str).collect::<BTreeSet<_>>();
+            assert_eq!(keys, expected, "unexpected audit schema: {row}");
+            assert_eq!(row["action"], "stop_requested");
+            assert!(row["at"].is_number());
+        }
+
         ctl.set_closed();
         let _ = std::fs::remove_dir_all(&root);
     }

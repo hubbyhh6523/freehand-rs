@@ -1354,6 +1354,7 @@ impl Hub {
     /// A session as the sidebar lists it.
     pub fn row(&self, session_info: &Map<String, Value>) -> Map<String, Value> {
         let controller = self.controller_opt(&py_str(session_info.get("id")));
+        let controller_state = controller.as_ref().map(|c| c.state());
         let folder = session::project_path(session_info)
             .and_then(|v| v.as_str().map(str::to_string))
             .filter(|f| !f.is_empty());
@@ -1375,6 +1376,13 @@ impl Hub {
             "branch": branch,
             "calls": session_info.get("turns").cloned().unwrap_or(json!(0)),
             "busy": controller.as_ref().is_some_and(|c| c.busy() || c.elsewhere()),
+            "activity": controller_state.as_ref().and_then(|state| state.get("activity")).cloned().unwrap_or(Value::Null),
+            "last_turn": controller_state.as_ref().and_then(|state| state.get("last_turn")).cloned().unwrap_or(Value::Null),
+            "stopping": controller_state.as_ref().is_some_and(|state| state.get("stopping") == Some(&Value::Bool(true))),
+            "elsewhere": controller_state.as_ref().is_some_and(|state| state.get("elsewhere") == Some(&Value::Bool(true))),
+            "handoff": controller_state.as_ref().and_then(|state| state.get("handoff")).cloned().unwrap_or(Value::Null),
+            "retry": controller_state.as_ref().and_then(|state| state.get("retry")).cloned().unwrap_or(Value::Null),
+            "queued_messages": controller_state.as_ref().and_then(|state| state.get("queued_messages")).cloned().unwrap_or(Value::Null),
             "pinned": truthy(session_info.get("pinned")),
             "archived": truthy(session_info.get("archived")),
         }))
@@ -3325,6 +3333,24 @@ impl Hub {
             let cwd = self.location(&data)?;
             return Ok(json_reply(self.settings(cwd.as_deref())?));
         }
+        if parts.len() == 5
+            && parts[..2] == ["api", "sessions"]
+            && parts[4] == "stop"
+            && parts[3] == "jobs"
+        {
+            return Err(ApiError::new(400, "A job ID is required.").into());
+        }
+        if parts.len() == 6
+            && parts[..2] == ["api", "sessions"]
+            && parts[3] == "jobs"
+            && parts[5] == "stop"
+        {
+            let controller = self.controller(parts[2])?;
+            let job = controller.stop_job(parts[4])?;
+            return Ok(json_reply(obj(
+                json!({"job":job,"state":controller.state()}),
+            )));
+        }
         if parts.len() == 4 && parts[..2] == ["api", "sessions"] {
             let controller = self.controller(parts[2])?;
             let action = parts[3];
@@ -4306,7 +4332,11 @@ fn events(controller: &Arc<Controller>, after: Option<i64>, stream: &mut TcpStre
                         continue; // already replayed above
                     }
                 }
-                let id = seq.map(|seq| format!("id: {seq}\n")).unwrap_or_default();
+                let id = if event.get("type").and_then(Value::as_str) == Some("hello") {
+                    String::new() // Snapshot cursor must not advance EventSource before replay.
+                } else {
+                    seq.map(|seq| format!("id: {seq}\n")).unwrap_or_default()
+                };
                 format!(
                     "{id}data: {}\n\n",
                     serde_json::to_string(event).unwrap_or_default()
@@ -4691,6 +4721,26 @@ mod tests {
             body["id"].as_str().unwrap().to_string()
         }
 
+        fn seed_jobs(&self, sid: &str, revision: u64, jobs: Value) {
+            if let Some(controller) = self
+                .server
+                .hub()
+                .controllers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(sid)
+            {
+                controller.set_closed();
+            }
+            let dir = self.home.join("sessions").join(sid).join(".state");
+            std::fs::create_dir_all(&dir).unwrap();
+            session::_atomic_write_json(
+                &dir.join("jobs.json"),
+                &json!({"revision": revision, "items": jobs}),
+            )
+            .unwrap();
+        }
+
         fn wait_idle(&self, sid: &str) {
             for _ in 0..200 {
                 let (_, body) = self.get(&format!("/api/sessions/{sid}"));
@@ -4800,6 +4850,21 @@ mod tests {
         assert_eq!(status, 403);
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["code"], json!("forbidden"));
+        // The jobs stop route keeps the token, JSON and Origin boundary.
+        let (status, _, body) = fx.request(
+            "POST",
+            "/api/sessions/no-session/jobs/job-id/stop",
+            &[
+                ("Authorization", &auth),
+                ("Origin", "http://evil.example"),
+                ("Content-Type", "application/json"),
+            ],
+            Some("{}"),
+        );
+        assert_eq!(status, 403);
+        assert!(String::from_utf8_lossy(&body).contains("forbidden"));
+        let (status, _) = fx.post("/api/sessions/no-session/jobs/job-id/stop", json!({}));
+        assert_eq!(status, 404);
         // Model icons are public but still behind Host.
         let (status, headers, _) = fx.request("GET", "/api/model-icons/openai.svg", &[], None);
         if status == 200 {
@@ -4864,6 +4929,82 @@ mod tests {
         assert!(reply.starts_with("HTTP/1.1 403"), "{reply:.160}");
         server.shutdown();
         server.close();
+    }
+
+    #[test]
+    fn job_stop_is_session_scoped_and_requires_bearer_auth_not_asset_ticket() {
+        let fx = fixture("job-stop-auth");
+        let session_a = fx.create_session();
+        let session_b = fx.create_session();
+        fx.seed_jobs(
+            &session_a,
+            41,
+            json!([{
+                "job_id":"job-a","session_id":session_a,"kind":"controlled_command",
+                "label":"A job","state":"completed","started_at":1.0,"ended_at":2.0,
+                "stop_capability":false,"revision":41
+            }]),
+        );
+        fx.seed_jobs(
+            &session_b,
+            73,
+            json!([{
+                "job_id":"job-b","session_id":session_b,"kind":"controlled_command",
+                "label":"B job","state":"completed","started_at":3.0,"ended_at":4.0,
+                "stop_capability":false,"revision":73
+            }]),
+        );
+
+        let (_, before_a) = fx.get(&format!("/api/sessions/{session_a}/state"));
+        assert_eq!(before_a["state"]["jobs"]["revision"], 41);
+        assert_eq!(before_a["state"]["jobs"]["items"][0]["job_id"], "job-a");
+        assert_eq!(before_a["state"]["jobs"]["items"][0]["state"], "completed");
+
+        let (status, body) = fx.post(
+            &format!("/api/sessions/{session_b}/jobs/job-a/stop"),
+            json!({}),
+        );
+        assert_eq!(status, 404, "cross-session job id must not resolve: {body}");
+        let (_, after_a) = fx.get(&format!("/api/sessions/{session_a}/state"));
+        assert_eq!(after_a["state"]["jobs"], before_a["state"]["jobs"]);
+
+        let stop_b = format!("/api/sessions/{session_b}/jobs/job-b/stop");
+        for headers in [
+            vec![("Content-Type", "application/json")],
+            vec![
+                ("Authorization", "Bearer wrong"),
+                ("Content-Type", "application/json"),
+            ],
+        ] {
+            let (status, _, body) = fx.request("POST", &stop_b, &headers, Some("{}"));
+            assert_eq!(
+                status,
+                403,
+                "unauthorized stop unexpectedly passed: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+
+        let (status, ticket_body) =
+            fx.get(&format!("/api/ticket?scope=/api/sessions/{session_b}/"));
+        assert_eq!(status, 200, "{ticket_body}");
+        let ticket = ticket_body["ticket"].as_str().unwrap();
+        let (status, _, body) = fx.request(
+            "POST",
+            &format!("{stop_b}?ticket={ticket}"),
+            &[("Content-Type", "application/json")],
+            Some("{}"),
+        );
+        assert_eq!(
+            status,
+            403,
+            "session asset ticket authorized a mutating stop: {}",
+            String::from_utf8_lossy(&body)
+        );
+
+        let (_, after_b) = fx.get(&format!("/api/sessions/{session_b}/state"));
+        assert_eq!(after_b["state"]["jobs"]["revision"], 73);
+        assert_eq!(after_b["state"]["jobs"]["items"][0]["state"], "completed");
     }
 
     #[test]
@@ -4988,8 +5129,11 @@ mod tests {
             .append(true)
             .open(dir.join("log/journal.jsonl"))
             .unwrap();
+        let context_snapshot = json!({"tokens":150,"window":100,"sampled_at":1700000000000_i64,
+            "source":"provider_report","precision":"exact","stale":false});
         let summary = json!({"turn_id":"http-t1","duration_ms":1200,"usage_complete":true,
-            "usage":{"fresh_input":10,"output":5,"cache_read":2,"cache_write":1}});
+            "usage":{"fresh_input":10,"output":5,"cache_read":2,"cache_write":1},
+            "context_snapshot":context_snapshot});
         for record in [
             json!({"kind":"user","text":"hi","turn_id":"http-t1"}),
             json!({"kind":"assistant","text":"hi back"}),
@@ -5020,6 +5164,7 @@ mod tests {
         );
         assert!(text.contains("\"turn_summary\""));
         assert!(text.contains("\"session_elapsed\""));
+        assert!(text.contains("\"context_snapshot\""));
     }
 
     #[test]
@@ -6545,11 +6690,14 @@ mod tests {
                     }
                     if line.is_empty() {
                         if let Some(event) = data.take() {
-                            assert_eq!(
-                                id,
-                                event["seq"].as_i64(),
-                                "SSE id must be the sequence, not plan revision"
-                            );
+                            if event["type"] == "hello" {
+                                assert!(
+                                    id.is_none(),
+                                    "hello snapshot must not advance Last-Event-ID"
+                                );
+                            } else if event["seq"].as_i64().is_some() {
+                                assert_eq!(id, event["seq"].as_i64(), "event IDs follow sequence");
+                            }
                             return event;
                         }
                         id = None;
@@ -6610,6 +6758,24 @@ mod tests {
             fx.server = make_server(&fx.project, 0).unwrap();
             let server = Arc::clone(&fx.server);
             std::thread::spawn(move || server.serve_forever());
+        }
+
+        #[test]
+        fn hello_snapshot_does_not_advance_cursor_before_replayed_events() {
+            let fx = fixture("hello-cursor");
+            let sid = fx.create_session();
+            let controller = fx.server.hub().controller(&sid).unwrap();
+            controller.emit(obj(json!({"type":"text", "delta":"first"})));
+            controller.emit(obj(json!({"type":"text", "delta":"second"})));
+            let mut stream = PlanEventStream::open(&fx, &sid, "?after=0", None);
+            let hello = stream.next();
+            assert_eq!(hello["seq"], 2);
+            let first = stream.next();
+            let second = stream.next();
+            assert_eq!(first["seq"], 1);
+            assert_eq!(second["seq"], 2);
+            assert_eq!(first["type"], "text");
+            assert_eq!(second["type"], "text");
         }
 
         #[test]

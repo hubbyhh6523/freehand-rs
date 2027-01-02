@@ -74,7 +74,10 @@
     "New terminal": "新建终端", "Interrupt": "中断", "Clear screen": "清屏", "Close terminal…": "关闭终端…",
     "Terminal input": "终端输入", "Connect / reload": "连接 / 重载", "Open in browser": "在浏览器中打开",
     "Desktop": "桌面", "Mobile": "手机", "Local development server": "本地开发服务器",
-    "Running": "运行中", "Failed / interrupted": "失败 / 中断", "Needs review": "待查看", "All": "全部",
+    "Background jobs": "后台作业", "Background command": "后台命令", "Subtask": "子任务",
+    "Queued": "排队中", "Stopping": "正在停止", "Completed": "已完成", "Failed": "失败",
+    "Cancelled": "已取消", "Unknown": "状态未知", "Stop job": "停止作业",
+    "Stop the entire session": "停止整个会话", "Running": "运行中", "Failed / interrupted": "失败 / 中断", "Needs review": "待查看", "All": "全部",
     "Mark reviewed": "标记已查看", "Stop": "停止", "Clean up…": "清理…", "Restore": "恢复",
     "Delete permanently…": "永久删除…", "Trash is empty.": "废纸篓为空。", "No managed workspaces yet.": "暂无托管工作空间。",
     "This month": "本月", "Last 7 days": "最近 7 天", "All time": "全部时间", "Protocol": "协议",
@@ -258,6 +261,7 @@
     [/^Reconnecting (\d+\/\d+)$/, "正在重新连接 $1"],
     [/^Retrying request (\d+\/\d+)$/, "正在重试请求 $1"],
     [/^Retrying empty reply (\d+\/\d+)$/, "正在重试空回复 $1"],
+    [/^Possibly no progress for (\d+) seconds$/, "疑似无进展 $1 秒"],
     [/^Changes since “(.+)”$/, "自“$1”以来的改动"], [/^(\d+) files? · $/, "$1 个文件 · "],
     [/^ since “(.+)”$/, " 自“$1”以来"],
     [/^Worked for (.+)$/, "已工作 $1"], [/^(\d+) commands?$/, "$1 条命令"], [/^(\d+) failed$/, "$1 条失败"],
@@ -268,14 +272,24 @@
   const translate = (source) => {
     const key = source.trim();
     if (zh[key]) return zh[key];
+    const queued = key.match(/^(\d+) messages queued$/);
+    if (queued) return `${queued[1]} 条消息排队`;
     for (const [re, to] of patterns) if (re.test(key)) return key.replace(re, to);
     return null;
   };
-  Object.assign(zh, { "No conversations yet": "还没有会话", "No sessions yet": "还没有会话", "High": "高",
+  Object.assign(zh, {
+    "Working": "处理中", "Working elsewhere": "正在其他窗口处理", "Stopping": "正在停止",
+    "Retrying": "正在重试", "Idle": "空闲", "Status unknown": "状态未知",
+    "messages queued": "条消息排队", "Active command": "活动命令", "Active subagent call": "活动子代理调用",
+    "Duration unknown": "耗时未知", "Recent context unknown": "最近上下文未知",
+    "Recent context ~": "最近已知上下文约", "over window": "超过窗口",
+    "No conversations yet": "还没有会话", "No sessions yet": "还没有会话", "High": "高",
     "Medium": "中", "Low": "低", "Minimal": "最低", "Max": "最高", "Extra high": "极高" });
   // What a walk through every page in Chinese still found in English: page bodies, tooltips, the pickers.
   Object.assign(zh, {
-    "Context": "上下文", "Hide the sidebar": "隐藏侧栏", "Close the sidebar": "关闭侧栏",
+    "Context": "上下文", "Stopping": "正在停止", "Retrying": "正在重试",
+    "Elsewhere": "在其他位置运行", "Recovery required": "需要恢复",
+    "Possibly no progress for": "疑似无进展", "Hide the sidebar": "隐藏侧栏", "Close the sidebar": "关闭侧栏",
     "Show the sidebar": "显示侧栏", "New conversation without a project": "新建不属于项目的会话",
     "Add a project": "添加项目", "Add a project: a folder to work in": "添加项目：选择一个工作文件夹",
     "Resize sessions sidebar": "调整侧栏宽度", "Resize details panel": "调整侧边面板宽度",
@@ -565,6 +579,18 @@
   const chromeTranslate = (source, element, attribute = null) => {
     if (source == null) return null;
     const text = source.trim();
+    if (element.closest("#session-status")) {
+      if (attribute === "aria-label" && text === "Session status") return "会话状态";
+      if (attribute === "title" || attribute === "aria-label") {
+        if (text.startsWith("Most recently reported context estimate; may lag behind the current conversation."))
+          return "最近一次报告的上下文估值；可能滞后于当前对话。点击可查看近似组成。";
+        return null;
+      }
+      if (text === "messages queued") return "条消息排队";
+      const recent = text.match(/^Recent context ~(.*) \/ (.*) \((\d+)%\)( · over window)?$/);
+      if (recent) return `最近已知上下文约 ${recent[1]} / ${recent[2]}（${recent[3]}%）${recent[4] ? " · 超过窗口" : ""}`;
+      return translate(source);
+    }
     if (element.closest("#log .step > summary > .status")) {
       const titles = {
         "Duration supplied by the server.": "耗时由服务器提供。",
@@ -644,7 +670,7 @@
   // Conversation content and tool-provided text remain untouched, even under another chrome root.
   const excluded = "#log .say,#log .you,.plan-step-title,.cmd,.raw-command,.tool-output,code,pre,.math,textarea,.file-name,.commit-row,"
     + ".palette-option,#title,.terminal-screen,.d-body,.diagnostic,.model-status,#next-question-text,.raw";
-  const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
+  const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#session-status,#notice,#toasts,.termdock,#log .welcome,"
     + "#log details.work > summary,#log .turn > summary,#log .trace-card > summary,#log .trace-thought,"
     + "#log .step > summary > .status,#log .step > summary > .trace-view,"
     + "#log .turn-usage,#session-elapsed,#log .retry-status,#log .transport-warning,"

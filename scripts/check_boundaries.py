@@ -449,6 +449,10 @@ def _routes_in_region(lines, first_line, method, workbench_actions, session_acti
             add("/api/sessions/{}", m.start())
         elif seg2 == "sessions" and length == 4 and tail is None:
             add("/api/sessions/{}/{}", m.start(), session_actions)
+        elif seg2 == "sessions" and length == 5:
+            add("/api/sessions/{}/jobs/stop", m.start())
+        elif seg2 == "sessions" and length == 6:
+            add("/api/sessions/{}/jobs/{}/stop", m.start())
         elif tail is not None:
             add(f"/api/{seg2}/{{}}/{tail}", m.start())
         else:
@@ -815,7 +819,7 @@ def extract_sse():
     rust_types, rust_fields = set(), set(_SSE_ENVELOPE_FIELDS)
     for fname in ("control.rs", "server.rs"):
         raw = blank_test_mods_raw((SRC / fname).read_text(encoding="utf-8"))
-        for m in re.finditer(r"obj\(json!\(\{", raw):
+        for m in re.finditer(r"obj\(\s*json!\(\{", raw):
             open_index = m.end() - 1
             body = raw[open_index : _json_object_end(raw, open_index)]
             keys = _json_top_keys(body)

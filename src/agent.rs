@@ -11,7 +11,7 @@
 //! raising; `main()` crash handling lives with the CLI slice; auth refresh/Google tokens are the
 //! auth slice (see auth.rs). Prompt and tool text are byte-identical to the baseline.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::io::{Read as _, Write as _};
@@ -2380,6 +2380,7 @@ pub fn retry_delay(attempt: i64) -> f64 {
 #[derive(Debug)]
 pub enum AgentError {
     Cancelled,
+    CallCancelled,
     SessionBusy(String),
     Other(String),
 }
@@ -2388,6 +2389,7 @@ impl fmt::Display for AgentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cancelled => write!(f, "cancelled"),
+            Self::CallCancelled => write!(f, "tool call cancelled"),
             Self::SessionBusy(m) | Self::Other(m) => write!(f, "{m}"),
         }
     }
@@ -2476,6 +2478,11 @@ struct StreamState {
     compacting: bool,
 }
 
+struct ActiveCall {
+    token: CancellationToken,
+    pid: Option<i32>,
+}
+
 pub struct Shared {
     cancel: Mutex<CancellationToken>,
     inbox: Mutex<Vec<(String, Vec<Value>)>>,
@@ -2488,6 +2495,7 @@ pub struct Shared {
     req: Mutex<Option<i64>>,
     accounted: Mutex<Vec<Value>>,
     proc_pid: Mutex<Option<i32>>,
+    active_calls: Mutex<HashMap<String, ActiveCall>>,
     #[cfg(all(test, target_os = "linux"))]
     timeout_failure: Mutex<Option<TimeoutFailure>>,
     #[cfg(all(test, target_os = "linux"))]
@@ -2523,6 +2531,7 @@ impl Shared {
             req: Mutex::new(None),
             accounted: Mutex::new(Vec::new()),
             proc_pid: Mutex::new(None),
+            active_calls: Mutex::new(HashMap::new()),
             #[cfg(all(test, target_os = "linux"))]
             timeout_failure: Mutex::new(None),
             #[cfg(all(test, target_os = "linux"))]
@@ -2616,15 +2625,79 @@ impl Shared {
         self.cancel.lock().unwrap().is_cancelled()
     }
 
-    /// Stop the running turn from another thread (control.interrupt): cut the model
-    /// response, kill the running command.
-    pub fn cancel(&self) {
-        // Serialize cancellation with leader reaping and registration. If the
-        // group is still registered, signal it before its leader can be reaped.
-        let active = self.proc_pid.lock().unwrap();
-        self.token().cancel();
-        if let Some(pid) = *active {
+    /// Register one tool invocation independently from the enclosing turn.
+    fn register_call(&self, call_id: &str) -> CancellationToken {
+        let token = self.token().child_token();
+        self.active_calls.lock().unwrap().insert(
+            call_id.to_string(),
+            ActiveCall {
+                token: token.clone(),
+                pid: None,
+            },
+        );
+        token
+    }
+
+    fn register_child_call(&self, call_id: &str, parent: &CancellationToken) -> CancellationToken {
+        let token = parent.child_token();
+        self.active_calls.lock().unwrap().insert(
+            call_id.to_string(),
+            ActiveCall {
+                token: token.clone(),
+                pid: None,
+            },
+        );
+        token
+    }
+
+    fn finish_call(&self, call_id: &str) {
+        self.active_calls.lock().unwrap().remove(call_id);
+    }
+
+    fn register_call_pid(&self, call_id: &str, pid: i32) {
+        let mut calls = self.active_calls.lock().unwrap();
+        if let Some(call) = calls.get_mut(call_id) {
+            call.pid = Some(pid);
+            if call.token.is_cancelled() {
+                kill_group(pid);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_test_call(&self, call_id: &str) -> CancellationToken {
+        self.register_call(call_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_test_call(&self, call_id: &str) {
+        self.finish_call(call_id);
+    }
+
+    /// Cancel one owned tool invocation. False means the call is not active.
+    pub(crate) fn cancel_call(&self, call_id: &str) -> bool {
+        // Hold ownership through signalling so the group cannot be reaped/reused first.
+        let calls = self.active_calls.lock().unwrap();
+        let Some(call) = calls.get(call_id) else {
+            return false;
+        };
+        call.token.cancel();
+        if let Some(pid) = call.pid {
             kill_group(pid);
+        }
+        true
+    }
+
+    /// Stop the running turn from another thread (control.interrupt): cut the model
+    /// response and cancel every active invocation, without changing single-call stop.
+    pub fn cancel(&self) {
+        self.token().cancel();
+        let calls = self.active_calls.lock().unwrap();
+        for call in calls.values() {
+            call.token.cancel();
+            if let Some(pid) = call.pid {
+                kill_group(pid);
+            }
         }
     }
 
@@ -2764,6 +2837,7 @@ pub(crate) struct UiTurnTrace {
     attempts: u64,
     failed: bool,
     samples: Vec<Value>,
+    context_snapshot: Option<Value>,
 }
 
 impl UiTurnTrace {
@@ -2797,8 +2871,12 @@ impl UiTurnTrace {
                 }
             }
         }
-        json!({"turn_id": self.id, "duration_ms": duration_ms,
-               "usage": fields, "usage_complete": complete})
+        let mut summary = obj(json!({"turn_id": self.id, "duration_ms": duration_ms,
+               "usage": fields, "usage_complete": complete}));
+        if let Some(snapshot) = &self.context_snapshot {
+            summary.insert("context_snapshot".into(), snapshot.clone());
+        }
+        Value::Object(summary)
     }
 }
 
@@ -9997,6 +10075,147 @@ impl Agent {
         self.account_inner(&json!({"usage": usage}), true);
     }
 
+    fn context_snapshot_from_report(&self, resp: &Value) -> Value {
+        let reported = resp.get("_reported_usage").cloned().unwrap_or_else(|| {
+            providers::reported_usage(resp.get("usage").unwrap_or(&Value::Null), "responses")
+        });
+        let imported = if self.provider.descriptor().reports_imported_context
+            || self.cfg.get("provider").and_then(Value::as_str) == Some(providers::COPILOT)
+        {
+            resp.get("_provider_context_tokens")
+                .and_then(Value::as_i64)
+                .filter(|v| *v >= 0)
+        } else {
+            None
+        };
+        let input_total = reported
+            .get("input_total")
+            .and_then(Value::as_i64)
+            .filter(|v| *v >= 0);
+        let summed = (|| {
+            let fresh = reported.get("fresh_input")?.as_i64()?;
+            let read = reported.get("cache_read")?.as_i64()?;
+            let write = reported.get("cache_write")?.as_i64()?;
+            if fresh < 0 || read < 0 || write < 0 {
+                return None;
+            }
+            fresh.checked_add(read)?.checked_add(write)
+        })();
+        let cache_denominator = input_total.or(summed);
+        let tokens = imported.or(cache_denominator);
+        let source = if imported.is_some() {
+            "provider_context"
+        } else {
+            "provider_report"
+        };
+        let precision = if tokens.is_some() { "exact" } else { "unknown" };
+        let window = self
+            .cfg
+            .get("context_window")
+            .and_then(Value::as_i64)
+            .filter(|v| *v > 0);
+        let provider_limit = (self.provider == Provider::Copilot
+            && self.copilot_applied.as_ref()
+                == Some(&(
+                    self.cfg.get("model").cloned().unwrap_or(Value::Null),
+                    window.map(|w| json!(w)),
+                )))
+        .then(|| self.meta.get("copilot_window").and_then(Value::as_object))
+        .flatten()
+        .filter(|sample| sample.get("model") == self.cfg.get("model"))
+        .and_then(|sample| sample.get("limit"))
+        .and_then(Value::as_i64)
+        .filter(|limit| *limit > 0);
+        let measured_window = provider_limit == window && provider_limit.is_some();
+        let mut snapshot = obj(json!({
+            "sampled_at": now_ms(),
+            "source": source,
+            "precision": precision,
+            "stale": false,
+            "window_source": if measured_window { "provider_report" } else { "configuration" },
+            "window_precision": if measured_window { "exact" } else { "declared" }
+        }));
+        if let Some(tokens) = tokens {
+            snapshot.insert("tokens".into(), json!(tokens));
+        }
+        if let Some(window) = window {
+            snapshot.insert("window".into(), json!(window));
+        }
+        if let Some(request_id) = &self.ui_request_id {
+            snapshot.insert("request_id".into(), json!(request_id));
+        }
+
+        let mut breakdown = Map::new();
+        for (name, key) in [
+            ("fresh_input", "fresh_input"),
+            ("cache_read", "cache_read"),
+            ("cache_write", "cache_write"),
+        ] {
+            if let Some(value) = reported
+                .get(key)
+                .and_then(Value::as_i64)
+                .filter(|v| *v >= 0)
+            {
+                breakdown.insert(
+                    name.into(),
+                    json!({"tokens": value, "source": "provider_report", "precision": "exact"}),
+                );
+            }
+        }
+        if !breakdown.is_empty() {
+            snapshot.insert("breakdown".into(), Value::Object(breakdown));
+        }
+
+        let read = reported
+            .get("cache_read")
+            .and_then(Value::as_i64)
+            .filter(|v| *v >= 0);
+        let write = reported
+            .get("cache_write")
+            .and_then(Value::as_i64)
+            .filter(|v| *v >= 0);
+        if read.is_some() || write.is_some() || tokens.is_some() {
+            let mut cache = obj(json!({
+                "scope": "request_input",
+                "source": "provider_report",
+                "precision": "exact",
+                "fields_complete": cache_denominator.is_some() && read.is_some() && write.is_some()
+            }));
+            if let Some(read) = read {
+                cache.insert("read".into(), json!(read));
+            }
+            if let Some(write) = write {
+                cache.insert("write".into(), json!(write));
+            }
+            if let Some(denominator) = cache_denominator {
+                cache.insert("denominator".into(), json!(denominator));
+            }
+            snapshot.insert("cache".into(), Value::Object(cache));
+        }
+        Value::Object(snapshot)
+    }
+
+    fn estimated_context_snapshot(&self, tokens: i64, source: &str) -> Value {
+        let mut snapshot = obj(json!({
+            "tokens": tokens.max(0),
+            "sampled_at": now_ms(),
+            "source": source,
+            "precision": "estimated",
+            "stale": false,
+            "window_source": "configuration",
+            "window_precision": "declared"
+        }));
+        if let Some(window) = self
+            .cfg
+            .get("context_window")
+            .and_then(Value::as_i64)
+            .filter(|v| *v > 0)
+        {
+            snapshot.insert("window".into(), json!(window));
+        }
+        Value::Object(snapshot)
+    }
+
     fn account_inner(&mut self, resp: &Value, keepalive: bool) {
         let u = resp.get("usage").cloned().unwrap_or_else(|| json!({}));
         let inp = py_int(u.get("input_tokens"), 0);
@@ -10074,6 +10293,11 @@ impl Agent {
         };
         self.meta
             .insert("last_context_tokens".into(), json!(context.unwrap_or(inp)));
+        let context_snapshot = self.context_snapshot_from_report(resp);
+        if !self.compacting {
+            self.meta
+                .insert("context_snapshot".into(), context_snapshot.clone());
+        }
         self.context_est = None;
         let latency = py_float(resp.get("_latency_s"), 0.0);
         let total_latency = ((self.meta_f64("model_latency_s") + latency) * 10.0).round() / 10.0;
@@ -10127,10 +10351,12 @@ impl Agent {
             let persisted = self.try_journal(
                 "usage_request",
                 obj(json!({"turn_id": turn_id, "request_id": self.ui_request_id,
-                "sample_id": sample_id, "reported_usage": sample})),
+                "sample_id": sample_id, "reported_usage": sample,
+                "context_snapshot": context_snapshot})),
             );
             if let Some(trace) = self.ui_turn.as_mut() {
                 trace.samples.push(Value::Object(sample));
+                trace.context_snapshot = Some(context_snapshot.clone());
                 if !persisted {
                     trace.failed = true;
                 }
@@ -10338,6 +10564,12 @@ impl Agent {
             &self.tools,
             &self.meta,
         ));
+        if let Some(tokens) = self.context_est {
+            self.meta.insert(
+                "context_snapshot".into(),
+                self.estimated_context_snapshot(tokens, "compaction_estimate"),
+            );
+        }
         self.edited_pending = true;
         self.save_transcript(true);
         self.save_meta();
@@ -12322,7 +12554,8 @@ impl Agent {
     /// Direct callers receive the same normalization and validation as local dispatch.
     pub async fn tool_bash(&mut self, args: &Map<String, Value>, k: usize) -> AgentResult<String> {
         let observation = BashAliasObservation::capture_map(self, Some("bash"), args);
-        self.tool_bash_observed(args, k, observation).await
+        let token = self.shared.token();
+        self.tool_bash_observed(args, k, observation, token).await
     }
 
     async fn tool_bash_observed(
@@ -12330,6 +12563,7 @@ impl Agent {
         args: &Map<String, Value>,
         k: usize,
         mut observation: BashAliasObservation,
+        call_token: CancellationToken,
     ) -> AgentResult<String> {
         let mut normalized = Value::Object(args.clone());
         normalize_tool_arguments(Some("bash"), &mut normalized);
@@ -12344,6 +12578,13 @@ impl Agent {
         if let Some(gate) = self.tools_gate.clone() {
             while !gate.load(Ordering::SeqCst) {
                 self.check_cancel()?;
+                if call_token.is_cancelled() {
+                    return Err(if self.shared.is_cancelled() {
+                        AgentError::Cancelled
+                    } else {
+                        AgentError::CallCancelled
+                    });
+                }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
@@ -12474,9 +12715,20 @@ impl Agent {
         observation.dispatched(&cmd, timeout);
         drop(observation);
         let pid = child.id() as i32;
-        *self.shared.proc_pid.lock().unwrap() = Some(pid);
+        let call_id = self
+            .shared
+            .tool_trace()
+            .map(|trace| trace.call_id)
+            .unwrap_or_default();
+        self.shared.register_call_pid(&call_id, pid);
+        {
+            let mut active = self.shared.proc_pid.lock().unwrap();
+            if active.is_none() {
+                *active = Some(pid);
+            }
+        }
         let mut cancel_killed = false;
-        if self.shared.is_cancelled() {
+        if self.shared.is_cancelled() || call_token.is_cancelled() {
             kill_group(pid);
             cancel_killed = true;
         }
@@ -12504,7 +12756,7 @@ impl Agent {
         let (rc, exit_state) = loop {
             #[cfg(target_os = "linux")]
             if let Some(until) = timeout_grace {
-                if self.shared.is_cancelled() {
+                if self.shared.is_cancelled() || call_token.is_cancelled() {
                     kill_group(pid);
                     cancel_killed = true;
                     timeout_grace = None;
@@ -12562,10 +12814,14 @@ impl Agent {
             // try_wait reaps the leader. The canceller holds this same lock while
             // signalling the group.
             let status = {
-                let mut active = self.shared.proc_pid.lock().unwrap();
+                let mut calls = self.shared.active_calls.lock().unwrap();
                 let status = child.try_wait();
                 if !matches!(&status, Ok(None)) {
-                    *active = None;
+                    calls.remove(&call_id);
+                    let mut active = self.shared.proc_pid.lock().unwrap();
+                    if *active == Some(pid) {
+                        *active = None;
+                    }
                 }
                 status?
             };
@@ -12574,6 +12830,8 @@ impl Agent {
                 // Unregister while cancellation is excluded. The unreaped child pins
                 // the group ID until this point; no later cancellation may signal it.
                 {
+                    let mut calls = self.shared.active_calls.lock().unwrap();
+                    calls.remove(&call_id);
                     let mut active = self.shared.proc_pid.lock().unwrap();
                     if *active == Some(pid) {
                         *active = None;
@@ -12615,7 +12873,10 @@ impl Agent {
                     let now = Instant::now();
                     if now >= deadline && !killed {
                         #[cfg(target_os = "linux")]
-                        if !cancel_killed && !self.shared.is_cancelled() {
+                        if !cancel_killed
+                            && !self.shared.is_cancelled()
+                            && !call_token.is_cancelled()
+                        {
                             if let Some(call) = health_call.take() {
                                 call.on_timeout();
                             }
@@ -12647,7 +12908,7 @@ impl Agent {
                         #[cfg(not(target_os = "linux"))]
                         kill_group(pid);
                     }
-                    if self.shared.is_cancelled() && !cancel_killed {
+                    if (self.shared.is_cancelled() || call_token.is_cancelled()) && !cancel_killed {
                         if refresh.take().is_some() {
                             self.last_wire = None;
                         }
@@ -12731,6 +12992,10 @@ impl Agent {
         // file actually passed to the child; do not infer source stability.
         let archive_identity = file.metadata().ok();
         drop(file);
+        self.shared.finish_call(&call_id);
+        if call_token.is_cancelled() && !self.shared.is_cancelled() {
+            return Err(AgentError::CallCancelled);
+        }
         self.check_cancel()?; // cancel() killed it: the turn ends, output is not shown
         self.shared.set_tool_state(if killed {
             ToolState::TimedOut
@@ -12922,6 +13187,15 @@ impl Agent {
     /// session cancels the children (they share its cancellation token); one child's
     /// failure is reported in its slot and does not stop the others.
     pub async fn tool_spawn_subagent(&mut self, args: &Map<String, Value>) -> AgentResult<String> {
+        self.tool_spawn_subagent_call(args, self.shared.token())
+            .await
+    }
+
+    async fn tool_spawn_subagent_call(
+        &mut self,
+        args: &Map<String, Value>,
+        call_token: CancellationToken,
+    ) -> AgentResult<String> {
         if self.subagent_depth > 0 {
             self.shared.set_tool_state(ToolState::Failed);
             return Ok(
@@ -12980,16 +13254,40 @@ impl Agent {
             ));
             dirs.push(dir.to_string_lossy().into_owned());
             let child = self.child_agent(&dir, model.as_deref());
+            let call_id = self
+                .shared
+                .tool_trace()
+                .map(|trace| trace.call_id)
+                .unwrap_or_default();
+            let job_id = format!("{call_id}:{index}");
+            let token = self.shared.register_child_call(&job_id, &call_token);
+            self.observe(
+                "job_start",
+                json!({"job_id":job_id,"kind":"subtask",
+                "label":format!("Subtask {}", index + 1),"state":"queued",
+                "started_at":now_ms() as f64 / 1000.0,"stop_capability":true}),
+            );
+            let shared = Arc::clone(&self.shared);
             let slots = slots.clone();
-            let token = self.shared.token();
             let (tx, rx) = tokio::sync::oneshot::channel();
             receivers.push(rx);
             std::thread::spawn(move || {
                 let outcome = (|| -> Result<(String, bool), AgentError> {
                     let mut child = child?;
+                    *child.shared.cancel.lock().unwrap() = token.clone();
                     if !slots.acquire(&token) {
-                        return Err(AgentError::Cancelled);
+                        return Err(if shared.is_cancelled() {
+                            AgentError::Cancelled
+                        } else {
+                            AgentError::CallCancelled
+                        });
                     }
+                    shared.observe(
+                        "job_start",
+                        &json!({"job_id":job_id,"kind":"subtask",
+                        "label":format!("Subtask {}", index + 1),"state":"running",
+                        "stop_capability":true}),
+                    );
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -13009,10 +13307,29 @@ impl Agent {
                                 success,
                             ))
                         }
+                        Err(AgentError::Cancelled)
+                            if !shared.is_cancelled() && token.is_cancelled() =>
+                        {
+                            Err(AgentError::CallCancelled)
+                        }
                         Err(AgentError::Cancelled) => Err(AgentError::Cancelled),
                         Err(e) => Ok((format!("[subagent failed] {e}"), false)),
                     }
                 })();
+                let terminal = match &outcome {
+                    Ok((_, true)) => "completed",
+                    Ok((_, false)) => "failed",
+                    Err(AgentError::Cancelled | AgentError::CallCancelled) => "cancelled",
+                    Err(_) => "failed",
+                };
+                // Publish terminal state while ownership is still registered so a concurrent
+                // stop can observe the terminal transition rather than infer process death.
+                shared.observe(
+                    "job_end",
+                    &json!({"job_id":job_id,"state":terminal,
+                    "ended_at":now_ms() as f64 / 1000.0,"stop_capability":false}),
+                );
+                shared.finish_call(&job_id);
                 let _ = tx.send(outcome);
             });
         }
@@ -13023,6 +13340,10 @@ impl Agent {
                 Ok(Ok((text, success))) => {
                     all_succeeded &= success;
                     results.push(text);
+                }
+                Ok(Err(AgentError::CallCancelled)) => {
+                    all_succeeded = false;
+                    results.push("[subagent cancelled]".to_string());
                 }
                 Ok(Err(AgentError::Cancelled)) => return Err(AgentError::Cancelled),
                 Ok(Err(e)) => {
@@ -13428,6 +13749,7 @@ impl Agent {
             attempts: 0,
             failed: false,
             samples: Vec::new(),
+            context_snapshot: None,
         });
         if !self.try_journal(
             "user",
@@ -13490,7 +13812,7 @@ impl Agent {
         };
         // The pre-compaction history, while a compacted continuation is
         // still unverified by an accepted request.
-        let mut rollback: Option<(Vec<Value>, bool)> = None;
+        let mut rollback: Option<(Vec<Value>, bool, Option<Value>)> = None;
         loop {
             let max_turns = self
                 .cfg
@@ -13529,7 +13851,7 @@ impl Agent {
                 let image_count = images.len();
                 parts.extend(images);
                 let item = self.provider_user(parts);
-                if let Some((items, _)) = rollback.as_mut() {
+                if let Some((items, _, _)) = rollback.as_mut() {
                     // A message arrived while the forced summary was running.
                     items.push(item.clone());
                 }
@@ -13546,8 +13868,9 @@ impl Agent {
             // exact pre-compaction state for a possible rollback.
             let edited_before = self.edited_pending;
             if rollback.is_none() {
+                let snapshot_before = self.meta.get("context_snapshot").cloned();
                 if let Some(before) = self.compact_context(false).await? {
-                    rollback = Some((before, edited_before));
+                    rollback = Some((before, edited_before, snapshot_before));
                 }
             }
             if let Some(reason) = self.budget_stop() {
@@ -13591,8 +13914,9 @@ impl Agent {
                     }
                     if compaction::overflow(Some(exc.status), exc.code.as_deref(), &exc.body) {
                         if rollback.is_none() {
+                            let snapshot_before = self.meta.get("context_snapshot").cloned();
                             if let Some(before) = self.compact_context(true).await? {
-                                rollback = Some((before, edited_before));
+                                rollback = Some((before, edited_before, snapshot_before));
                                 continue;
                             }
                         }
@@ -13601,7 +13925,15 @@ impl Agent {
                     if rollback.is_some() && exc.rejects_transcript_edit() {
                         // Retrying the restored, over-threshold history would
                         // pay for the same summary again.
-                        let (items, edited_pending) = rollback.take().unwrap();
+                        let (items, edited_pending, snapshot_before) = rollback.take().unwrap();
+                        match snapshot_before {
+                            Some(snapshot) => {
+                                self.meta.insert("context_snapshot".into(), snapshot);
+                            }
+                            None => {
+                                self.meta.remove("context_snapshot");
+                            }
+                        }
                         self.items = items;
                         self.edited_pending = edited_pending;
                         let merge_queue = self.compaction_handoff_snapshot.is_some();
@@ -13881,6 +14213,7 @@ impl Agent {
                 let k = index + 1;
                 self.check_cancel()?;
                 let trace = self.shared.begin_tool_trace();
+                let call_token = self.shared.register_call(&trace.call_id);
                 let name = call.get("name").and_then(Value::as_str).map(str::to_string);
                 let (mut args, mut result) = match call.get("arguments") {
                     Some(Value::String(s)) if !s.is_empty() => {
@@ -13979,17 +14312,26 @@ impl Agent {
                                         &args_obj,
                                         k,
                                         alias_observation.take().expect("bash observation exists"),
+                                        call_token.clone(),
                                     )
                                     .await
                                 }
                                 "read_output_snapshot" => self.tool_read_output_snapshot(&args_obj),
-                                _ => self.tool_spawn_subagent(&args_obj).await,
+                                _ => {
+                                    self.tool_spawn_subagent_call(&args_obj, call_token.clone())
+                                        .await
+                                }
                             };
                             match outcome {
                                 Ok(result) => {
                                     result_produced = true;
                                     tool_state = self.shared.tool_state();
                                     result
+                                }
+                                Err(AgentError::CallCancelled) => {
+                                    result_produced = true;
+                                    tool_state = ToolState::Cancelled;
+                                    "[cancelled]".to_string()
                                 }
                                 Err(AgentError::Cancelled) => {
                                     self.finish_tool_boundary(
@@ -13998,6 +14340,7 @@ impl Agent {
                                         None,
                                         ToolState::Cancelled,
                                     );
+                                    self.shared.finish_call(&trace.call_id);
                                     return Err(AgentError::Cancelled);
                                 }
                                 Err(e) => {
@@ -14029,6 +14372,7 @@ impl Agent {
                 }
                 self.items.push(item);
                 self.finish_tool_boundary(name.as_deref(), &args, Some(&result), tool_state);
+                self.shared.finish_call(&trace.call_id);
             }
             // The next disposable Copilot session imports the new tool output
             // too. Keep this estimate out of billing (upstream 25f2c75).
@@ -14623,6 +14967,47 @@ impl Drop for SessionLock {
 }
 
 #[cfg(test)]
+mod call_cancellation_tests {
+    use super::*;
+
+    #[test]
+    fn cancelling_one_registered_call_does_not_cancel_its_sibling_or_turn() {
+        let shared = Shared::new();
+        let first = shared.register_call("first");
+        let second = shared.register_call("second");
+        assert!(shared.cancel_call("first"));
+        assert!(first.is_cancelled());
+        assert!(!second.is_cancelled());
+        assert!(!shared.is_cancelled());
+        assert!(!shared.cancel_call("unknown"));
+    }
+
+    #[test]
+    fn turn_cancellation_propagates_to_every_registered_call() {
+        let shared = Shared::new();
+        let first = shared.register_call("first");
+        let second = shared.register_call("second");
+        shared.cancel();
+        assert!(first.is_cancelled());
+        assert!(second.is_cancelled());
+        assert!(shared.is_cancelled());
+    }
+
+    #[test]
+    fn child_call_cancellation_is_independent_and_parent_propagates() {
+        let shared = Shared::new();
+        let parent = shared.register_call("parent");
+        let child = shared.register_child_call("parent:0", &parent);
+        assert!(shared.cancel_call("parent:0"));
+        assert!(child.is_cancelled());
+        assert!(!parent.is_cancelled());
+        let sibling = shared.register_child_call("parent:1", &parent);
+        parent.cancel();
+        assert!(sibling.is_cancelled());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn credential_probe_constructor_has_no_read_observation_stream() {
@@ -15204,8 +15589,11 @@ mod tests {
             .map(PathBuf::from)
             .or_else(|| {
                 current.ancestors().find_map(|path| {
-                    (path.file_name().and_then(|name| name.to_str()) == Some("debug"))
-                        .then(|| path.join("freehand-gap-report"))
+                    matches!(
+                        path.file_name().and_then(|name| name.to_str()),
+                        Some("debug" | "release")
+                    )
+                    .then(|| path.join("freehand-gap-report"))
                 })
             })
             .expect("locate freehand-gap-report");
@@ -15781,6 +16169,7 @@ mod tests {
             attempts: 0,
             failed: false,
             samples: vec![],
+            context_snapshot: None,
         });
         agent.meta.insert("turn".into(), json!(7));
         *agent.shared.req.lock().unwrap() = Some(2);
@@ -15830,6 +16219,7 @@ mod tests {
             attempts: 0,
             failed: false,
             samples: vec![],
+            context_snapshot: None,
         });
         let events = Arc::new(Mutex::new(Vec::<Value>::new()));
         let received = events.clone();
@@ -16303,6 +16693,7 @@ mod tests {
                 json!({"fresh_input": 50, "output": 7, "cache_read": 30, "cache_write": 20, "reasoning": 2}),
                 json!({"fresh_input": 10, "output": 3, "cache_read": 5, "cache_write": 0}),
             ],
+            context_snapshot: None,
         };
         let summary = turn.summary_with_duration(61_234);
         assert_eq!(summary["duration_ms"], 61_234);
@@ -16325,6 +16716,138 @@ mod tests {
         turn.attempts = 1;
         turn.samples.push(json!({}));
         assert_eq!(turn.summary_with_duration(0)["usage_complete"], false);
+    }
+
+    #[test]
+    fn stage5_context_snapshot_preserves_provider_fields_zero_cache_and_billing() {
+        let (h, _) = session("stage5-snapshot", json!({"context_window": 1000}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.cfg.insert("context_window".into(), json!(1000));
+        agent.ui_request_id = Some("req-stage5".into());
+        agent.ui_turn = Some(UiTurnTrace {
+            id: "turn-stage5".into(),
+            started: Instant::now(),
+            attempts: 1,
+            failed: false,
+            samples: Vec::new(),
+            context_snapshot: None,
+        });
+        let mut report = json!({
+            "usage": {"input_tokens": 90, "output_tokens": 0,
+                "input_tokens_details": {"cached_tokens": 20, "cache_write_tokens": 0}},
+            "_reported_usage": {"input_total": 90, "cache_read": 20, "cache_write": 0, "output": 0}
+        });
+        agent.account(&report);
+        let snapshot = agent.meta["context_snapshot"].clone();
+        assert_eq!(snapshot["tokens"], 90);
+        assert_eq!(snapshot["window"], 1000);
+        assert_eq!(snapshot["source"], "provider_report");
+        assert_eq!(snapshot["precision"], "exact");
+        assert_eq!(snapshot["request_id"], "req-stage5");
+        assert_eq!(snapshot["breakdown"]["cache_read"]["tokens"], 20);
+        assert_eq!(snapshot["breakdown"]["cache_write"]["tokens"], 0);
+        assert_eq!(snapshot["cache"]["scope"], "request_input");
+        assert_eq!(snapshot["cache"]["denominator"], 90);
+        assert_eq!(agent.meta["input_tokens"], 90);
+        assert_eq!(agent.meta["cached_tokens"], 20);
+        assert_eq!(agent.meta["output_tokens"], 0);
+        assert_eq!(
+            agent.ui_turn.as_ref().unwrap().summary_with_duration(0)["context_snapshot"],
+            snapshot
+        );
+
+        report["_reported_usage"] = json!({"input_total": 0, "output": 0});
+        agent.ui_request_id = Some("req-zero".into());
+        agent.account(&report);
+        assert_eq!(agent.meta["context_snapshot"]["tokens"], 0);
+        assert!(agent.meta["context_snapshot"]["breakdown"]
+            .get("cache_read")
+            .is_none());
+        assert_eq!(agent.meta["cost_usd"], 0.00144);
+
+        report["_reported_usage"] = json!({"output": 2});
+        agent.ui_request_id = Some("req-missing".into());
+        agent.account(&report);
+        assert!(agent.meta["context_snapshot"].get("tokens").is_none());
+        assert_eq!(agent.meta["context_snapshot"]["precision"], "unknown");
+        assert_eq!(agent.meta["context_snapshot"]["window"], 1000);
+        let _ = std::fs::remove_dir_all(h.parent().unwrap());
+    }
+
+    #[test]
+    fn stage5_imported_context_does_not_become_cache_denominator() {
+        let (h, _) = session(
+            "stage5-imported",
+            json!({"provider": "copilot", "model": "gpt-4o"}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent
+            .cfg
+            .insert("provider".into(), json!(providers::COPILOT));
+        agent.meta.insert(
+            "copilot_window".into(),
+            json!({"model":"gpt-4o","limit":128000}),
+        );
+        let snapshot = agent.context_snapshot_from_report(&json!({
+            "_provider_context_tokens": 50000,
+            "_reported_usage": {"cache_read": 120, "cache_write": 0}
+        }));
+        assert_eq!(snapshot["tokens"], 50000);
+        assert_eq!(snapshot["source"], "provider_context");
+        assert_eq!(snapshot["cache"]["read"], 120);
+        assert!(snapshot["cache"].get("denominator").is_none());
+        assert_eq!(snapshot["cache"]["fields_complete"], false);
+        let _ = std::fs::remove_dir_all(h.parent().unwrap());
+    }
+
+    #[test]
+    fn stage5_copilot_window_source_tracks_effective_ceiling_and_provider() {
+        let (h, _) = session("stage5-window-source", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.provider = Provider::Copilot;
+        agent
+            .cfg
+            .insert("provider".into(), json!(providers::COPILOT));
+        agent.cfg.insert("model".into(), json!("copilot-test"));
+        agent.meta.insert(
+            "copilot_window".into(),
+            json!({"model":"copilot-test", "limit":128000}),
+        );
+        agent.cfg.insert("context_window".into(), json!(64000));
+        providers::Copilot::apply_window(&mut agent);
+        let capped = agent.context_snapshot_from_report(&json!({}));
+        assert_eq!(capped["window"], 64000);
+        assert_eq!(capped["window_source"], "configuration");
+        assert_eq!(capped["window_precision"], "declared");
+        agent.cfg.insert("context_window".into(), json!(200000));
+        providers::Copilot::apply_window(&mut agent);
+        let measured = agent.context_snapshot_from_report(&json!({}));
+        assert_eq!(measured["window"], 128000);
+        assert_eq!(measured["window_source"], "provider_report");
+        assert_eq!(measured["window_precision"], "exact");
+        agent.provider = Provider::Responses;
+        let changed_provider = agent.context_snapshot_from_report(&json!({}));
+        assert_eq!(changed_provider["window_source"], "configuration");
+        let _ = std::fs::remove_dir_all(h.parent().unwrap());
+    }
+
+    #[test]
+    fn stage5_compaction_estimate_is_labeled_and_does_not_replace_billed_usage() {
+        let (h, _) = session("stage5-compaction", json!({"context_window": 1000}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.cfg.insert("context_window".into(), json!(1000));
+        let snapshot = agent.estimated_context_snapshot(1250, "compaction_estimate");
+        assert_eq!(snapshot["tokens"], 1250);
+        assert_eq!(snapshot["precision"], "estimated");
+        assert_eq!(snapshot["source"], "compaction_estimate");
+        assert_eq!(snapshot["window"], 1000);
+        assert_eq!(agent.meta["input_tokens"], 0);
+        assert_eq!(agent.meta["cost_usd"], 0.0);
+        let _ = std::fs::remove_dir_all(h.parent().unwrap());
     }
 
     #[tokio::test]
@@ -16361,12 +16884,25 @@ mod tests {
             "cache_read": 40, "cache_write": 20, "reasoning": 3})
         );
         assert_eq!(requests[0]["turn_id"], summary["turn_summary"]["turn_id"]);
+        assert_eq!(
+            summary["turn_summary"]["context_snapshot"]["precision"],
+            "exact"
+        );
+        assert_eq!(
+            summary["turn_summary"]["context_snapshot"]["source"],
+            "provider_report"
+        );
+        assert!(crate::export::timeline(&h)
+            .iter()
+            .any(|row| row["kind"] == "turn_summary"
+                && row["turn_summary"]["context_snapshot"]["tokens"].is_number()));
         agent.ui_turn = Some(UiTurnTrace {
             id: "test".into(),
             started: Instant::now(),
             attempts: 0,
             failed: false,
             samples: vec![],
+            context_snapshot: None,
         });
         agent.ui_request_id = Some("prior".into());
         agent.account_keepalive(&json!({"input_tokens": 100, "output_tokens": 0}));
@@ -16416,6 +16952,7 @@ mod tests {
             attempts: 0,
             failed: false,
             samples: vec![],
+            context_snapshot: None,
         });
         agent.finish_ui_turn();
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -17216,6 +17753,77 @@ mod tests {
                 .unwrap();
             assert!(!test_process_is_running(pid));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelling_registered_bash_call_kills_only_its_process_group() {
+        let (h, work) = session("per-call-cancel", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        let trace = agent.shared.begin_tool_trace();
+        let call_id = trace.call_id.clone();
+        let call_token = agent.shared.register_call(&call_id);
+        let turn_token = agent.shared.token();
+        let sibling = agent.shared.register_call("sibling-call");
+        let shared = Arc::clone(&agent.shared);
+        let command = r#"echo $$ > leader.pid
+sleep 30 &
+echo $! > child.pid
+wait"#;
+        let args = obj(json!({"command": command, "timeout_s": 30, "description": "wait"}));
+        let observation = BashAliasObservation::capture_map(&agent, Some("bash"), &args);
+        let work_for_cancel = work.clone();
+        let cancel = tokio::spawn(async move {
+            for _ in 0..100_000 {
+                let leader = std::fs::read_to_string(work_for_cancel.join("leader.pid"))
+                    .ok()
+                    .and_then(|value| value.trim().parse::<i32>().ok());
+                let child = std::fs::read_to_string(work_for_cancel.join("child.pid"))
+                    .ok()
+                    .and_then(|value| value.trim().parse::<i32>().ok());
+                if let (Some(leader), Some(child)) = (leader, child) {
+                    assert!(shared.cancel_call(&call_id));
+                    return (leader, child);
+                }
+                tokio::task::yield_now().await;
+            }
+            panic!("bash did not publish process ids before cancellation");
+        });
+        let result = agent
+            .tool_bash_observed(&args, 1, observation, call_token)
+            .await;
+        let (leader, child) = cancel.await.unwrap();
+        assert!(matches!(result, Err(AgentError::CallCancelled)));
+        assert!(
+            !turn_token.is_cancelled(),
+            "single-call cancellation cancelled the turn"
+        );
+        assert!(
+            !sibling.is_cancelled(),
+            "single-call cancellation cancelled a sibling"
+        );
+        for _ in 0..100_000 {
+            if !test_process_is_running(leader) && !test_process_is_running(child) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !test_process_is_running(leader),
+            "bash leader {leader} survived call cancellation"
+        );
+        assert!(
+            !test_process_is_running(child),
+            "background member {child} survived call cancellation"
+        );
+        assert!(agent.shared.proc_pid.lock().unwrap().is_none());
+        assert!(
+            !agent.shared.cancel_call(&trace.call_id),
+            "finished call stayed registered"
+        );
+        agent.shared.finish_call("sibling-call");
+        let _ = std::fs::remove_dir_all(h.parent().unwrap());
     }
 
     #[tokio::test]
@@ -19027,7 +19635,7 @@ wait"#;
         let observation = BashAliasObservation::capture(&agent, Some("bash"), &original);
         let actual = obj(json!({"command": "exit 1", "timeout_s": "5"}));
         let output = agent
-            .tool_bash_observed(&actual, 1, observation)
+            .tool_bash_observed(&actual, 1, observation, agent.shared.token())
             .await
             .unwrap();
         assert!(output.contains("[exit 1"), "{output}");
@@ -20912,6 +21520,10 @@ wait"#;
         ];
         agent.save_transcript(true);
         let original = agent.items.clone();
+        let snapshot = json!({"tokens": 42, "sampled_at": 1, "source": "provider_report", "precision": "exact", "stale": false});
+        agent
+            .meta
+            .insert("context_snapshot".into(), snapshot.clone());
         // Make the archive unwritable: out_dir replaced by a plain file.
         let out_dir = h.join("log").join("outputs");
         std::fs::remove_dir_all(&out_dir).unwrap();
@@ -20920,6 +21532,8 @@ wait"#;
         assert!(agent.compact_context(false).await.unwrap().is_none());
         // Nothing committed: items and the on-disk transcript are untouched.
         assert_eq!(agent.items, original);
+        assert_eq!(agent.meta["context_snapshot"], snapshot);
+        assert_eq!(meta(&h)["context_snapshot"], snapshot);
         assert_eq!(transcript(&h).len(), original.len());
         let journal = std::fs::read_to_string(h.join("log").join("journal.jsonl")).unwrap();
         assert!(journal.contains("\"compaction_failed\""), "{journal}");
@@ -23662,6 +24276,10 @@ wait"#;
         agent.save_meta();
         agent.import_handoff().unwrap();
         let original = agent.items.clone();
+        let snapshot = json!({"tokens": 999, "sampled_at": 1, "source": "provider_report", "precision": "exact", "stale": false});
+        agent
+            .meta
+            .insert("context_snapshot".into(), snapshot.clone());
         agent.queue_message("first follow-up", vec![]);
         let seen: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
         let seen2 = seen.clone();
@@ -23685,6 +24303,8 @@ wait"#;
             "type": "input_text", "text": "during summary"
         })]));
         assert_eq!(agent.items, expected);
+        assert_eq!(agent.meta["context_snapshot"], snapshot);
+        assert_eq!(meta(&h)["context_snapshot"], snapshot);
         assert_eq!(transcript(&h), expected);
         let mut restarted = agent_at(&h);
         restarted.start().unwrap();
