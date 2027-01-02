@@ -1978,3 +1978,26 @@ dialog.settings .connections-panel .connection-model-row .wb-field input { width
 .trace-judge { min-width: 0; padding: 8px 0; font-size: 13px; overflow-wrap: anywhere; }
 .trace-judge-summary { cursor: pointer; color: var(--soft); }
 .trace-judge-content { margin: 8px 0 0 20px; color: var(--muted); white-space: pre-wrap; font-variant-numeric: tabular-nums; }
+
+/* Honest, compact session signals above the composer; no controls imply per-job ownership. */
+#session-status { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 10px; min-width: 0;
+  margin: 0 2px 7px; color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+#session-status:empty { display: none; }
+#session-status > * { min-width: 0; }
+.session-status-label { color: var(--soft); }
+.session-status-label.busy, .session-status-label.stopping, .session-status-label.retry { color: var(--violet); }
+.session-status-label.elsewhere { color: var(--muted); }
+.session-status-label.unknown, .context-usage.unknown { color: var(--faint); }
+.session-queued, .active-tool-time { color: var(--faint); }
+.active-tool { display: inline-flex; align-items: baseline; gap: 5px; }
+.active-tool::before { content: ""; width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--violet); }
+.context-usage { display: inline-flex; flex-direction: column; align-items: stretch; gap: 3px; min-width: 100px;
+  max-width: min(320px, 100%); border: 0; padding: 0; background: none; color: var(--muted); font: inherit;
+  text-align: left; cursor: pointer; }
+.context-usage-label { text-decoration: underline; text-decoration-color: var(--hair); text-underline-offset: 2px; }
+.context-usage:hover { color: var(--ink); }
+.context-meter { display: block; height: 3px; overflow: hidden; border-radius: 999px; background: var(--hair); }
+.context-meter-fill { display: block; height: 100%; border-radius: inherit; background: var(--violet); }
+.context-meter[aria-valuenow="100"] .context-meter-fill { background: var(--amber); }
+.context-usage:focus-visible { outline: 2px solid var(--violet); outline-offset: 3px; border-radius: 2px; }
+@media (max-width: 375px) { #session-status { gap: 4px 7px; font-size: 10.5px; } }

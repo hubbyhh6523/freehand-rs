@@ -17,6 +17,7 @@ const indexHtml = fs.readFileSync(path.join(root, "src/web/index.html"), "utf8")
 const traceView = fs.readFileSync(path.join(root, "src/web/trace-view.js"), "utf8");
 const sessionLifecycle = fs.readFileSync(path.join(root, "src/web/session-lifecycle.js"), "utf8");
 const traceDisclosure = fs.readFileSync(path.join(root, "src/web/trace-disclosure.js"), "utf8");
+const sessionStatusView = fs.readFileSync(path.join(root, "src/web/session-status-view.js"), "utf8");
 function extract(name) {
   // These top-level declarations end with a closing brace in column one.
   const match = source.match(new RegExp(`^(?:async )?function ${name}\\([^\\n]*\\) \\{[^\\n]*\\}[ \\t]*$`, "m"))
@@ -25,7 +26,7 @@ function extract(name) {
   return match[0];
 }
 const names = ["planCounts", "normalizePlan", "canonicalPlan", "samePlan", "planProgress", "planCardNode", "renderPlanCard", "requestPlanSnapshot", "resetPlanState", "applyPlanSnapshot", "stopListening", "openSession", "add", "closeBlocks", "group", "traceId", "traceTime", "traceMetadata", "traceThought", "traceJudge", "bindTurnIdentity", "flushPendingJudges", "traceEndThought", "traceTool", "traceUpdate",
-  "closeMenus", "sameMenu", "toggleMenuClosed", "leaveMenu", "watchMenu", "growFrom", "popMenu", "sessionMenu", "endGroup", "step", "toolDescription", "addTool", "endTool", "activeTool", "rollbackCall", "show", "showEvent", "replay", "olderFragment", "drawHistory", "drawOpening", "streamBootChanged", "drawUsage", "drawSessionElapsed", "applyTheme", "showMatch"];
+  "closeMenus", "sameMenu", "toggleMenuClosed", "leaveMenu", "watchMenu", "growFrom", "popMenu", "sessionMenu", "endGroup", "step", "toolDescription", "addTool", "endTool", "activeTool", "rollbackCall", "show", "showEvent", "replay", "olderFragment", "drawHistory", "drawOpening", "streamBootChanged", "drawUsage", "drawSessionElapsed", "drawStatusSummary", "applyTheme", "showMatch"];
 const planConstants = source.match(/^const PLAN_STATUSES = .*;$/m)[0] + "\n" + source.match(/^const PLAN_ID = .*;$/m)[0];
 const app = planConstants + "\n" + names.map(extract).join("\n\n");
 const moreHandler = source.match(/\$\("more"\)\.addEventListener\("click", \(\) => \{[\s\S]*?^\}\);/m)?.[0];
@@ -64,6 +65,7 @@ const announcements = [], diagnostics = [];
 
 const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
 const duration = TraceView.duration;
+const tokens = n => Number(n).toLocaleString();
 const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
 const icon = () => document.createElementNS("http://www.w3.org/2000/svg", "svg");
 const nearBottom = () => true, toBottom = () => {}, syncLatest = () => {};
@@ -382,6 +384,48 @@ test('dynamic thought and semantic badges translate both ways without translatin
   eq(header.querySelector('.trace-stopped').textContent,' · 1 stopped','English stopped restored');
   eq(log.querySelector('.usage-partial').textContent,'partial','English partial restored');
   eq(log.querySelectorAll('.tool-output')[0].textContent,'Thinking','output still unchanged');
+});
+
+test('session status, queue, activity and recent context stay honest in the real page', () => {
+  view.state = {busy:true, queued_messages:[{id:'q1'},{id:'q2'}], context_tokens:125, context_window:100};
+  view.traceActiveTools = new Set();
+  drawStatusSummary();
+  const host = $('session-status');
+  check(host.textContent.includes('Working'), 'busy label');
+  check(host.textContent.includes('2 messages queued'), 'queued count is distinct from session status');
+  check(host.textContent.includes('125%') && host.textContent.includes('over window'), 'overflow is not capped');
+  const context = host.querySelector('.context-usage');
+  check(context && context.getAttribute('aria-label').includes('may lag'), 'context is labeled recent and approximate');
+  eq(context.querySelector('.context-meter').getAttribute('aria-valuenow'), '100', 'visual meter caps only its fill');
+  check(context.querySelector('.context-meter').getAttribute('aria-valuetext').includes('125%'), 'accessible value keeps overflow');
+  context.focus();
+  drawStatusSummary();
+  eq(document.activeElement, context, 'periodic update preserves focused context control');
+  const tool = {name:'bash', callId:'job-1', startedAtMs:Date.now()-3000, finished:false};
+  view.traceActiveTools.add(tool);
+  drawStatusSummary();
+  check(host.textContent.includes('Active command') && host.textContent.includes('3s'), 'identified active command has valid elapsed time');
+  view.reconnecting = true;
+  drawStatusSummary();
+  check(!host.textContent.includes('Active command'), 'disconnect makes active-call status unknown by omission');
+  view.reconnecting = false;
+  view.state = {busy:false, context_tokens:0, context_window:100};
+  view.traceActiveTools.clear();
+  drawStatusSummary();
+  check(host.textContent.includes('Recent context unknown'), 'zero fallback is not shown as zero percent');
+});
+
+test('status chrome and context control fit and remain keyboard reachable at narrow widths', async () => {
+  const host = $('session-status');
+  view.state = {busy:true, queued_messages:[{id:'x'}], context_tokens:90000, context_window:100000};
+  view.traceActiveTools = new Set();
+  drawStatusSummary();
+  document.documentElement.style.width = '320px';
+  const control = host.querySelector('.context-usage');
+  check(control && control.getBoundingClientRect().right <= 320, 'context control stays inside 320px viewport');
+  control.focus();
+  await pressKey('Tab');
+  check(document.activeElement !== document.body, 'keyboard focus remains in page');
 });
 
 test('restart detection distinguishes matching cursors from different controller boots', () => {
@@ -1529,7 +1573,7 @@ async function main() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "freehand-trace-browser-"));
   try {
     const fixture = path.join(dir, "trace.html");
-    const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css.replace(/<\/style/gi, "<\\/style")}</style></head><body><header id="head"><button id="menu"></button><div class="head-context"><span id="crumb"></span><div class="title-capsule"><h1 id="title" tabindex="0">Conversation</h1><span id="session-elapsed" hidden></span></div></div><div class="head-tools"><button id="more"></button></div></header><main>${densityMarkup}<div id="log"></div></main><input id="input"><input id="findtext"><span id="findcount"></span><pre id="results">NOT_RUN</pre><script>${(sessionLifecycle + "\n" + traceView + "\n" + traceDisclosure + "\n" + harness + "\n" + indexFixture + "\n" + app + "\n" + moreHandler + "\n" + i18n + "\n" + tests).replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
+    const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css.replace(/<\/style/gi, "<\\/style")}</style></head><body><header id="head"><button id="menu"></button><div class="head-context"><span id="crumb"></span><div class="title-capsule"><h1 id="title" tabindex="0">Conversation</h1><span id="session-elapsed" hidden></span></div></div><div class="head-tools"><button id="more"></button></div></header><main>${densityMarkup}<div id="log"></div></main><div id="session-status" role="group" aria-label="Session status"></div><input id="input"><input id="findtext"><span id="findcount"></span><pre id="results">NOT_RUN</pre><script>${(sessionLifecycle + "\n" + traceView + "\n" + traceDisclosure + "\n" + sessionStatusView + "\n" + harness + "\n" + indexFixture + "\n" + app + "\n" + moreHandler + "\n" + i18n + "\n" + tests).replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
     // Chrome has a minimum outer window width, so use a real 320px iframe viewport.
     const escaped = html.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
     fs.writeFileSync(fixture, `<!doctype html><html><body><pre id="results">NOT_RUN</pre><iframe style="border:0;width:320px;height:800px" srcdoc="${escaped}"></iframe></body></html>`);

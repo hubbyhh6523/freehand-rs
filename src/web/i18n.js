@@ -268,10 +268,18 @@
   const translate = (source) => {
     const key = source.trim();
     if (zh[key]) return zh[key];
+    const queued = key.match(/^(\d+) messages queued$/);
+    if (queued) return `${queued[1]} 条消息排队`;
     for (const [re, to] of patterns) if (re.test(key)) return key.replace(re, to);
     return null;
   };
-  Object.assign(zh, { "No conversations yet": "还没有会话", "No sessions yet": "还没有会话", "High": "高",
+  Object.assign(zh, {
+    "Working": "处理中", "Working elsewhere": "正在其他窗口处理", "Stopping": "正在停止",
+    "Retrying": "正在重试", "Idle": "空闲", "Status unknown": "状态未知",
+    "messages queued": "条消息排队", "Active command": "活动命令", "Active subagent call": "活动子代理调用",
+    "Duration unknown": "耗时未知", "Recent context unknown": "最近上下文未知",
+    "Recent context ~": "最近已知上下文约", "over window": "超过窗口",
+    "No conversations yet": "还没有会话", "No sessions yet": "还没有会话", "High": "高",
     "Medium": "中", "Low": "低", "Minimal": "最低", "Max": "最高", "Extra high": "极高" });
   // What a walk through every page in Chinese still found in English: page bodies, tooltips, the pickers.
   Object.assign(zh, {
@@ -565,6 +573,18 @@
   const chromeTranslate = (source, element, attribute = null) => {
     if (source == null) return null;
     const text = source.trim();
+    if (element.closest("#session-status")) {
+      if (attribute === "aria-label" && text === "Session status") return "会话状态";
+      if (attribute === "title" || attribute === "aria-label") {
+        if (text.startsWith("Most recently reported context estimate; may lag behind the current conversation."))
+          return "最近一次报告的上下文估值；可能滞后于当前对话。点击可查看近似组成。";
+        return null;
+      }
+      if (text === "messages queued") return "条消息排队";
+      const recent = text.match(/^Recent context ~(.*) \/ (.*) \((\d+)%\)( · over window)?$/);
+      if (recent) return `最近已知上下文约 ${recent[1]} / ${recent[2]}（${recent[3]}%）${recent[4] ? " · 超过窗口" : ""}`;
+      return translate(source);
+    }
     if (element.closest("#log .step > summary > .status")) {
       const titles = {
         "Duration supplied by the server.": "耗时由服务器提供。",
@@ -644,7 +664,7 @@
   // Conversation content and tool-provided text remain untouched, even under another chrome root.
   const excluded = "#log .say,#log .you,.plan-step-title,.cmd,.raw-command,.tool-output,code,pre,.math,textarea,.file-name,.commit-row,"
     + ".palette-option,#title,.terminal-screen,.d-body,.diagnostic,.model-status,#next-question-text,.raw";
-  const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
+  const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#session-status,#notice,#toasts,.termdock,#log .welcome,"
     + "#log details.work > summary,#log .turn > summary,#log .trace-card > summary,#log .trace-thought,"
     + "#log .step > summary > .status,#log .step > summary > .trace-view,"
     + "#log .turn-usage,#session-elapsed,#log .retry-status,#log .transport-warning,"
