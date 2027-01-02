@@ -2837,6 +2837,7 @@ pub(crate) struct UiTurnTrace {
     attempts: u64,
     failed: bool,
     samples: Vec<Value>,
+    context_snapshot: Option<Value>,
 }
 
 impl UiTurnTrace {
@@ -2870,8 +2871,12 @@ impl UiTurnTrace {
                 }
             }
         }
-        json!({"turn_id": self.id, "duration_ms": duration_ms,
-               "usage": fields, "usage_complete": complete})
+        let mut summary = obj(json!({"turn_id": self.id, "duration_ms": duration_ms,
+               "usage": fields, "usage_complete": complete}));
+        if let Some(snapshot) = &self.context_snapshot {
+            summary.insert("context_snapshot".into(), snapshot.clone());
+        }
+        Value::Object(summary)
     }
 }
 
@@ -10070,6 +10075,147 @@ impl Agent {
         self.account_inner(&json!({"usage": usage}), true);
     }
 
+    fn context_snapshot_from_report(&self, resp: &Value) -> Value {
+        let reported = resp.get("_reported_usage").cloned().unwrap_or_else(|| {
+            providers::reported_usage(resp.get("usage").unwrap_or(&Value::Null), "responses")
+        });
+        let imported = if self.provider.descriptor().reports_imported_context
+            || self.cfg.get("provider").and_then(Value::as_str) == Some(providers::COPILOT)
+        {
+            resp.get("_provider_context_tokens")
+                .and_then(Value::as_i64)
+                .filter(|v| *v >= 0)
+        } else {
+            None
+        };
+        let input_total = reported
+            .get("input_total")
+            .and_then(Value::as_i64)
+            .filter(|v| *v >= 0);
+        let summed = (|| {
+            let fresh = reported.get("fresh_input")?.as_i64()?;
+            let read = reported.get("cache_read")?.as_i64()?;
+            let write = reported.get("cache_write")?.as_i64()?;
+            if fresh < 0 || read < 0 || write < 0 {
+                return None;
+            }
+            fresh.checked_add(read)?.checked_add(write)
+        })();
+        let cache_denominator = input_total.or(summed);
+        let tokens = imported.or(cache_denominator);
+        let source = if imported.is_some() {
+            "provider_context"
+        } else {
+            "provider_report"
+        };
+        let precision = if tokens.is_some() { "exact" } else { "unknown" };
+        let window = self
+            .cfg
+            .get("context_window")
+            .and_then(Value::as_i64)
+            .filter(|v| *v > 0);
+        let provider_limit = (self.provider == Provider::Copilot
+            && self.copilot_applied.as_ref()
+                == Some(&(
+                    self.cfg.get("model").cloned().unwrap_or(Value::Null),
+                    window.map(|w| json!(w)),
+                )))
+        .then(|| self.meta.get("copilot_window").and_then(Value::as_object))
+        .flatten()
+        .filter(|sample| sample.get("model") == self.cfg.get("model"))
+        .and_then(|sample| sample.get("limit"))
+        .and_then(Value::as_i64)
+        .filter(|limit| *limit > 0);
+        let measured_window = provider_limit == window && provider_limit.is_some();
+        let mut snapshot = obj(json!({
+            "sampled_at": now_ms(),
+            "source": source,
+            "precision": precision,
+            "stale": false,
+            "window_source": if measured_window { "provider_report" } else { "configuration" },
+            "window_precision": if measured_window { "exact" } else { "declared" }
+        }));
+        if let Some(tokens) = tokens {
+            snapshot.insert("tokens".into(), json!(tokens));
+        }
+        if let Some(window) = window {
+            snapshot.insert("window".into(), json!(window));
+        }
+        if let Some(request_id) = &self.ui_request_id {
+            snapshot.insert("request_id".into(), json!(request_id));
+        }
+
+        let mut breakdown = Map::new();
+        for (name, key) in [
+            ("fresh_input", "fresh_input"),
+            ("cache_read", "cache_read"),
+            ("cache_write", "cache_write"),
+        ] {
+            if let Some(value) = reported
+                .get(key)
+                .and_then(Value::as_i64)
+                .filter(|v| *v >= 0)
+            {
+                breakdown.insert(
+                    name.into(),
+                    json!({"tokens": value, "source": "provider_report", "precision": "exact"}),
+                );
+            }
+        }
+        if !breakdown.is_empty() {
+            snapshot.insert("breakdown".into(), Value::Object(breakdown));
+        }
+
+        let read = reported
+            .get("cache_read")
+            .and_then(Value::as_i64)
+            .filter(|v| *v >= 0);
+        let write = reported
+            .get("cache_write")
+            .and_then(Value::as_i64)
+            .filter(|v| *v >= 0);
+        if read.is_some() || write.is_some() || tokens.is_some() {
+            let mut cache = obj(json!({
+                "scope": "request_input",
+                "source": "provider_report",
+                "precision": "exact",
+                "fields_complete": cache_denominator.is_some() && read.is_some() && write.is_some()
+            }));
+            if let Some(read) = read {
+                cache.insert("read".into(), json!(read));
+            }
+            if let Some(write) = write {
+                cache.insert("write".into(), json!(write));
+            }
+            if let Some(denominator) = cache_denominator {
+                cache.insert("denominator".into(), json!(denominator));
+            }
+            snapshot.insert("cache".into(), Value::Object(cache));
+        }
+        Value::Object(snapshot)
+    }
+
+    fn estimated_context_snapshot(&self, tokens: i64, source: &str) -> Value {
+        let mut snapshot = obj(json!({
+            "tokens": tokens.max(0),
+            "sampled_at": now_ms(),
+            "source": source,
+            "precision": "estimated",
+            "stale": false,
+            "window_source": "configuration",
+            "window_precision": "declared"
+        }));
+        if let Some(window) = self
+            .cfg
+            .get("context_window")
+            .and_then(Value::as_i64)
+            .filter(|v| *v > 0)
+        {
+            snapshot.insert("window".into(), json!(window));
+        }
+        Value::Object(snapshot)
+    }
+
     fn account_inner(&mut self, resp: &Value, keepalive: bool) {
         let u = resp.get("usage").cloned().unwrap_or_else(|| json!({}));
         let inp = py_int(u.get("input_tokens"), 0);
@@ -10147,6 +10293,11 @@ impl Agent {
         };
         self.meta
             .insert("last_context_tokens".into(), json!(context.unwrap_or(inp)));
+        let context_snapshot = self.context_snapshot_from_report(resp);
+        if !self.compacting {
+            self.meta
+                .insert("context_snapshot".into(), context_snapshot.clone());
+        }
         self.context_est = None;
         let latency = py_float(resp.get("_latency_s"), 0.0);
         let total_latency = ((self.meta_f64("model_latency_s") + latency) * 10.0).round() / 10.0;
@@ -10200,10 +10351,12 @@ impl Agent {
             let persisted = self.try_journal(
                 "usage_request",
                 obj(json!({"turn_id": turn_id, "request_id": self.ui_request_id,
-                "sample_id": sample_id, "reported_usage": sample})),
+                "sample_id": sample_id, "reported_usage": sample,
+                "context_snapshot": context_snapshot})),
             );
             if let Some(trace) = self.ui_turn.as_mut() {
                 trace.samples.push(Value::Object(sample));
+                trace.context_snapshot = Some(context_snapshot.clone());
                 if !persisted {
                     trace.failed = true;
                 }
@@ -10411,6 +10564,12 @@ impl Agent {
             &self.tools,
             &self.meta,
         ));
+        if let Some(tokens) = self.context_est {
+            self.meta.insert(
+                "context_snapshot".into(),
+                self.estimated_context_snapshot(tokens, "compaction_estimate"),
+            );
+        }
         self.edited_pending = true;
         self.save_transcript(true);
         self.save_meta();
@@ -13590,6 +13749,7 @@ impl Agent {
             attempts: 0,
             failed: false,
             samples: Vec::new(),
+            context_snapshot: None,
         });
         if !self.try_journal(
             "user",
@@ -13652,7 +13812,7 @@ impl Agent {
         };
         // The pre-compaction history, while a compacted continuation is
         // still unverified by an accepted request.
-        let mut rollback: Option<(Vec<Value>, bool)> = None;
+        let mut rollback: Option<(Vec<Value>, bool, Option<Value>)> = None;
         loop {
             let max_turns = self
                 .cfg
@@ -13691,7 +13851,7 @@ impl Agent {
                 let image_count = images.len();
                 parts.extend(images);
                 let item = self.provider_user(parts);
-                if let Some((items, _)) = rollback.as_mut() {
+                if let Some((items, _, _)) = rollback.as_mut() {
                     // A message arrived while the forced summary was running.
                     items.push(item.clone());
                 }
@@ -13708,8 +13868,9 @@ impl Agent {
             // exact pre-compaction state for a possible rollback.
             let edited_before = self.edited_pending;
             if rollback.is_none() {
+                let snapshot_before = self.meta.get("context_snapshot").cloned();
                 if let Some(before) = self.compact_context(false).await? {
-                    rollback = Some((before, edited_before));
+                    rollback = Some((before, edited_before, snapshot_before));
                 }
             }
             if let Some(reason) = self.budget_stop() {
@@ -13753,8 +13914,9 @@ impl Agent {
                     }
                     if compaction::overflow(Some(exc.status), exc.code.as_deref(), &exc.body) {
                         if rollback.is_none() {
+                            let snapshot_before = self.meta.get("context_snapshot").cloned();
                             if let Some(before) = self.compact_context(true).await? {
-                                rollback = Some((before, edited_before));
+                                rollback = Some((before, edited_before, snapshot_before));
                                 continue;
                             }
                         }
@@ -13763,7 +13925,15 @@ impl Agent {
                     if rollback.is_some() && exc.rejects_transcript_edit() {
                         // Retrying the restored, over-threshold history would
                         // pay for the same summary again.
-                        let (items, edited_pending) = rollback.take().unwrap();
+                        let (items, edited_pending, snapshot_before) = rollback.take().unwrap();
+                        match snapshot_before {
+                            Some(snapshot) => {
+                                self.meta.insert("context_snapshot".into(), snapshot);
+                            }
+                            None => {
+                                self.meta.remove("context_snapshot");
+                            }
+                        }
                         self.items = items;
                         self.edited_pending = edited_pending;
                         let merge_queue = self.compaction_handoff_snapshot.is_some();
@@ -15999,6 +16169,7 @@ mod tests {
             attempts: 0,
             failed: false,
             samples: vec![],
+            context_snapshot: None,
         });
         agent.meta.insert("turn".into(), json!(7));
         *agent.shared.req.lock().unwrap() = Some(2);
@@ -16048,6 +16219,7 @@ mod tests {
             attempts: 0,
             failed: false,
             samples: vec![],
+            context_snapshot: None,
         });
         let events = Arc::new(Mutex::new(Vec::<Value>::new()));
         let received = events.clone();
@@ -16521,6 +16693,7 @@ mod tests {
                 json!({"fresh_input": 50, "output": 7, "cache_read": 30, "cache_write": 20, "reasoning": 2}),
                 json!({"fresh_input": 10, "output": 3, "cache_read": 5, "cache_write": 0}),
             ],
+            context_snapshot: None,
         };
         let summary = turn.summary_with_duration(61_234);
         assert_eq!(summary["duration_ms"], 61_234);
@@ -16543,6 +16716,138 @@ mod tests {
         turn.attempts = 1;
         turn.samples.push(json!({}));
         assert_eq!(turn.summary_with_duration(0)["usage_complete"], false);
+    }
+
+    #[test]
+    fn stage5_context_snapshot_preserves_provider_fields_zero_cache_and_billing() {
+        let (h, _) = session("stage5-snapshot", json!({"context_window": 1000}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.cfg.insert("context_window".into(), json!(1000));
+        agent.ui_request_id = Some("req-stage5".into());
+        agent.ui_turn = Some(UiTurnTrace {
+            id: "turn-stage5".into(),
+            started: Instant::now(),
+            attempts: 1,
+            failed: false,
+            samples: Vec::new(),
+            context_snapshot: None,
+        });
+        let mut report = json!({
+            "usage": {"input_tokens": 90, "output_tokens": 0,
+                "input_tokens_details": {"cached_tokens": 20, "cache_write_tokens": 0}},
+            "_reported_usage": {"input_total": 90, "cache_read": 20, "cache_write": 0, "output": 0}
+        });
+        agent.account(&report);
+        let snapshot = agent.meta["context_snapshot"].clone();
+        assert_eq!(snapshot["tokens"], 90);
+        assert_eq!(snapshot["window"], 1000);
+        assert_eq!(snapshot["source"], "provider_report");
+        assert_eq!(snapshot["precision"], "exact");
+        assert_eq!(snapshot["request_id"], "req-stage5");
+        assert_eq!(snapshot["breakdown"]["cache_read"]["tokens"], 20);
+        assert_eq!(snapshot["breakdown"]["cache_write"]["tokens"], 0);
+        assert_eq!(snapshot["cache"]["scope"], "request_input");
+        assert_eq!(snapshot["cache"]["denominator"], 90);
+        assert_eq!(agent.meta["input_tokens"], 90);
+        assert_eq!(agent.meta["cached_tokens"], 20);
+        assert_eq!(agent.meta["output_tokens"], 0);
+        assert_eq!(
+            agent.ui_turn.as_ref().unwrap().summary_with_duration(0)["context_snapshot"],
+            snapshot
+        );
+
+        report["_reported_usage"] = json!({"input_total": 0, "output": 0});
+        agent.ui_request_id = Some("req-zero".into());
+        agent.account(&report);
+        assert_eq!(agent.meta["context_snapshot"]["tokens"], 0);
+        assert!(agent.meta["context_snapshot"]["breakdown"]
+            .get("cache_read")
+            .is_none());
+        assert_eq!(agent.meta["cost_usd"], 0.00144);
+
+        report["_reported_usage"] = json!({"output": 2});
+        agent.ui_request_id = Some("req-missing".into());
+        agent.account(&report);
+        assert!(agent.meta["context_snapshot"].get("tokens").is_none());
+        assert_eq!(agent.meta["context_snapshot"]["precision"], "unknown");
+        assert_eq!(agent.meta["context_snapshot"]["window"], 1000);
+        let _ = std::fs::remove_dir_all(h.parent().unwrap());
+    }
+
+    #[test]
+    fn stage5_imported_context_does_not_become_cache_denominator() {
+        let (h, _) = session(
+            "stage5-imported",
+            json!({"provider": "copilot", "model": "gpt-4o"}),
+        );
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent
+            .cfg
+            .insert("provider".into(), json!(providers::COPILOT));
+        agent.meta.insert(
+            "copilot_window".into(),
+            json!({"model":"gpt-4o","limit":128000}),
+        );
+        let snapshot = agent.context_snapshot_from_report(&json!({
+            "_provider_context_tokens": 50000,
+            "_reported_usage": {"cache_read": 120, "cache_write": 0}
+        }));
+        assert_eq!(snapshot["tokens"], 50000);
+        assert_eq!(snapshot["source"], "provider_context");
+        assert_eq!(snapshot["cache"]["read"], 120);
+        assert!(snapshot["cache"].get("denominator").is_none());
+        assert_eq!(snapshot["cache"]["fields_complete"], false);
+        let _ = std::fs::remove_dir_all(h.parent().unwrap());
+    }
+
+    #[test]
+    fn stage5_copilot_window_source_tracks_effective_ceiling_and_provider() {
+        let (h, _) = session("stage5-window-source", json!({}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.provider = Provider::Copilot;
+        agent
+            .cfg
+            .insert("provider".into(), json!(providers::COPILOT));
+        agent.cfg.insert("model".into(), json!("copilot-test"));
+        agent.meta.insert(
+            "copilot_window".into(),
+            json!({"model":"copilot-test", "limit":128000}),
+        );
+        agent.cfg.insert("context_window".into(), json!(64000));
+        providers::Copilot::apply_window(&mut agent);
+        let capped = agent.context_snapshot_from_report(&json!({}));
+        assert_eq!(capped["window"], 64000);
+        assert_eq!(capped["window_source"], "configuration");
+        assert_eq!(capped["window_precision"], "declared");
+        agent.cfg.insert("context_window".into(), json!(200000));
+        providers::Copilot::apply_window(&mut agent);
+        let measured = agent.context_snapshot_from_report(&json!({}));
+        assert_eq!(measured["window"], 128000);
+        assert_eq!(measured["window_source"], "provider_report");
+        assert_eq!(measured["window_precision"], "exact");
+        agent.provider = Provider::Responses;
+        let changed_provider = agent.context_snapshot_from_report(&json!({}));
+        assert_eq!(changed_provider["window_source"], "configuration");
+        let _ = std::fs::remove_dir_all(h.parent().unwrap());
+    }
+
+    #[test]
+    fn stage5_compaction_estimate_is_labeled_and_does_not_replace_billed_usage() {
+        let (h, _) = session("stage5-compaction", json!({"context_window": 1000}));
+        let mut agent = agent_at(&h);
+        agent.start().unwrap();
+        agent.cfg.insert("context_window".into(), json!(1000));
+        let snapshot = agent.estimated_context_snapshot(1250, "compaction_estimate");
+        assert_eq!(snapshot["tokens"], 1250);
+        assert_eq!(snapshot["precision"], "estimated");
+        assert_eq!(snapshot["source"], "compaction_estimate");
+        assert_eq!(snapshot["window"], 1000);
+        assert_eq!(agent.meta["input_tokens"], 0);
+        assert_eq!(agent.meta["cost_usd"], 0.0);
+        let _ = std::fs::remove_dir_all(h.parent().unwrap());
     }
 
     #[tokio::test]
@@ -16579,12 +16884,25 @@ mod tests {
             "cache_read": 40, "cache_write": 20, "reasoning": 3})
         );
         assert_eq!(requests[0]["turn_id"], summary["turn_summary"]["turn_id"]);
+        assert_eq!(
+            summary["turn_summary"]["context_snapshot"]["precision"],
+            "exact"
+        );
+        assert_eq!(
+            summary["turn_summary"]["context_snapshot"]["source"],
+            "provider_report"
+        );
+        assert!(crate::export::timeline(&h)
+            .iter()
+            .any(|row| row["kind"] == "turn_summary"
+                && row["turn_summary"]["context_snapshot"]["tokens"].is_number()));
         agent.ui_turn = Some(UiTurnTrace {
             id: "test".into(),
             started: Instant::now(),
             attempts: 0,
             failed: false,
             samples: vec![],
+            context_snapshot: None,
         });
         agent.ui_request_id = Some("prior".into());
         agent.account_keepalive(&json!({"input_tokens": 100, "output_tokens": 0}));
@@ -16634,6 +16952,7 @@ mod tests {
             attempts: 0,
             failed: false,
             samples: vec![],
+            context_snapshot: None,
         });
         agent.finish_ui_turn();
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -21201,6 +21520,10 @@ wait"#;
         ];
         agent.save_transcript(true);
         let original = agent.items.clone();
+        let snapshot = json!({"tokens": 42, "sampled_at": 1, "source": "provider_report", "precision": "exact", "stale": false});
+        agent
+            .meta
+            .insert("context_snapshot".into(), snapshot.clone());
         // Make the archive unwritable: out_dir replaced by a plain file.
         let out_dir = h.join("log").join("outputs");
         std::fs::remove_dir_all(&out_dir).unwrap();
@@ -21209,6 +21532,8 @@ wait"#;
         assert!(agent.compact_context(false).await.unwrap().is_none());
         // Nothing committed: items and the on-disk transcript are untouched.
         assert_eq!(agent.items, original);
+        assert_eq!(agent.meta["context_snapshot"], snapshot);
+        assert_eq!(meta(&h)["context_snapshot"], snapshot);
         assert_eq!(transcript(&h).len(), original.len());
         let journal = std::fs::read_to_string(h.join("log").join("journal.jsonl")).unwrap();
         assert!(journal.contains("\"compaction_failed\""), "{journal}");
@@ -23951,6 +24276,10 @@ wait"#;
         agent.save_meta();
         agent.import_handoff().unwrap();
         let original = agent.items.clone();
+        let snapshot = json!({"tokens": 999, "sampled_at": 1, "source": "provider_report", "precision": "exact", "stale": false});
+        agent
+            .meta
+            .insert("context_snapshot".into(), snapshot.clone());
         agent.queue_message("first follow-up", vec![]);
         let seen: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
         let seen2 = seen.clone();
@@ -23974,6 +24303,8 @@ wait"#;
             "type": "input_text", "text": "during summary"
         })]));
         assert_eq!(agent.items, expected);
+        assert_eq!(agent.meta["context_snapshot"], snapshot);
+        assert_eq!(meta(&h)["context_snapshot"], snapshot);
         assert_eq!(transcript(&h), expected);
         let mut restarted = agent_at(&h);
         restarted.start().unwrap();

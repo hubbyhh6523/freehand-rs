@@ -215,6 +215,52 @@ fn now_s() -> f64 {
         .unwrap_or(0.0)
 }
 
+const CONTEXT_SNAPSHOT_STALE_MS: i64 = 5 * 60 * 1000;
+
+fn projected_context_snapshot(meta: &Map<String, Value>, cfg: &Map<String, Value>) -> Value {
+    let now_ms = (now_s() * 1000.0).round() as i64;
+    if let Some(snapshot) = meta.get("context_snapshot").and_then(Value::as_object) {
+        let mut out = snapshot.clone();
+        let stale = snapshot
+            .get("sampled_at")
+            .and_then(Value::as_i64)
+            .map(|sampled_at| {
+                sampled_at < 0
+                    || sampled_at > now_ms.saturating_add(CONTEXT_SNAPSHOT_STALE_MS)
+                    || now_ms.saturating_sub(sampled_at) > CONTEXT_SNAPSHOT_STALE_MS
+            })
+            .unwrap_or(true);
+        out.insert("stale".into(), json!(stale));
+        return Value::Object(out);
+    }
+
+    // Older sessions only stored a last-context counter. Treat it as an estimate,
+    // not as a provider sample; zero is ambiguous in that legacy schema and stays unknown.
+    let mut out = obj(json!({
+        "source": "legacy_meta",
+        "precision": "estimated",
+        "stale": true,
+        "window_source": "configuration",
+        "window_precision": "declared"
+    }));
+    if let Some(tokens) = meta
+        .get("last_context_tokens")
+        .and_then(Value::as_i64)
+        .filter(|v| *v > 0)
+    {
+        out.insert("tokens".into(), json!(tokens));
+    }
+    if let Some(window) = cfg
+        .get("context_window")
+        .and_then(Value::as_i64)
+        .filter(|v| *v > 0)
+    {
+        out.insert("window".into(), json!(window));
+    }
+    out.insert("sampled_at".into(), Value::Null);
+    Value::Object(out)
+}
+
 /// The session so far as the events an interface shows, from its journal. "at" is when
 /// each happened, where the journal says: how long a turn took is read from it.
 pub fn history(d: &Path) -> Vec<Map<String, Value>> {
@@ -1543,6 +1589,12 @@ impl Inner {
             let summary = { self.state().pending_turn_summary.take() };
             if let Some(summary) = summary {
                 event.insert("turn_summary".into(), summary);
+                if let Some(snapshot) = event
+                    .get("turn_summary")
+                    .and_then(|value| value.get("context_snapshot"))
+                {
+                    event.insert("context_snapshot".into(), snapshot.clone());
+                }
             }
             // Even a rejected submit has a terminal event; restore the previous
             // completed-turn sum instead of leaving a live partial caption behind.
@@ -3542,6 +3594,7 @@ impl Inner {
             "context_tokens": meta.get("last_context_tokens").cloned()
                 .filter(|v| truthy(Some(v))).unwrap_or(json!(0)),
             "context_window": cfg.get("context_window").cloned().unwrap_or(Value::Null),
+            "context_snapshot": projected_context_snapshot(&meta, &cfg),
             "context_share": present::context_share(&cfg, &meta),
             "cost": present::cost_text_meta(&meta, false),
             "model_calls": meta.get("model_calls").cloned().unwrap_or(json!(0)),
@@ -4868,21 +4921,30 @@ impl Controller {
             .map(|r| py_int(r.get("chars")))
             .sum::<i64>()
             .max(1);
-        let tokens = py_int(inner.agent_meta().get("last_context_tokens"));
+        let meta = inner.agent_meta();
+        let cfg = inner.agent_cfg();
+        let snapshot = projected_context_snapshot(&meta, &cfg);
+        let tokens = snapshot.get("tokens").and_then(Value::as_i64);
+        let item_source = if snapshot.get("precision").and_then(Value::as_str) == Some("exact") {
+            "allocated_estimate"
+        } else {
+            "character_estimate"
+        };
         for row in &mut rows {
-            // The API counts tokens for the whole; an item gets its share.
+            // Providers report a request total, not item-level tokens; this split stays labeled estimated.
             let chars = py_int(row.get("chars"));
-            let share = if tokens != 0 {
-                (tokens as f64 * chars as f64 / total as f64).round() as i64
-            } else {
-                (chars as f64 / 4.0).round() as i64
-            };
+            let share = tokens
+                .map(|tokens| (tokens as f64 * chars as f64 / total as f64).round() as i64)
+                .unwrap_or_else(|| (chars as f64 / 4.0).round() as i64);
             row.insert("tokens".into(), json!(share));
+            row.insert("tokens_source".into(), json!(item_source));
+            row.insert("tokens_precision".into(), json!("estimated"));
         }
         obj(json!({
             "items": rows,
-            "tokens": tokens,
-            "window": inner.agent_cfg().get("context_window").cloned().unwrap_or(Value::Null),
+            "tokens": snapshot.get("tokens").cloned().unwrap_or(Value::Null),
+            "window": snapshot.get("window").cloned().unwrap_or(Value::Null),
+            "context_snapshot": snapshot,
             "path": inner.dir.join("transcript.json").to_string_lossy(),
         }))
     }
@@ -5683,6 +5745,73 @@ mod tests {
     }
 
     #[test]
+    fn stage5_snapshot_projection_marks_old_and_expired_samples_without_inventing_values() {
+        let now = (now_s() * 1000.0).round() as i64;
+        let meta = obj(json!({"context_snapshot": {
+            "tokens": 50, "window": 100, "sampled_at": now - CONTEXT_SNAPSHOT_STALE_MS - 1,
+            "source": "provider_report", "precision": "exact", "stale": false
+        }}));
+        let cfg = obj(json!({"context_window": 200}));
+        let expired = projected_context_snapshot(&meta, &cfg);
+        assert_eq!(expired["stale"], true);
+        assert_eq!(expired["tokens"], 50);
+        assert_eq!(
+            expired["window"], 100,
+            "sampled window is retained, not replaced by config"
+        );
+
+        let legacy = projected_context_snapshot(&obj(json!({"last_context_tokens": 0})), &cfg);
+        assert_eq!(legacy["source"], "legacy_meta");
+        assert_eq!(legacy["precision"], "estimated");
+        assert_eq!(legacy["stale"], true);
+        assert!(legacy.get("tokens").is_none(), "legacy zero is ambiguous");
+        assert_eq!(legacy["window"], 200);
+
+        let unknown = projected_context_snapshot(&Map::new(), &Map::new());
+        assert!(unknown.get("tokens").is_none());
+        assert!(unknown.get("window").is_none());
+    }
+
+    #[test]
+    fn stage5_context_and_state_expose_snapshot_and_keep_legacy_history_unknown() {
+        let root = temp_root("stage5-context-api");
+        let ctl = open_controller(&root);
+        {
+            let mut agent = ctl.inner.agent.lock().unwrap_or_else(|e| e.into_inner());
+            agent.meta.insert(
+                "context_snapshot".into(),
+                json!({
+                    "tokens": 150, "window": 100, "sampled_at": (now_s() * 1000.0) as i64,
+                    "source": "provider_report", "precision": "exact", "stale": false
+                }),
+            );
+            agent.meta.insert("last_context_tokens".into(), json!(150));
+            agent.cfg.insert("context_window".into(), json!(100));
+        }
+        let state = ctl.state();
+        assert_eq!(state["context_snapshot"]["tokens"], 150);
+        assert_eq!(state["context_snapshot"]["stale"], false);
+        let context = ctl.context();
+        assert_eq!(context["context_snapshot"]["tokens"], 150);
+        assert_eq!(context["tokens"], 150);
+        assert_eq!(context["window"], 100);
+        assert!(context["items"].as_array().unwrap().iter().all(|item| {
+            item["tokens_precision"] == "estimated"
+                && (item["tokens_source"] == "allocated_estimate"
+                    || item["tokens_source"] == "character_estimate")
+        }));
+
+        let legacy =
+            projected_context_snapshot(&obj(json!({"last_context_tokens": 0})), &obj(json!({})));
+        assert!(legacy.get("tokens").is_none());
+        assert!(legacy.get("window").is_none());
+        assert_eq!(legacy["source"], "legacy_meta");
+        assert_eq!(legacy["stale"], true);
+        ctl.set_closed();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn state_projection_starts_unknown_and_keeps_terminal_status_without_live_phase() {
         let root = temp_root("activity-projection");
         let ctl = open_controller(&root);
@@ -5866,6 +5995,7 @@ mod tests {
     #[test]
     fn plan_snapshot_and_subscription_share_event_cursor() {
         let root = temp_root("plan-snapshot");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
         let ctl = open_controller(&root);
         assert!(!ctl.state().contains_key("plan_touched"));
         let plan = json!({"plan_id":"plan-0123456789abcdef0123456789abcdef", "revision":1,

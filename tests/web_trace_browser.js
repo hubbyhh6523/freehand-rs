@@ -28,9 +28,12 @@ function extract(name) {
   return match[0];
 }
 const names = ["planCounts", "normalizePlan", "canonicalPlan", "samePlan", "planProgress", "planCardNode", "renderPlanCard", "requestPlanSnapshot", "resetPlanState", "applyPlanSnapshot", "resetJobs", "applyJobsSnapshot", "applyJobsDelta", "renderJobs", "stopListening", "openSession", "add", "closeBlocks", "group", "traceId", "traceTime", "traceMetadata", "traceThought", "traceJudge", "bindTurnIdentity", "flushPendingJudges", "traceEndThought", "traceTool", "traceUpdate",
-  "closeMenus", "sameMenu", "toggleMenuClosed", "leaveMenu", "watchMenu", "growFrom", "popMenu", "sessionMenu", "endGroup", "step", "toolDescription", "addTool", "endTool", "activeTool", "rollbackCall", "show", "showEvent", "replay", "olderFragment", "drawHistory", "drawOpening", "streamBootChanged", "drawUsage", "drawSessionElapsed", "drawStatusSummary", "applyTheme", "showMatch"];
+  "closeMenus", "sameMenu", "toggleMenuClosed", "leaveMenu", "watchMenu", "growFrom", "popMenu", "sessionMenu", "endGroup", "step", "toolDescription", "addTool", "endTool", "activeTool", "rollbackCall", "show", "showEvent", "replay", "olderFragment", "drawHistory", "drawOpening", "streamBootChanged", "drawUsage", "drawSessionElapsed", "clockTime", "drawStatusSummary", "applyTheme", "showMatch"];
 const planConstants = source.match(/^const PLAN_STATUSES = .*;$/m)[0] + "\n" + source.match(/^const PLAN_ID = .*;$/m)[0];
-const app = planConstants + "\n" + names.map(extract).join("\n\n");
+const contextConstants = source.match(/^const KINDS = [\s\S]*?;$/m)?.[0];
+const contextDrawer = source.match(/^const showContext = guard\(async \(\) => \{[\s\S]*?^\}\);/m)?.[0];
+if (!contextConstants || !contextDrawer) throw new Error("Missing context drawer in src/web/app.js");
+const app = planConstants + "\n" + names.map(extract).join("\n\n") + "\n" + contextConstants + "\n" + contextDrawer;
 const moreHandler = source.match(/\$\("more"\)\.addEventListener\("click", \(\) => \{[\s\S]*?^\}\);/m)?.[0];
 if (!moreHandler) throw new Error("Missing session menu click handler");
 const indexFixture = `const actualIndex = ${JSON.stringify(indexHtml)};`;
@@ -45,7 +48,10 @@ globalThis.traceDisclosure = TraceDisclosure.create(log);
 let view;
 const finder = { ranges: [], at: -1 };
 const lifecycle = FreehandSessionLifecycle.create();
-let changedTimer;
+let changedTimer, drawerRequest = 0, drawnDrawer;
+const openDrawer = (kind, title, buttons, content) => { drawnDrawer = {kind, title, buttons, content}; };
+const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's');
+const toast = () => {}, copy = () => {};
 const dialog = document.createElement('dialog');
 const notice = () => {}, scheduleAssetTicket = () => {}, closeDrawer = () => {}, keepDraft = () => {}, bringDraft = () => {};
 const markSeen = () => {}, keep = () => {}, loadCommands = () => {}, drawSessions = () => {}, refreshChanged = () => {};
@@ -73,6 +79,7 @@ const icon = () => document.createElementNS("http://www.w3.org/2000/svg", "svg")
 const nearBottom = () => true, toBottom = () => {}, syncLatest = () => {};
 const unreadRow = () => false;
 const atWork = state => Boolean(state && (state.busy || state.elsewhere));
+const at = path => '/api/sessions/' + view.session + '/' + path;
 const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "assistant", "context_edit", "turn_end", "interrupt", "retry_end", "transport_fallback"]);
 const FOLDS_LIVE = new Set(["model_call", "tool_start", "tool_end", "context_edit"]);
 const drawRetry = () => {}, ensureLive = () => {}, foldLive = () => {}, foldTurn = () => {}, working = () => {}, refreshChangedSoon = () => {}, freshly = () => {};
@@ -91,7 +98,7 @@ const setWorking = () => {}, findAgain = () => {}, welcome = () => el("div", "we
 function reset() {
   lifecycle.invalidate(); lifecycle.disconnect();
   resetJobs();
-  apiHandler = null; announcements.length = diagnostics.length = EventSource.instances.length = 0;
+  apiHandler = null; drawnDrawer = null; drawerRequest = 0; announcements.length = diagnostics.length = EventSource.instances.length = 0;
   document.querySelectorAll(".pop").forEach(p => { p._cleanup?.(); p.remove(); });
   log.replaceChildren();
   globalThis.traceDisclosure?.reset();
@@ -390,7 +397,7 @@ test('dynamic thought and semantic badges translate both ways without translatin
 });
 
 test('session status, queue, activity and recent context stay honest in the real page', () => {
-  view.state = {busy:true, queued_messages:[{id:'q1'},{id:'q2'}], context_tokens:125, context_window:100};
+  view.state = {busy:true, queued_messages:[{id:'q1'},{id:'q2'}], context_snapshot:{tokens:125,window:100,sampled_at:Date.now(),source:'provider_report',precision:'exact',stale:false}};
   view.traceActiveTools = new Set();
   drawStatusSummary();
   const host = $('session-status');
@@ -398,7 +405,7 @@ test('session status, queue, activity and recent context stay honest in the real
   check(host.textContent.includes('2 messages queued'), 'queued count is distinct from session status');
   check(host.textContent.includes('125%') && host.textContent.includes('over window'), 'overflow is not capped');
   const context = host.querySelector('.context-usage');
-  check(context && context.getAttribute('aria-label').includes('may lag'), 'context is labeled recent and approximate');
+  check(context && context.getAttribute('aria-label').includes('provider report') && context.getAttribute('aria-label').includes('sampled'), 'context shows source and sample time');
   eq(context.querySelector('.context-meter').getAttribute('aria-valuenow'), '100', 'visual meter caps only its fill');
   check(context.querySelector('.context-meter').getAttribute('aria-valuetext').includes('125%'), 'accessible value keeps overflow');
   context.focus();
@@ -412,15 +419,72 @@ test('session status, queue, activity and recent context stay honest in the real
   drawStatusSummary();
   check(!host.textContent.includes('Active command'), 'disconnect makes active-call status unknown by omission');
   view.reconnecting = false;
-  view.state = {busy:false, context_tokens:0, context_window:100};
+  view.state = {busy:false, context_snapshot:{tokens:8,sampled_at:Date.now(),source:'provider_report',precision:'exact',stale:true}};
   view.traceActiveTools.clear();
   drawStatusSummary();
-  check(host.textContent.includes('Recent context unknown'), 'zero fallback is not shown as zero percent');
+  check(host.textContent.includes('window unknown') && !host.textContent.includes('%'), 'unknown window never shows a percent');
+  check(host.textContent.includes('stale'), 'stale snapshot is explicit');
+  view.state = {busy:false, context_snapshot:{tokens:0,window:100,sampled_at:1000,source:'provider_report',precision:'exact',stale:false}};
+  drawStatusSummary();
+  check(host.textContent.includes('Recent context ~0 / 100 (~0%)'), 'reported zero displays zero occupancy');
+  eq(host.querySelector('.context-meter').getAttribute('aria-valuenow'), '0', 'zero meter is accessible');
+  eq(host.querySelector('.context-meter-fill').style.width, '0%', 'zero meter has zero fill');
+  view.state = {busy:false, context_snapshot:{tokens:0,sampled_at:1000,source:'provider_context',precision:'exact',stale:false}};
+  drawStatusSummary();
+  check(host.textContent.includes('~0 / window unknown') && !host.querySelector('.context-meter'), 'zero with unknown window has no invented percentage');
+  view.state = {busy:false, context_snapshot:{window:100,sampled_at:1000,source:'provider_report',precision:'unknown'}};
+  drawStatusSummary();
+  check(host.textContent.includes('Recent context unknown'), 'missing tokens remain unknown');
+  view.state = {busy:false, context_tokens:0, context_window:100};
+  drawStatusSummary();
+  check(host.textContent.includes('Recent context unknown'), 'legacy zero remains ambiguous');
+});
+
+test('context drawer distinguishes provider zero from missing usage', async () => {
+  view.session = 'session-a';
+  const item = {kind:'user', tokens:23, preview:'fixture'};
+  let data = {items:[item], tokens:0, window:100, path:'transcript.json', context_snapshot:{precision:'exact'}};
+  apiHandler = url => { eq(url, '/api/sessions/session-a/context', 'drawer requests session context'); return Promise.resolve(data); };
+  await showContext();
+  eq(drawnDrawer.kind, 'context', 'context drawer opened');
+  check(drawnDrawer.content[0].textContent.includes('reported 0 tokens of 100'), 'reported zero is not replaced by item estimates');
+  check(drawnDrawer.content[3].textContent.includes('~23'), 'item breakdown remains estimated');
+  data = {items:[item], tokens:null, window:null, path:'transcript.json', context_snapshot:{precision:'unknown'}};
+  await showContext();
+  check(drawnDrawer.content[0].textContent.includes('about 23 tokens; window unknown'), 'missing total uses the labeled item estimate');
+});
+
+test('out-of-order terminal snapshots preserve newer state and history never overwrites it', () => {
+  const snapshot = (tokens, sampled_at, revision) => ({tokens, window:100, sampled_at, revision, source:'provider_report', precision:'exact', stale:false});
+  const newest = snapshot(80, 2000, 2), older = snapshot(10, 1000, 1);
+  view.state = {busy:true, context_snapshot:newest};
+  view.traceActiveTools = new Set();
+  show({type:'turn_end', status:'replied', state:{busy:false, context_snapshot:older},
+    turn_summary:{turn_id:'old', usage:{output:1}, context_snapshot:older}});
+  eq(view.state.context_snapshot, newest, 'older event state and summary cannot overwrite newer state');
+  eq(view.state.busy, false, 'other terminal state fields are still applied');
+  drawStatusSummary();
+  check($('session-status').textContent.includes('~80 / 100'), 'rendered context retains latest value');
+  count(log, '.turn-usage', 1);
+  show({type:'assistant',text:'duplicate',context_snapshot:snapshot(11,2000,2),turn_summary:{turn_id:'old',usage:{output:1}}});
+  eq(view.state.context_snapshot, newest, 'equal ordering retains first snapshot');
+  count(log, '.turn-usage', 1);
+  show({type:'assistant',text:'unknown',turn_summary:{context_snapshot:{tokens:2}}});
+  eq(view.state.context_snapshot, newest, 'unorderable snapshot cannot overwrite current');
+  const newer = snapshot(0, 3000, 3);
+  show({type:'assistant',text:'new',turn_summary:{context_snapshot:newer}});
+  eq(view.state.context_snapshot, newer, 'newer summary snapshot is applied');
+  drawStatusSummary();
+  check($('session-status').textContent.includes('~0 / 100 (~0%)'), 'newer zero remains visible');
+  replay([{type:'assistant',text:'historical',turn_summary:{context_snapshot:snapshot(90, 4000, 4)}}], false, document.createDocumentFragment());
+  eq(view.state.context_snapshot, newer, 'history replay cannot update current state');
+  show({type:'turn_end',status:'replied',state:{busy:false},turn_summary:{context_snapshot:older}});
+  eq(view.state.context_snapshot, newer, 'missing terminal state snapshot does not discard current sample');
 });
 
 test('status chrome and context control fit and remain keyboard reachable at narrow widths', async () => {
   const host = $('session-status');
-  view.state = {busy:true, queued_messages:[{id:'x'}], context_tokens:90000, context_window:100000};
+  view.state = {busy:true, queued_messages:[{id:'x'}], context_snapshot:{tokens:90000,window:100000,sampled_at:Date.now(),source:'provider_report',precision:'exact',stale:false}};
   view.traceActiveTools = new Set();
   drawStatusSummary();
   document.documentElement.style.width = '320px';

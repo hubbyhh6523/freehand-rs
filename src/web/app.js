@@ -2138,24 +2138,35 @@ function drawStatusSummary() {
       tool.statusRow = time;
     }
     if (usage) {
-      const context = el("button", "context-usage");
+      const context = el("button", `context-usage${usage.stale ? " stale" : ""}`);
       context.type = "button";
-      context.title = "Most recently reported context estimate; may lag behind the current conversation. Open the context drawer for an approximate breakdown.";
+      const source = usage.source === "provider_context" ? "provider context"
+        : usage.source === "provider_report" ? "provider report"
+          : usage.source === "compaction_estimate" ? "compaction estimate"
+            : usage.source === "legacy_meta" ? "legacy estimate" : "unknown source";
+      const sampled = usage.sampledAt === null ? "sample time unknown" : `sampled ${clockTime(usage.sampledAt)}`;
+      const freshness = usage.stale ? "stale" : "recent";
+      context.title = `Most recently known context sample · ${source} · ${sampled} · ${freshness}. Open the context drawer for an approximate item breakdown.`;
       context.setAttribute("aria-label", context.title);
-      const label = el("span", "context-usage-label", `Recent context ~${tokens(usage.tokens)} / ${tokens(usage.window)} (${usage.percent}%)${usage.over ? " · over window" : ""}`);
-      const meter = el("span", "context-meter");
-      meter.setAttribute("role", "meter");
-      meter.setAttribute("aria-valuemin", "0");
-      meter.setAttribute("aria-valuemax", "100");
-      meter.setAttribute("aria-valuenow", String(Math.min(100, usage.percent)));
-      meter.setAttribute("aria-valuetext", label.textContent);
-      meter.append(el("span", "context-meter-fill"));
-      meter.firstChild.style.width = `${Math.min(100, usage.percent)}%`;
-      context.append(label, meter);
+      const ratio = usage.window === null ? `~${tokens(usage.tokens)} / window unknown`
+        : `~${tokens(usage.tokens)} / ${tokens(usage.window)} (~${usage.percent}%)${usage.over ? " · over window" : ""}`;
+      const label = el("span", "context-usage-label", `Recent context ${ratio} · ${source} · ${sampled}${usage.stale ? " · stale" : ""}`);
+      context.append(label);
+      if (usage.percent !== null) {
+        const meter = el("span", "context-meter");
+        meter.setAttribute("role", "meter");
+        meter.setAttribute("aria-valuemin", "0");
+        meter.setAttribute("aria-valuemax", "100");
+        meter.setAttribute("aria-valuenow", String(Math.min(100, usage.percent)));
+        meter.setAttribute("aria-valuetext", label.textContent);
+        meter.append(el("span", "context-meter-fill"));
+        meter.firstChild.style.width = `${Math.min(100, usage.percent)}%`;
+        context.append(meter);
+      }
       context.addEventListener("click", () => showContext());
       host.append(context);
     } else if (view.state) {
-      host.append(el("span", "context-usage unknown", "Recent context unknown"));
+      host.append(el("span", "context-usage unknown", "Recent context unknown · source unknown"));
     }
   }
   for (const tool of tools) {
@@ -2256,6 +2267,12 @@ function show(ev) {
   if (ev.turn_summary) {
     if (ev.type === "assistant") { closeBlocks(); endGroup(); }
     drawUsage(ev.turn_summary);
+    const snapshot = ev.context_snapshot || ev.turn_summary.context_snapshot;
+    if (!view.replaying && view.state) {
+      const current = view.state.context_snapshot;
+      const selected = FreehandSessionStatusView.newerContextSnapshot(current, snapshot);
+      if (selected && selected !== current) setState({ ...view.state, context_snapshot: selected });
+    }
   }
   const busy = atWork(view.state);
   if ((ev.type === "user" || ev.type === "model_call") && (busy || ev.type === "model_call")) ensureLive();
@@ -2650,7 +2667,10 @@ function showEvent(ev) {
       break;
     case "turn_end": {
       view.traceThoughtPrefixes?.clear();
-      if (ev.state && !view.replaying) setState(ev.state);
+      if (ev.state && !view.replaying) {
+        const snapshot = FreehandSessionStatusView.newerContextSnapshot(view.state?.context_snapshot, ev.state.context_snapshot);
+        setState(snapshot && snapshot !== ev.state.context_snapshot ? { ...ev.state, context_snapshot: snapshot } : ev.state);
+      }
       if (["error", "stopped_usage_limit", "stopped_refusal", "context_full"].includes(ev.status)) rollbackCall();
       view.callNodes = new Set();
       const cut = ev.status === "interrupted" && view.text && !view.replaying ? view.text.node : null;
@@ -6672,9 +6692,12 @@ const showContext = guard(async () => {
   const request = ++drawerRequest;
   const data = await api(at("context"));
   if (load !== lifecycle.revision || request !== drawerRequest) return;
-  const used = data.tokens || data.items.reduce((n, i) => n + i.tokens, 0);
-  const lede = el("p", "lede", `${plural(data.items.length, "item")}, about ${tokens(used)} tokens`
-    + (data.window ? ` of ${tokens(data.window)}. ` : ". ")
+  const snapshot = data.context_snapshot && typeof data.context_snapshot === "object" ? data.context_snapshot : null;
+  const known = Number.isSafeInteger(data.tokens) && data.tokens >= 0;
+  const used = known ? data.tokens : data.items.reduce((n, i) => n + i.tokens, 0);
+  const estimate = snapshot?.precision === "exact" ? "reported" : "about";
+  const lede = el("p", "lede", `${plural(data.items.length, "item")}, ${estimate} ${tokens(used)} tokens`
+    + (Number.isSafeInteger(data.window) && data.window > 0 ? ` of ${tokens(data.window)}. ` : "; window unknown. ")
     + "This is the transcript the model reads on every step and edits itself: when something is no longer needed, "
     + "it cuts it out. Nothing here changes it.");
   const strip = el("div", "strip");
@@ -6691,7 +6714,7 @@ const showContext = guard(async () => {
     block.dataset.kind = item.kind;
     block.style.background = KINDS[item.kind][1];
     block.style.flexGrow = String(Math.max(item.tokens, 1));
-    block.title = `${KINDS[item.kind][0]} · ${tokens(item.tokens)}`;
+    block.title = `${KINDS[item.kind][0]} · ~${tokens(item.tokens)} (estimated)`;
     strip.append(block);
   }
   for (const [kind, [label, colour]] of Object.entries(KINDS)) {
@@ -6699,7 +6722,7 @@ const showContext = guard(async () => {
     const entry = el("span");
     const dot = el("i");
     dot.style.background = colour;
-    entry.append(dot, `${label} ${tokens(sums[kind])}`);
+    entry.append(dot, `${label} ~${tokens(sums[kind])}`);
     legend.append(entry);
   }
   const table = el("table", "items");
@@ -6707,7 +6730,7 @@ const showContext = guard(async () => {
     const row = el("tr");
     const kind = el("td", "kind", KINDS[item.kind][0]);
     kind.style.color = KINDS[item.kind][1];
-    row.append(kind, el("td", "size", tokens(item.tokens)),
+    row.append(kind, el("td", "size", `~${tokens(item.tokens)}`),
                el("td", "prev", item.preview + (item.images ? `  [${plural(item.images, "image")}]` : "")));
     table.append(row);
   });

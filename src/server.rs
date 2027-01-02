@@ -5129,8 +5129,11 @@ mod tests {
             .append(true)
             .open(dir.join("log/journal.jsonl"))
             .unwrap();
+        let context_snapshot = json!({"tokens":150,"window":100,"sampled_at":1700000000000_i64,
+            "source":"provider_report","precision":"exact","stale":false});
         let summary = json!({"turn_id":"http-t1","duration_ms":1200,"usage_complete":true,
-            "usage":{"fresh_input":10,"output":5,"cache_read":2,"cache_write":1}});
+            "usage":{"fresh_input":10,"output":5,"cache_read":2,"cache_write":1},
+            "context_snapshot":context_snapshot});
         for record in [
             json!({"kind":"user","text":"hi","turn_id":"http-t1"}),
             json!({"kind":"assistant","text":"hi back"}),
@@ -5161,6 +5164,7 @@ mod tests {
         );
         assert!(text.contains("\"turn_summary\""));
         assert!(text.contains("\"session_elapsed\""));
+        assert!(text.contains("\"context_snapshot\""));
     }
 
     #[test]

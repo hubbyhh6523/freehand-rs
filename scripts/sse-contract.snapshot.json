@@ -51,6 +51,7 @@
     "call_id",
     "command",
     "commit",
+    "context_snapshot",
     "cut",
     "delta",
     "detail",

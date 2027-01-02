@@ -19,16 +19,67 @@ test("queued message counts support current and legacy fields without claiming s
   assert.equal(Status.sessionStatus({ queued_messages: [], queued: ["legacy"] }).queued, 0);
 });
 
-test("context usage requires known positive values and preserves overflow", () => {
-  for (const state of [{}, { context_tokens: 0, context_window: 100 },
-    { context_tokens: 1, context_window: 0 }, { context_tokens: 1 },
-    { context_tokens: -1, context_window: 100 }, { context_tokens: 1.5, context_window: 100 }]) {
-    assert.equal(Status.contextUsage(state), null);
+test("context snapshot keeps unknown windows, zero, stale source and overflow honest", () => {
+  assert.equal(Status.contextUsage({ context_tokens: 0, context_window: 100 }), null);
+  assert.equal(Status.contextUsage({ context_tokens: 1, context_window: 0 }), null);
+  assert.equal(Status.contextUsage({ context_tokens: 1 }), null);
+  assert.equal(Status.contextUsage({ context_tokens: -1, context_window: 100 }), null);
+  assert.equal(Status.contextUsage({ context_tokens: 1.5, context_window: 100 }), null);
+  assert.deepEqual(Status.contextUsage({ context_tokens: 25, context_window: 100 }), {
+    tokens: 25, window: 100, percent: 25, over: false,
+    source: "legacy_meta", precision: "estimated", stale: true, sampledAt: null,
+  });
+  assert.deepEqual(Status.contextUsage({ context_tokens: 125, context_window: 100 }), {
+    tokens: 125, window: 100, percent: 125, over: true,
+    source: "legacy_meta", precision: "estimated", stale: true, sampledAt: null,
+  });
+  assert.deepEqual(Status.contextUsage({ context_snapshot: {
+    tokens: 0, window: 100, sampled_at: 1000, source: "provider_report", precision: "exact", stale: false,
+  } }, 1000), { tokens: 0, window: 100, percent: 0, over: false,
+    source: "provider_report", precision: "exact", stale: false, sampledAt: 1000 });
+  assert.deepEqual(Status.contextUsage({ context_snapshot: {
+    tokens: 0, sampled_at: 1000, source: "provider_context", precision: "exact", stale: false,
+  } }, 1000), { tokens: 0, window: null, percent: null, over: false,
+    source: "provider_context", precision: "exact", stale: false, sampledAt: 1000 });
+  for (const tokens of [undefined, null, -1, 1.5, "0"]) {
+    assert.equal(Status.contextUsage({ context_snapshot: { tokens, window: 100 } }, 1000), null);
   }
-  assert.deepEqual(Status.contextUsage({ context_tokens: 25, context_window: 100 }),
-    { tokens: 25, window: 100, percent: 25, over: false });
-  assert.deepEqual(Status.contextUsage({ context_tokens: 125, context_window: 100 }),
-    { tokens: 125, window: 100, percent: 125, over: true });
+  assert.equal(Status.contextUsage({ context_snapshot: { source: "legacy_meta", window: 100 } }, 1000), null);
+  const fresh = Status.contextUsage({ context_snapshot: {
+    tokens: 125, window: 100, sampled_at: 1000, source: "provider_report", precision: "exact", stale: false,
+  } }, 1000);
+  assert.equal(fresh.percent, 125);
+  assert.equal(fresh.over, true);
+  assert.equal(fresh.stale, false);
+  const noWindow = Status.contextUsage({ context_snapshot: {
+    tokens: 8, sampled_at: 1000, source: "provider_report", precision: "exact", stale: false,
+  } }, 1000);
+  assert.equal(noWindow.percent, null);
+  assert.equal(noWindow.window, null);
+  assert.equal(Status.contextUsage({ context_snapshot: {
+    tokens: 8, window: 100, sampled_at: 1, source: "provider_report", precision: "exact", stale: false,
+  } }, 1 + Status.CONTEXT_STALE_MS + 1).stale, true);
+});
+
+test("event context snapshots advance only when shared ordering fields prove freshness", () => {
+  const choose = Status.newerContextSnapshot;
+  const current = { tokens: 10, sampled_at: 100, revision: 5 };
+  assert.equal(choose(null, current), current);
+  for (const incoming of [null, [], "bad", { tokens: 1 },
+    { tokens: 1, sampled_at: null, revision: -1 },
+    { tokens: 1, sampled_at: 100 }, { tokens: 1, revision: 5 },
+    { tokens: 1, sampled_at: 99 }, { tokens: 1, revision: 4 },
+    { tokens: 1, sampled_at: 101, revision: 4 },
+    { tokens: 1, sampled_at: 99, revision: 6 }]) {
+    assert.equal(choose(current, incoming), current);
+  }
+  for (const incoming of [{ tokens: 11, sampled_at: 101 }, { tokens: 11, revision: 6 },
+    { tokens: 11, sampled_at: 100, revision: 6 }, { tokens: 11, sampled_at: 101, revision: 5 }]) {
+    assert.equal(choose(current, incoming), incoming);
+  }
+  const unknown = { tokens: 1, sampled_at: null };
+  assert.equal(choose(unknown, { tokens: 2, sampled_at: 101 }), unknown);
+  assert.equal(choose(null, null), null);
 });
 
 test("activity rows require a stable call ID and only include bash or parent subagent calls", () => {
