@@ -3836,10 +3836,8 @@ function sessionRow(s, meta) {
   else if (s.busy && s.stopping) details.push("Stopping");
   else if (s.busy && s.retry) details.push("Retrying");
   else if (s.busy) {
-    const last = s.activity?.last_progress_at;
-    const quiet = typeof last === "number" && Number.isFinite(last) && last > 0
-      ? Math.floor(Date.now() / 1000 - last) : null;
-    if (quiet !== null && quiet >= 60) details.push(`Possibly no progress for ${quiet} seconds`);
+    const quiet = FreehandSessionStatusView.quietWarning(s.activity, Date.now() / 1000);
+    if (quiet !== null) details.push(`Possibly no progress for ${quiet} seconds`);
     else if (s.activity?.phase) details.push(s.activity.phase);
   } else if (s.last_turn?.status) details.push(s.last_turn.status);
   const queued = Array.isArray(s.queued_messages) ? s.queued_messages.length : 0;
@@ -4680,6 +4678,7 @@ async function openSession(id, carry = false, onOpen) {
   const lease = lifecycle.attach(load, stream);
   if (!lease) return false;
   let greeted = false, streamBoot = data.boot;
+  const eventGate = FreehandSessionEventGate.create({ session: id, boot: streamBoot, after: data.seq });
   stream.onmessage = (message) => {
     if (!current() || view.session !== id || !lifecycle.owns(load, stream)) {
       stream.close();
@@ -4692,6 +4691,7 @@ async function openSession(id, carry = false, onOpen) {
       return;
     }
     if (typeof ev.boot === "string" && ev.boot) streamBoot = ev.boot;
+    if (!eventGate.accept(ev)) return;
     if (typeof notice === "function" && view.reconnecting && (ev.type !== "hello" || ev.snapshot)) {
       view.reconnecting = false; drawStatusSummary(); notice("");
     }

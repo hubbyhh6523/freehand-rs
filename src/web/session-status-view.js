@@ -33,6 +33,22 @@
     return now - startedAt;
   }
 
-  root.FreehandSessionStatusView = { sessionStatus, contextUsage, activeTools, elapsed };
+  // A quiet interval is not evidence of a stuck session while a tool is still
+  // running, or while the controller is retrying/stopping. Times are seconds.
+  function quietSeconds(activity, now) {
+    if (!activity || typeof activity !== "object" || !validTime(now)
+        || !validTime(activity.last_progress_at) || activity.last_progress_at === 0
+        || !["thinking", "writing", "command", "tool", "retrying", "compacting"].includes(activity.phase)
+        || (Array.isArray(activity.active_tools) && activity.active_tools.length > 0)
+        || activity.retry) return null;
+    return Math.max(0, now - activity.last_progress_at);
+  }
+
+  function quietWarning(activity, now, threshold = 60) {
+    const quiet = quietSeconds(activity, now);
+    return quiet !== null && quiet >= threshold ? Math.floor(quiet) : null;
+  }
+
+  root.FreehandSessionStatusView = { sessionStatus, contextUsage, activeTools, elapsed, quietSeconds, quietWarning };
   if (typeof module !== "undefined" && module.exports) module.exports = root.FreehandSessionStatusView;
 })(typeof globalThis !== "undefined" ? globalThis : this);

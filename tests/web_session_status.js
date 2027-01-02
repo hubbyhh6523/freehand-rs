@@ -52,6 +52,21 @@ test("index loads the pure status view before app and places its summary in the 
   const path = require("node:path");
   const html = fs.readFileSync(path.join(__dirname, "../src/web/index.html"), "utf8");
   assert.ok(html.indexOf('/session-status-view.js') < html.indexOf('/app.js'));
+  assert.ok(html.indexOf('/session-event-gate.js') < html.indexOf('/app.js'));
   assert.match(html, /<form id="composer"[\s\S]*?<div id="session-status"[\s\S]*?<\/form>/);
   assert.match(html, /id="session-status" role="group" aria-label="Session status"/);
+});
+
+test("quiet warning uses the 60-second boundary, resets on progress and excludes quiet active tools", () => {
+  const activity = { phase: "thinking", last_progress_at: 100, active_tools: [], retry: null };
+  assert.equal(Status.quietSeconds(activity, 159), 59);
+  assert.equal(Status.quietWarning(activity, 159), null);
+  assert.equal(Status.quietWarning(activity, 160), 60);
+  assert.equal(Status.quietWarning(activity, 161), 61);
+  const progressed = { ...activity, last_progress_at: 150 };
+  assert.equal(Status.quietWarning(progressed, 209), null);
+  assert.equal(Status.quietWarning(progressed, 210), 60);
+  assert.equal(Status.quietWarning({ ...activity, active_tools: [{ call_id: "quiet-bash" }] }, 10000), null);
+  assert.equal(Status.quietWarning({ ...activity, retry: { attempt: 2 } }, 10000), null);
+  assert.equal(Status.quietWarning({ ...activity, phase: "idle" }, 10000), null);
 });

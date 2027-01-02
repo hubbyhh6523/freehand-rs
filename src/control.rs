@@ -1379,6 +1379,7 @@ struct Inner {
     shared: Arc<Shared>,
     snaps: Snapshots,
     listeners: Mutex<Vec<(u64, Arc<Listener>)>>,
+    dispatch: Mutex<DispatchState>,
     self_weak: Mutex<Option<Weak<Inner>>>,
     next_listener: Mutex<u64>,
     state: Mutex<State>,
@@ -1397,6 +1398,16 @@ type Subscription = (
     Map<String, Value>,
 );
 
+struct QueuedDispatch {
+    event: Map<String, Value>,
+    listeners: Vec<Arc<Listener>>,
+}
+
+struct DispatchState {
+    queue: VecDeque<QueuedDispatch>,
+    running: bool,
+}
+
 pub struct Controller {
     inner: Arc<Inner>,
 }
@@ -1411,6 +1422,10 @@ impl Inner {
     }
 
     fn emit_with_plan_authority(&self, mut event: Map<String, Value>, reconcile: bool) {
+        // Serialize state mutation, sequence assignment, and listener enqueueing.
+        // Listener callbacks run outside this lock; a callback that emits again only
+        // appends to the queue and cannot deadlock or overtake the current event.
+        let mut dispatch = self.dispatch.lock().unwrap_or_else(|e| e.into_inner());
         let pending_identity = if event.get("type").and_then(Value::as_str) == Some("user")
             && !truthy(event.get("queued"))
         {
@@ -1633,9 +1648,35 @@ impl Inner {
                 .map(|(_, listener)| Arc::clone(listener))
                 .collect()
         };
-        // Listeners are called outside the lock; one that went away must not stop the turn.
-        for listener in listeners {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(&event)));
+        dispatch
+            .queue
+            .push_back(QueuedDispatch { event, listeners });
+        if dispatch.running {
+            return;
+        }
+        dispatch.running = true;
+        drop(dispatch);
+        loop {
+            let item = {
+                let mut dispatch = self.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+                match dispatch.queue.pop_front() {
+                    Some(item) => Some(item),
+                    None => {
+                        dispatch.running = false;
+                        None
+                    }
+                }
+            };
+            let Some(queued) = item else {
+                break;
+            };
+            // Listeners are called outside all controller locks; one that went away
+            // must not stop the turn, and a reentrant emit is safely queued.
+            for listener in queued.listeners {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    listener(&queued.event)
+                }));
+            }
         }
     }
 
@@ -2378,6 +2419,10 @@ impl Controller {
             shared,
             snaps,
             listeners: Mutex::new(Vec::new()),
+            dispatch: Mutex::new(DispatchState {
+                queue: VecDeque::new(),
+                running: false,
+            }),
             next_listener: Mutex::new(0),
             self_weak: Mutex::new(None),
             state: Mutex::new(State {
@@ -2528,6 +2573,11 @@ impl Controller {
     }
 
     pub fn add_listener(&self, listener: Listener) -> u64 {
+        let _dispatch = self
+            .inner
+            .dispatch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut next = self
             .inner
             .next_listener
@@ -3666,6 +3716,11 @@ impl Controller {
     /// after *after*, the listener id, and the seq at subscription, with no
     /// event able to slip between the replay and the subscription.
     pub fn subscribe(&self, after: Option<i64>, listener: Listener) -> Subscription {
+        let _dispatch = self
+            .inner
+            .dispatch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let state = self.inner.state();
         let missed = after.and_then(|after| Self::replay_locked(&state, after));
         let seq = state.seq;
@@ -5274,6 +5329,164 @@ mod tests {
         assert_eq!(ended["activity"]["phase_since"], Value::Null);
         assert_eq!(ended["last_turn"]["turn_id"], 4);
         assert_eq!(ended["last_turn"]["status"], "context_full");
+    }
+
+    #[test]
+    fn activity_preserves_every_terminal_status_and_idle_never_invents_success() {
+        let root = temp_root("activity-terminals");
+        let ctl = open_controller(&root);
+        for (index, status) in ["replied", "done", "error", "interrupted", "context_full"]
+            .into_iter()
+            .enumerate()
+        {
+            ctl.inner.state().set_lifecycle(Lifecycle::Running);
+            ctl.emit(obj(json!({"type":"model_call", "turn":index as i64 + 1})));
+            ctl.emit(obj(json!({"type":"turn_end", "status":status})));
+            let mut state = ctl.inner.state();
+            assert_eq!(state.last_turn_result.as_ref().unwrap()["status"], status);
+            assert_eq!(
+                state.last_turn_result.as_ref().unwrap()["turn_id"],
+                index as i64 + 1
+            );
+            state.set_lifecycle(Lifecycle::Idle);
+            drop(state);
+            assert_eq!(ctl.state()["activity"]["phase"], "idle");
+            assert_eq!(ctl.state()["last_turn"]["status"], status);
+        }
+        let root2 = temp_root("activity-idle");
+        let idle = open_controller(&root2);
+        assert_eq!(idle.state()["last_turn"], Value::Null);
+    }
+
+    #[test]
+    fn activity_retry_cancel_timeout_elsewhere_and_recovery_keep_distinct_meanings() {
+        let root = temp_root("activity-states");
+        let ctl = open_controller(&root);
+        ctl.inner.state().set_lifecycle(Lifecycle::Running);
+        let mut retry = obj(json!({"type":"retry", "attempt":2}));
+        {
+            let mut state = ctl.inner.state();
+            state.retry = Some(retry.clone());
+            update_activity(&mut state, &retry, 20.0);
+        }
+        let retry_state = ctl.state();
+        assert_eq!(retry_state["activity"]["progress_source"], "retry");
+        assert_eq!(retry_state["retry"]["attempt"], 2);
+        retry.insert("type".into(), json!("retry_end"));
+        update_activity(&mut ctl.inner.state(), &retry, 21.0);
+        assert_eq!(ctl.state()["activity"]["phase"], "thinking");
+        for (status, at) in [("interrupted", 22.0), ("error", 23.0)] {
+            let mut event = obj(json!({"type":"turn_end", "status":status}));
+            if status == "error" {
+                event.insert("summary".into(), json!("provider timeout"));
+            }
+            update_activity(&mut ctl.inner.state(), &event, at);
+            assert_eq!(ctl.state()["last_turn"]["status"], status);
+        }
+        {
+            let mut state = ctl.inner.state();
+            state.elsewhere = true;
+            state.set_lifecycle(Lifecycle::Idle);
+        }
+        assert_eq!(ctl.state()["elsewhere"], true);
+        assert_eq!(ctl.state()["lifecycle"], "idle");
+        {
+            let mut state = ctl.inner.state();
+            state.elsewhere = false;
+            state.set_lifecycle(Lifecycle::RecoveryRequired);
+            state.handoff =
+                json!({"status":"recovery-required", "problem":{"message":"switch failed"}});
+        }
+        assert_eq!(ctl.state()["lifecycle"], "recovery-required");
+        assert_eq!(ctl.state()["busy"], false);
+        assert_eq!(ctl.state()["handoff"]["status"], "recovery-required");
+    }
+
+    #[test]
+    fn queued_messages_are_annotations_not_session_scheduling_state() {
+        let root = temp_root("activity-queue");
+        let ctl = open_controller(&root);
+        {
+            let mut state = ctl.inner.state();
+            state.set_lifecycle(Lifecycle::Running);
+            state.waiting = vec![obj(json!({"id":"q1", "text":"later"}))];
+        }
+        let state = ctl.state();
+        assert_eq!(state["busy"], true);
+        assert_eq!(state["queued_messages"].as_array().unwrap().len(), 1);
+        assert_eq!(state["activity"]["phase"], "thinking");
+        assert_ne!(state["lifecycle"], "queued");
+    }
+
+    #[test]
+    fn old_workbench_marker_recovers_only_known_terminal_fields() {
+        let root = temp_root("activity-old-marker");
+        let _guard = crate::session::test_env_guard(&root.join("home"));
+        let dir = session::create(Some(&root), true, None, true, None, false).unwrap();
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        std::fs::write(
+            dir.join(".state/workbench.json"),
+            r#"{"outcome":"context_full","time":1234.5,"turn_id":"legacy-marker"}"#,
+        )
+        .unwrap();
+        let ctl = Controller::new(&dir, &root).unwrap();
+        let state = ctl.state();
+        assert_eq!(state["last_turn"]["status"], "context_full");
+        assert_eq!(state["last_turn"]["ended_at"], 1234.5);
+        assert_eq!(state["activity"]["active_tools"], json!([]));
+        assert_eq!(state["activity"]["last_progress_at"], Value::Null);
+    }
+
+    #[test]
+    fn concurrent_emits_are_delivered_to_one_listener_in_sequence_order() {
+        let root = temp_root("dispatch-order");
+        let ctl = Arc::new(open_controller(&root));
+        let seen = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let seen_listener = Arc::clone(&seen);
+        ctl.add_listener(Box::new(move |event| {
+            seen_listener
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(event["seq"].as_i64().unwrap());
+        }));
+        let threads = 32;
+        std::thread::scope(|scope| {
+            for index in 0..threads {
+                let ctl = Arc::clone(&ctl);
+                scope.spawn(move || {
+                    ctl.emit(obj(json!({"type":"block_end", "index":index})));
+                });
+            }
+        });
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(seen.len(), threads);
+        assert!(seen.windows(2).all(|pair| pair[0] < pair[1]), "{seen:?}");
+        assert_eq!(seen, (1..=threads as i64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn listener_reentrant_emit_is_queued_after_the_current_event() {
+        let root = temp_root("dispatch-reentrant");
+        let ctl = Arc::new(open_controller(&root));
+        let seen = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let nested = Arc::clone(&ctl);
+        let seen_listener = Arc::clone(&seen);
+        let emitted = Arc::new(AtomicBool::new(false));
+        let emitted_listener = Arc::clone(&emitted);
+        ctl.add_listener(Box::new(move |event| {
+            seen_listener
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(event["seq"].as_i64().unwrap());
+            if !emitted_listener.swap(true, Ordering::SeqCst) {
+                nested.emit(obj(json!({"type":"block_end", "nested":true})));
+            }
+        }));
+        ctl.emit(obj(json!({"type":"block_end", "outer":true})));
+        assert_eq!(
+            seen.lock().unwrap_or_else(|e| e.into_inner()).as_slice(),
+            [1, 2]
+        );
     }
 
     #[test]
