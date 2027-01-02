@@ -2847,7 +2847,14 @@ impl Hub {
                     .into());
                 };
                 let mut out = Map::new();
-                out.insert("state".into(), Value::Object(controller.state()));
+                let mut state = controller.state();
+                for key in ["plan", "plan_revision", "plan_touched"] {
+                    state.shift_remove(key);
+                    if let Some(value) = page.get(key) {
+                        state.insert(key.into(), value.clone());
+                    }
+                }
+                out.insert("state".into(), Value::Object(state));
                 out.extend(page);
                 out.insert(
                     "asset_ticket".into(),
@@ -2863,17 +2870,17 @@ impl Hub {
             // for every part. A reply finishing mid-read retries the read
             // (the buffer is truncated and rewritten), so said never repeats
             // what the history already shows.
-            let mut body = vec![b'{'];
+            let mut body = Vec::new();
+            let mut initial_state = Map::new();
             let mut elapsed = None;
             let opening = controller.opening_streamed(&mut |dir| {
-                body.truncate(1);
-                body.extend_from_slice(b"\"state\":");
-                let _ = serde_json::to_writer(&mut body, &controller.state());
+                body.clear();
+                initial_state = controller.state();
                 body.extend_from_slice(b",\"history\":");
                 history_json(dir, &mut body);
                 elapsed = crate::control::session_elapsed(dir);
             });
-            let Some((said, seq)) = opening else {
+            let Some((said, seq, plan)) = opening else {
                 return Err(ApiError::code(
                     409,
                     "Conversation changed. Reopen it to see earlier messages.",
@@ -2881,6 +2888,20 @@ impl Hub {
                 )
                 .into());
             };
+            for key in ["plan", "plan_revision", "plan_touched"] {
+                initial_state.shift_remove(key);
+            }
+            initial_state.extend(plan.clone());
+            let mut prefix = b"{\"state\":".to_vec();
+            let _ = serde_json::to_writer(&mut prefix, &initial_state);
+            prefix.extend_from_slice(&body);
+            body = prefix;
+            for (key, value) in &plan {
+                body.push(b',');
+                let _ = serde_json::to_writer(&mut body, key);
+                body.push(b':');
+                let _ = serde_json::to_writer(&mut body, value);
+            }
             body.extend_from_slice(b",\"said\":");
             let _ = serde_json::to_writer(&mut body, &said);
             body.extend_from_slice(b",\"seq\":");
@@ -4197,7 +4218,7 @@ fn events(controller: &Arc<Controller>, after: Option<i64>, stream: &mut TcpStre
     let (inbox_tx, inbox_rx) = std::sync::mpsc::channel::<Map<String, Value>>();
     // Subscribe first, atomically with the replay: even if more than a buffer
     // of events arrives while we read a snapshot, none can escape.
-    let (listener, missed, mut hello_seq) = controller.subscribe(
+    let (listener, missed, mut hello_seq, mut hello_plan) = controller.subscribe(
         after,
         Box::new(move |event: &Map<String, Value>| {
             let _ = inbox_tx.send(event.clone());
@@ -4218,6 +4239,12 @@ fn events(controller: &Arc<Controller>, after: Option<i64>, stream: &mut TcpStre
                     .get("seq")
                     .and_then(Value::as_i64)
                     .unwrap_or(hello_seq);
+                hello_plan.clear();
+                for key in ["plan", "plan_revision", "plan_touched"] {
+                    if let Some(value) = snapshot.get(key) {
+                        hello_plan.insert(key.into(), value.clone());
+                    }
+                }
                 hello.insert("snapshot".into(), Value::Object(snapshot));
                 hello.insert("seq".into(), json!(hello_seq));
             }
@@ -4239,7 +4266,12 @@ fn events(controller: &Arc<Controller>, after: Option<i64>, stream: &mut TcpStre
         controller.remove_listener(listener);
         return;
     }
-    hello.insert("state".into(), Value::Object(controller.state()));
+    let mut state = controller.state();
+    for key in ["plan", "plan_revision", "plan_touched"] {
+        state.shift_remove(key);
+    }
+    state.extend(hello_plan);
+    hello.insert("state".into(), Value::Object(state));
     // Keep the hello key order the page has always seen: type, state, ...
     let mut ordered = Map::new();
     ordered.insert("type".into(), json!("hello"));
@@ -6428,5 +6460,482 @@ mod tests {
         let flood = vec![b'a'; REQUEST_LINE_MAX * 4];
         let _ = client.write_all(&flood); // may break once the server drops us
         assert!(server.join().unwrap(), "oversized line refused");
+    }
+    mod plan_acceptance {
+        use super::*;
+        // Keep HTTP acceptance on the same isolated
+        // HOME, ephemeral listener and deterministic Responses provider as existing tests.
+        use std::time::Instant;
+
+        struct PlanEventStream {
+            reader: BufReader<TcpStream>,
+            deadline: Instant,
+        }
+
+        impl PlanEventStream {
+            fn open(fx: &Fixture, sid: &str, query: &str, last_id: Option<&str>) -> Self {
+                Self::open_with_auth(fx, sid, query, last_id, Some(fx.token()))
+            }
+
+            fn open_with_auth(
+                fx: &Fixture,
+                sid: &str,
+                query: &str,
+                last_id: Option<&str>,
+                token: Option<String>,
+            ) -> Self {
+                let mut stream = TcpStream::connect(("127.0.0.1", fx.server.port())).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(15)))
+                    .unwrap();
+                let extra = last_id
+                    .map(|id| format!("Last-Event-ID: {id}\r\n"))
+                    .unwrap_or_default();
+                let auth = token
+                    .map(|token| format!("Authorization: Bearer {token}\r\n"))
+                    .unwrap_or_default();
+                write!(stream, "GET /api/sessions/{sid}/events{query} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{auth}{extra}\r\n", fx.server.port()).unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("HTTP/1.1 200"), "SSE rejected: {line}");
+                loop {
+                    line.clear();
+                    assert_ne!(
+                        reader.read_line(&mut line).unwrap(),
+                        0,
+                        "SSE headers truncated"
+                    );
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                Self {
+                    reader,
+                    deadline: Instant::now() + Duration::from_secs(20),
+                }
+            }
+
+            fn next(&mut self) -> Value {
+                let mut id = None;
+                let mut data = None;
+                loop {
+                    let remaining = self
+                        .deadline
+                        .checked_duration_since(Instant::now())
+                        .expect("expected SSE event did not arrive within 20 seconds");
+                    self.reader
+                        .get_ref()
+                        .set_read_timeout(Some(remaining))
+                        .unwrap();
+                    let mut line = String::new();
+                    assert_ne!(
+                        self.reader
+                            .read_line(&mut line)
+                            .expect("expected SSE frame did not arrive"),
+                        0,
+                        "SSE closed before expected frame"
+                    );
+                    let line = line.trim_end_matches(['\r', '\n']);
+                    if let Some(value) = line.strip_prefix("id: ") {
+                        id = Some(value.parse::<i64>().unwrap());
+                    }
+                    if let Some(value) = line.strip_prefix("data: ") {
+                        data = Some(serde_json::from_str::<Value>(value).unwrap());
+                    }
+                    if line.is_empty() {
+                        if let Some(event) = data.take() {
+                            assert_eq!(
+                                id,
+                                event["seq"].as_i64(),
+                                "SSE id must be the sequence, not plan revision"
+                            );
+                            return event;
+                        }
+                        id = None;
+                    }
+                }
+            }
+        }
+
+        fn plan_turn(fx: &Fixture, sid: &str, text: &str) -> Vec<Value> {
+            let mut events = PlanEventStream::open(fx, sid, "", None);
+            assert_eq!(events.next()["type"], "hello");
+            let (status, body) = fx.post(
+                &format!("/api/sessions/{sid}/message"),
+                json!({"text":text}),
+            );
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["result"], "started");
+            let mut rows = Vec::new();
+            loop {
+                let event = events.next();
+                let idle = event["type"] == "idle";
+                rows.push(event);
+                if idle {
+                    return rows;
+                }
+            }
+        }
+
+        fn plan_openings(fx: &Fixture, sid: &str, revision: u64, steps: &Value) -> Value {
+            let mut captured = Value::Null;
+            for query in ["", "?history=recent"] {
+                let (status, body) = fx.get(&format!("/api/sessions/{sid}{query}"));
+                assert_eq!(status, 200, "{body}");
+                assert_eq!(body["plan_touched"], true);
+                assert_eq!(body["plan_revision"], revision);
+                assert_eq!(body["state"]["plan"], body["plan"]);
+                assert_eq!(body["state"]["plan_revision"], revision);
+                assert_eq!(body["state"]["plan_touched"], true);
+                if steps.as_array().unwrap().is_empty() {
+                    assert!(body["plan"].is_null());
+                } else {
+                    assert_eq!(body["plan"]["revision"], revision);
+                    assert_eq!(body["plan"]["steps"], *steps);
+                }
+                captured = body;
+            }
+            let mut stream = PlanEventStream::open(fx, sid, "", None);
+            let hello = stream.next();
+            assert_eq!(hello["state"]["plan"], captured["plan"]);
+            assert_eq!(hello["state"]["plan_revision"], revision);
+            captured
+        }
+
+        fn restart_plan_fixture(fx: &mut Fixture) {
+            // Only this test's port-0 server is closed; no running user service is touched.
+            fx.server.shutdown();
+            fx.server.close();
+            fx.server = make_server(&fx.project, 0).unwrap();
+            let server = Arc::clone(&fx.server);
+            std::thread::spawn(move || server.serve_forever());
+        }
+
+        #[test]
+        fn plan_http_fake_provider_replaces_rejects_clears_and_recovers_after_restart() {
+            let mut fx = fixture("plan-http-lifecycle");
+            let initial = json!([
+                {"id":"a","title":"检查 <script>alert(1)</script>","status":"in_progress"},
+                {"id":"b","title":"Build","status":"in_progress"},
+                {"id":"gone","title":"Remove me","status":"pending"}
+            ]);
+            let replacement = json!([
+                {"id":"b","title":"Built & checked","status":"completed"},
+                {"id":"a","title":"检查","status":"pending"}
+            ]);
+            let invalid = json!({"steps":[{"id":"dup","title":"one","status":"pending"},{"id":"dup","title":"two","status":"completed"}]});
+            let fake = FakeResponses::new(vec![
+                vec![call("plan", 0, json!({"steps":initial}))],
+                vec![say("created")],
+                vec![call("plan", 1, json!({"steps":replacement}))],
+                vec![say("replaced")],
+                vec![call("plan", 2, invalid)],
+                vec![say("rejected")],
+                vec![call("plan", 3, json!({"steps":[]}))],
+                vec![say("cleared")],
+                vec![call("plan", 4, json!({"steps":replacement}))],
+                vec![say("recreated")],
+            ]);
+            let _key = SavedEnvVar::set("FREEHAND_SERVER_TEST_KEY", "offline-test");
+            fake.configure();
+            let sid = fx.create_session();
+            let mut accepted = Vec::new();
+            let mut old_id = Value::Null;
+            for (index, steps) in [
+                &initial,
+                &replacement,
+                &replacement,
+                &json!([]),
+                &replacement,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rows = plan_turn(&fx, &sid, &format!("plan lifecycle {index}"));
+                let updates: Vec<_> = rows
+                    .iter()
+                    .filter(|e| e["type"] == "plan_updated")
+                    .collect();
+                if index == 2 {
+                    assert!(
+                        updates.is_empty(),
+                        "invalid call must not publish a plan event"
+                    );
+                } else {
+                    assert_eq!(updates.len(), 1, "{rows:?}");
+                    accepted.push(updates[0].clone());
+                }
+                let revision = [1, 2, 2, 3, 4][index];
+                let opening = plan_openings(&fx, &sid, revision, steps);
+                if index != 2 {
+                    let event = updates[0];
+                    assert_eq!(event["plan"], opening["plan"]);
+                    assert_eq!(event["session"], sid);
+                    assert_eq!(event["boot"], opening["boot"]);
+                    assert_eq!(event["plan_revision"], revision);
+                    assert_eq!(event["plan_touched"], true);
+                }
+                if index == 0 {
+                    old_id = opening["plan"]["plan_id"].clone();
+                    assert_eq!(
+                        opening["plan"]["counts"],
+                        json!({"pending":1,"in_progress":2,"completed":0,"total":3})
+                    );
+                }
+                if index == 1 {
+                    assert_eq!(opening["plan"]["plan_id"], old_id);
+                    assert_eq!(
+                        opening["plan"]["counts"],
+                        json!({"pending":1,"in_progress":0,"completed":1,"total":2})
+                    );
+                }
+                if index == 3 {
+                    let boot = opening["boot"].clone();
+                    restart_plan_fixture(&mut fx);
+                    let restored = plan_openings(&fx, &sid, 3, &json!([]));
+                    assert_ne!(restored["boot"], boot);
+                }
+                if index == 4 {
+                    assert_ne!(opening["plan"]["plan_id"], old_id);
+                }
+            }
+            assert_eq!(fake.requests.lock().unwrap().len(), 10);
+            let (_, full) = fx.get(&format!("/api/sessions/{sid}"));
+            let history: Vec<_> = full["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["type"] == "plan")
+                .collect();
+            assert_eq!(history.len(), 4);
+            for (row, event) in history.iter().zip(&accepted) {
+                assert_eq!(row["plan"], event["plan"]);
+                assert_eq!(row["plan_revision"], event["plan_revision"]);
+            }
+            let raw = std::fs::read_to_string(
+                fx.home
+                    .join("sessions")
+                    .join(&sid)
+                    .join("log/journal.jsonl"),
+            )
+            .unwrap();
+            let journal: Vec<Value> = raw
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .filter(|e: &Value| e["kind"] == "plan_updated")
+                .collect();
+            assert_eq!(journal.len(), 4);
+            for (record, event) in journal.iter().zip(&accepted) {
+                assert_eq!(record["plan_revision"], event["plan_revision"]);
+                assert_eq!(record["plan_id"], event["plan"]["plan_id"]);
+                if !event["plan"].is_null() {
+                    assert_eq!(record["steps"], event["plan"]["steps"]);
+                    assert_eq!(record["turn_id"], event["plan"]["turn_id"]);
+                    assert!(record["turn_id"].as_str().unwrap().contains("-t"));
+                } else {
+                    assert_eq!(record["steps"], json!([]));
+                }
+            }
+            let auth = format!("Bearer {}", fx.token());
+            let (status, _, html) = fx.request(
+                "GET",
+                &format!("/api/sessions/{sid}/export"),
+                &[("Authorization", &auth)],
+                None,
+            );
+            assert_eq!(status, 200);
+            let html = String::from_utf8(html).unwrap();
+            assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+            assert!(!html.contains("检查 <script>alert(1)</script>"));
+            assert!(html.contains("计划已清除"));
+            let (_, recent) = fx.get(&format!("/api/sessions/{sid}?history=recent"));
+            let boot = recent["boot"].clone();
+            restart_plan_fixture(&mut fx);
+            let restored = plan_openings(&fx, &sid, 4, &replacement);
+            assert_eq!(restored["plan"], full["plan"]);
+            assert_ne!(restored["boot"], boot);
+        }
+
+        #[test]
+        fn plan_http_cursor_header_precedence_replay_and_replacement_snapshots() {
+            let fx = fixture("plan-http-cursors");
+            let sid = fx.create_session();
+            let ctl = fx.server.hub().controller(&sid).unwrap();
+            let plan = json!({"plan_id":"plan-0123456789abcdef0123456789abcdef","revision":7,"turn_id":null,"updated_at_ms":1,"steps":[{"id":"a","title":"cursor plan","status":"pending"}],"counts":{"pending":1,"in_progress":0,"completed":0,"total":1}});
+            ctl.emit(obj(json!({"type":"block_end"})));
+            let before = ctl.seq();
+            ctl.emit(obj(
+                json!({"type":"plan_updated","plan_touched":true,"plan_revision":7,"plan":plan}),
+            ));
+            ctl.emit(obj(json!({"type":"block_end"})));
+            let current = ctl.seq();
+            // A real Last-Event-ID wins over a conflicting future query cursor.
+            let mut stream =
+                PlanEventStream::open(&fx, &sid, "?after=999999", Some(&before.to_string()));
+            let hello = stream.next();
+            assert_eq!(hello["resumed"], true);
+            assert_eq!(hello["seq"], current);
+            assert_eq!(hello["state"]["plan"], plan);
+            assert!(hello.get("snapshot").is_none());
+            let replay = stream.next();
+            assert_eq!(replay["type"], "plan_updated");
+            assert_eq!(replay["plan_revision"], 7);
+            assert_eq!(stream.next()["seq"], current);
+            // Query fallback, an exact cursor and malformed header precedence.
+            let mut stream = PlanEventStream::open(&fx, &sid, &format!("?after={before}"), None);
+            assert_eq!(stream.next()["resumed"], true);
+            assert_eq!(stream.next()["type"], "plan_updated");
+            let mut stream = PlanEventStream::open(&fx, &sid, &format!("?after={current}"), None);
+            assert_eq!(stream.next()["resumed"], true);
+            let mut stream = PlanEventStream::open(&fx, &sid, "?after=0", Some("not-a-number"));
+            let hello = stream.next();
+            assert_eq!(hello["resumed"], false);
+            assert!(hello.get("snapshot").is_none());
+            for query in ["?after=999999", "?after=9223372036854775807"] {
+                let mut stream = PlanEventStream::open(&fx, &sid, query, None);
+                let hello = stream.next();
+                assert_eq!(hello["resumed"], false);
+                assert_eq!(hello["snapshot"]["plan"], plan);
+                assert_eq!(hello["state"]["plan"], hello["snapshot"]["plan"]);
+                assert_eq!(hello["snapshot"]["seq"], hello["seq"]);
+            }
+            for _ in 0..505 {
+                ctl.emit(obj(json!({"type":"block_end"})));
+            }
+            let mut stream = PlanEventStream::open(&fx, &sid, "?after=0", None);
+            let hello = stream.next();
+            assert_eq!(hello["resumed"], false);
+            assert_eq!(hello["state"]["plan_revision"], 7);
+            assert_eq!(hello["snapshot"]["plan"], plan);
+            assert_eq!(hello["seq"], ctl.seq());
+        }
+
+        #[test]
+        fn plan_http_history_pages_keep_current_snapshot_and_sent_excludes_plan() {
+            let mut fx = fixture("plan-http-pages");
+            let sid = fx.create_session();
+            let dir = fx.home.join("sessions").join(&sid);
+            std::fs::create_dir_all(dir.join("log")).unwrap();
+            let mut raw = String::new();
+            for i in 0..40 {
+                for record in [
+                    json!({"kind":"user","text":format!("Question {i}")}),
+                    json!({"kind":"plan_updated","plan_id":"plan-0123456789abcdef0123456789abcdef","plan_revision":i+1,"updated_at_ms":i,"steps":[{"id":"a","title":format!("Plan {i}"),"status":"pending"}]}),
+                    json!({"kind":"assistant","text":format!("Answer {i}")}),
+                ] {
+                    raw.push_str(&format!("{record}\n"));
+                }
+            }
+            std::fs::write(dir.join("log/journal.jsonl"), raw).unwrap();
+            // Reload the journal through a fresh controller: no watcher timing dependency.
+            restart_plan_fixture(&mut fx);
+            let (status, recent) = fx.get(&format!("/api/sessions/{sid}?history=recent"));
+            assert_eq!(status, 200);
+            assert_eq!(recent["plan_revision"], 40);
+            assert_eq!(recent["plan"]["steps"][0]["title"], "Plan 39");
+            let mut revisions = Vec::new();
+            let mut page = recent.clone();
+            loop {
+                revisions.splice(
+                    0..0,
+                    page["history"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|r| r["type"] == "plan")
+                        .map(|r| r["plan_revision"].as_u64().unwrap()),
+                );
+                let Some(cursor) = page["older"].as_str().map(str::to_string) else {
+                    break;
+                };
+                let (status, sent) =
+                    fx.get(&format!("/api/sessions/{sid}?history=sent&before={cursor}"));
+                assert_eq!(status, 200, "{sent}");
+                assert!(sent.get("plan").is_none());
+                assert!(sent["sent"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|s| s.as_str().unwrap().starts_with("Question ")));
+                let (status, older) = fx.get(&format!(
+                    "/api/sessions/{sid}?history=recent&before={cursor}"
+                ));
+                assert_eq!(status, 200);
+                assert!(older.get("state").is_none());
+                assert!(older.get("plan").is_none());
+                assert_eq!(older["older"], sent["older"]);
+                page = older;
+            }
+            assert_eq!(revisions, (1..=40).collect::<Vec<_>>());
+            let (_, full) = fx.get(&format!("/api/sessions/{sid}"));
+            assert_eq!(full["plan"], recent["plan"]);
+            assert_eq!(
+                full["history"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r["type"] == "plan")
+                    .count(),
+                40
+            );
+        }
+
+        #[test]
+        fn plan_http_old_sessions_and_other_sessions_do_not_inherit_plan_or_bypass_auth() {
+            let fx = fixture("plan-http-permissions");
+            let a = fx.create_session();
+            let b = fx.create_session();
+            let ctl = fx.server.hub().controller(&a).unwrap();
+            ctl.emit(obj(json!({"type":"plan_updated","plan_revision":1,"plan_touched":true,"plan":{"plan_id":"plan-0123456789abcdef0123456789abcdef","revision":1,"turn_id":null,"updated_at_ms":1,"steps":[{"id":"private","title":"only-session-a","status":"pending"}],"counts":{"pending":1,"in_progress":0,"completed":0,"total":1}}})));
+            for query in ["", "?history=recent"] {
+                let (status, body) = fx.get(&format!("/api/sessions/{b}{query}"));
+                assert_eq!(status, 200);
+                for value in [&body, &body["state"]] {
+                    for key in ["plan", "plan_revision", "plan_touched"] {
+                        assert!(
+                            value.get(key).is_none(),
+                            "old session invented {key}: {body}"
+                        );
+                    }
+                }
+                assert!(!body.to_string().contains("only-session-a"));
+            }
+            let mut stream = PlanEventStream::open(&fx, &b, "?after=0", None);
+            let hello = stream.next();
+            assert!(hello["state"].get("plan_touched").is_none());
+            assert!(!hello.to_string().contains("only-session-a"));
+            let (_, ticket) = fx.get(&format!("/api/ticket?scope=/api/sessions/{a}/"));
+            let ticket = ticket["ticket"].as_str().unwrap();
+            for sid in [&a, &b] {
+                for suffix in ["", "?history=recent", "/events?after=0", "/export"] {
+                    let path = format!("/api/sessions/{sid}{suffix}");
+                    for headers in [vec![], vec![("Authorization", "Bearer wrong")]] {
+                        let (status, _, body) = fx.request("GET", &path, &headers, None);
+                        assert_eq!(status, 403, "{path}");
+                        assert!(!String::from_utf8_lossy(&body).contains("only-session-a"));
+                    }
+                    // Existing session-scoped tickets intentionally authorize
+                    // EventSource, but must never authorize another session.
+                    if sid == &a && suffix.starts_with("/events") {
+                        continue;
+                    }
+                    let sep = if path.contains('?') { '&' } else { '?' };
+                    let (status, _, _) =
+                        fx.request("GET", &format!("{path}{sep}ticket={ticket}"), &[], None);
+                    assert_eq!(
+                        status, 403,
+                        "asset ticket must not authorize plan reads: {path}"
+                    );
+                }
+            }
+            let mut own_events =
+                PlanEventStream::open_with_auth(&fx, &a, &format!("?ticket={ticket}"), None, None);
+            let own_hello = own_events.next();
+            assert_eq!(
+                own_hello["state"]["plan"]["steps"][0]["title"],
+                "only-session-a"
+            );
+        }
     }
 }

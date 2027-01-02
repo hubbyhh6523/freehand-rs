@@ -9,6 +9,198 @@ const el = (tag, cls, text) => {
   if (text !== undefined) node.textContent = text;
   return node;
 };
+const PLAN_STATUSES = new Set(["pending", "in_progress", "completed"]);
+const PLAN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function planCounts(steps) {
+  const counts = { pending: 0, in_progress: 0, completed: 0, total: steps.length };
+  for (const step of steps) counts[step.status]++;
+  return counts;
+}
+
+// Plan snapshots are treated as an all-or-nothing input. In particular, do not
+// render a prefix of a malformed model-provided list.
+function normalizePlan(plan, revision) {
+  if (!Number.isSafeInteger(revision) || revision < 1) return null;
+  if (plan === null) return { plan: null, counts: { pending: 0, in_progress: 0, completed: 0, total: 0 } };
+  if (!plan || typeof plan !== "object" || Array.isArray(plan) || !Array.isArray(plan.steps)
+    || plan.steps.length === 0 || plan.steps.length > 50) return null;
+  if (Object.keys(plan).some((key) => !["plan_id", "turn_id", "revision", "updated_at_ms", "steps", "counts"].includes(key))) return null;
+  if (plan.revision !== revision) return null;
+  if (typeof plan.plan_id !== "string" || !/^plan-[0-9a-f]{32}$/.test(plan.plan_id)) return null;
+  if (plan.turn_id !== undefined && plan.turn_id !== null && typeof plan.turn_id !== "string") return null;
+  if (!Number.isSafeInteger(plan.updated_at_ms) || plan.updated_at_ms < 0) return null;
+  const seen = new Set(), steps = [];
+  for (const step of plan.steps) {
+    if (!step || typeof step !== "object" || Array.isArray(step)
+      || Object.keys(step).some((key) => !["id", "title", "status"].includes(key))
+      || typeof step.id !== "string" || typeof step.title !== "string" || typeof step.status !== "string"
+      || !PLAN_ID.test(step.id) || step.id.length > 64 || seen.has(step.id)
+      || !PLAN_STATUSES.has(step.status)) return null;
+    const title = step.title.trim();
+    if (!title || [...title].length > 200) return null;
+    seen.add(step.id);
+    steps.push({ id: step.id, title, status: step.status });
+  }
+  const counts = planCounts(steps);
+  const supplied = plan.counts;
+  const countsMismatch = supplied !== undefined && (!supplied || typeof supplied !== "object" || Array.isArray(supplied)
+    || ["pending", "in_progress", "completed", "total"].some((key) => supplied[key] !== counts[key]));
+  return { plan: { ...plan, revision, steps, counts }, counts, countsMismatch: Boolean(countsMismatch) };
+}
+
+function canonicalPlan(plan) {
+  if (plan === null) return null;
+  return {
+    plan_id: plan.plan_id ?? null, turn_id: plan.turn_id ?? null, revision: plan.revision,
+    updated_at_ms: plan.updated_at_ms ?? null,
+    steps: plan.steps.map(({ id, title, status }) => ({ id, title, status })),
+  };
+}
+
+function samePlan(left, right) {
+  return JSON.stringify(canonicalPlan(left)) === JSON.stringify(canonicalPlan(right));
+}
+
+function planProgress(counts) {
+  return counts.total ? Math.floor(100 * counts.completed / counts.total) : null;
+}
+
+function planCardNode() {
+  let card = log.querySelector("#plan-card");
+  if (!card) {
+    card = el("section", "plan-card");
+    card.id = "plan-card";
+    card.setAttribute("aria-labelledby", "plan-card-title");
+  }
+  return card;
+}
+
+function renderPlanCard(snapshot = view.plan, touched = view.planTouched) {
+  const card = planCardNode();
+  if (card.parentNode !== log || log.firstElementChild !== card) log.prepend(card);
+  card.hidden = !touched;
+  card.className = `plan-card${touched && (!snapshot || snapshot.counts.total === 0) ? " plan-empty" : ""}`;
+  card.replaceChildren();
+  if (!touched) return card;
+  const header = el("header", "plan-card-header");
+  header.append(el("h2", "", "Plan"));
+  header.firstElementChild.id = "plan-card-title";
+  if (snapshot && snapshot.counts.total > 0) {
+    const counts = snapshot.counts, completed = counts.completed, total = counts.total;
+    const count = el("span", "plan-card-count", `${completed}/${total}`);
+    count.setAttribute("aria-label", `${completed} of ${total} steps completed`);
+    header.append(count);
+  }
+  card.append(header);
+  if (!snapshot || snapshot.counts.total === 0) {
+    card.append(el("p", "plan-empty-text", "No current plan"));
+    return card;
+  }
+  const { counts } = snapshot, percent = planProgress(counts);
+  const progressRow = el("div", "plan-progress-row");
+  if (percent !== null) {
+    const progress = el("div", "plan-progress");
+    progress.setAttribute("role", "progressbar");
+    progress.setAttribute("aria-valuemin", "0");
+    progress.setAttribute("aria-valuemax", String(counts.total));
+    progress.setAttribute("aria-valuenow", String(counts.completed));
+    progress.setAttribute("aria-valuetext", `${counts.completed} of ${counts.total} steps completed`);
+    const fill = el("span", "plan-progress-fill");
+    fill.style.width = `${percent}%`;
+    progress.append(fill);
+    progressRow.append(progress, el("span", "plan-progress-label", `${counts.completed}/${counts.total} completed`));
+  } else {
+    progressRow.hidden = true;
+  }
+  card.append(progressRow);
+  const steps = el("ol", "plan-steps");
+  for (const step of snapshot.steps) {
+    const row = el("li", "plan-step");
+    row.setAttribute("data-plan-step-id", step.id);
+    row.setAttribute("data-status", step.status);
+    const marker = el("span", "plan-step-marker");
+    marker.setAttribute("aria-hidden", "true");
+    row.append(marker, el("span", "plan-step-title", step.title),
+      el("span", "plan-step-status", cap(step.status.replace("_", " "))));
+    steps.append(row);
+  }
+  card.append(steps);
+  return card;
+}
+
+function requestPlanSnapshot() {
+  if (view.replaying || !view.session || typeof api !== "function") return;
+  const now = Date.now();
+  if (now < (view.planHealAt || 0)) return;
+  view.planHealAt = now + 1000;
+  const session = view.session, load = lifecycle.revision, boot = view.planBoot;
+  // Fetch only the authoritative plan. Reopening here would clear the accepted
+  // revision, reset the throttle and allow a conflict to replace the first value.
+  api(`/api/sessions/${session}?history=recent`).then((data) => {
+    if (load !== lifecycle.revision || session !== view.session) return;
+    if (streamBootChanged(boot, data.boot)) { guard(openSession)(session); return; }
+    const snapshot = Object.hasOwn(data, "plan_touched") ? data : data.state;
+    applyPlanSnapshot(snapshot || {}, { boot: data.boot || boot });
+  }).catch((error) => {
+    if (load === lifecycle.revision && session === view.session) recordDiag("plan", `snapshot recovery failed: ${error.message}`);
+  });
+}
+
+function resetPlanState() {
+  view.plan = null;
+  view.planTouched = false;
+  view.planRevision = 0;
+  view.planBoot = null;
+  view.planAnnouncedRevision = null;
+  view.planHealAt = 0;
+  log?.querySelector("#plan-card")?.remove();
+}
+
+function applyPlanSnapshot(data, { announceUpdate = false, boot = null } = {}) {
+  if (!data || typeof data !== "object") return false;
+  if (boot && view.planBoot && boot !== view.planBoot) return false;
+  if (boot && !view.planBoot) view.planBoot = boot;
+  if (!Object.hasOwn(data, "plan_touched")) {
+    if (announceUpdate) return false;
+    resetPlanState();
+    view.planBoot = boot;
+    return true;
+  }
+  if (typeof data.plan_touched !== "boolean") { recordDiag("plan", "invalid touched marker"); requestPlanSnapshot(); return false; }
+  const touched = data.plan_touched === true;
+  if (!touched) {
+    // A same-boot hello can predate a plan update already delivered live.
+    if (announceUpdate || view.planRevision > 0) return false;
+    resetPlanState();
+    view.planBoot = boot || view.planBoot;
+    renderPlanCard(null, false);
+    return true;
+  }
+  const revision = data.plan_revision;
+  if (!Number.isSafeInteger(revision) || revision < 1) { recordDiag("plan", "invalid revision"); requestPlanSnapshot(); return false; }
+  if (revision < view.planRevision) return false;
+  const normalized = normalizePlan(data.plan, revision);
+  if (!normalized) { recordDiag("plan", "invalid snapshot"); requestPlanSnapshot(); return false; }
+  if (revision === view.planRevision && view.planTouched) {
+    if (samePlan(view.plan, normalized.plan)) return true;
+    recordDiag("plan", `conflicting revision ${revision}`);
+    requestPlanSnapshot();
+    return false;
+  }
+  view.planTouched = true;
+  view.planRevision = revision;
+  view.plan = normalized.plan;
+  if (normalized.countsMismatch) recordDiag("plan", "server counts did not match steps");
+  renderPlanCard(view.plan, true);
+  if (announceUpdate && view.planAnnouncedRevision !== revision) {
+    view.planAnnouncedRevision = revision;
+    announce(view.plan ? (document.documentElement.lang === "zh-CN" ? "计划已更新" : "Plan updated")
+      : (document.documentElement.lang === "zh-CN" ? "计划已清除" : "Plan cleared"));
+  }
+  return true;
+}
+
 const ICONS = {
   menu: "M4 7h16M4 12h16M4 17h16", more: "M5 12h.01M12 12h.01M19 12h.01", send: "M12 19V5M5 12l7-7 7 7",
   moreVertical: "M12 5h.01M12 12h.01M12 19h.01", overview: "M5 4h14v16H5zM8 8h8M8 12h8M8 16h5",
@@ -91,7 +283,8 @@ const view = {
   editing: null, popupItems: [], popupAt: 0, popupPick: null, drawer: null,
   userMessages: new Set(), sending: false, diag: [], sent: [], files: [], commands: [], sidebar: null,
   busyIds: null, changes: null, retry: null, retryTimer: null, callNodes: new Set(), assetTicket: "",
-  assetTimer: null, lastSeq: null, healAt: 0,
+  assetTimer: null, lastSeq: null, healAt: 0, plan: null, planTouched: false, planRevision: 0, planBoot: null,
+  planAnnouncedRevision: null, planHealAt: 0,
 };
 const lifecycle = FreehandSessionLifecycle.create();
 Object.defineProperty(view, "stream", { get: () => lifecycle.stream });
@@ -1962,6 +2155,14 @@ function show(ev) {
 }
 
 function showEvent(ev) {
+  // Current-plan state is not a trace boundary or historical chat content.
+  // Reject stale sessions/boots before touching editing, clocks or work groups.
+  if (ev.type === "plan_updated") {
+    if (!view.replaying && (!ev.session || ev.session === view.session))
+      applyPlanSnapshot(ev, { announceUpdate: true, boot: ev.boot || null });
+    return;
+  }
+  if (ev.type === "plan") return;
   if (view.editing && !["tool_output", "tool_end", "context_edit"].includes(ev.type)) {
     view.editing.remove();                            // the command did not edit the context after all
     view.editing = null;
@@ -1982,6 +2183,8 @@ function showEvent(ev) {
     case "hello":
     case "idle":
       setState(ev.state);
+      if (ev.state && Object.hasOwn(ev.state, "plan_touched"))
+        applyPlanSnapshot(ev.state, { boot: ev.boot || null });
       if (!ev.state?.retry) { view.retry = null; drawRetry(); }
       if (ev.state?.retry && atWork(ev.state)) retryState(ev.state.retry);
       if (ev.state?.transport_notice && atWork(ev.state)) transportNotice(ev.state.transport_notice);
@@ -2562,7 +2765,9 @@ function drawHistory(history, busy = false, older = null, previews = []) {
   replay(history, busy, fragment);
   if (older) fragment.prepend(earlierButton(older, previews));
   globalThis.traceDisclosure?.reset();
+  const planCard = log.querySelector("#plan-card");
   log.replaceChildren(fragment);
+  if (planCard) log.prepend(planCard);
   if (!history.length) { log.append(welcome()); toBottom(); findAgain(); return; }
   if (busy) { ensureLive(); foldLive(); }             // opened while the model works
   if (busy) view.clock = Date.now();
@@ -4183,6 +4388,7 @@ function stopListening() {
   notice("");
   if (dialog.open && dialog.classList.contains("rewind-dialog")) dialogResolve?.(null);
   view.reconnecting = false;
+  resetPlanState();
   lifecycle.disconnect();                            // close() does not settle a wait for the first event
   return lifecycle.revision;
 }
@@ -4301,6 +4507,8 @@ function clearSession(loading = false) {
 
 function drawOpening(data) {
   setState(null);
+  const planSource = Object.hasOwn(data, "plan_touched") ? data : data.state;
+  applyPlanSnapshot(planSource || {}, { boot: data.boot || null });
   drawSessionElapsed(data.session_elapsed);
   drawHistory(data.history, atWork(data.state), data.older, data.previews);
   setState(data.state);
@@ -4410,7 +4618,7 @@ async function openSession(id, carry = false, onOpen) {
     if (typeof ev.boot === "string" && ev.boot) streamBoot = ev.boot;
     if (typeof notice === "function" && view.reconnecting) { view.reconnecting = false; notice(""); }
     if (ev.type === "hello") {
-      if (ev.snapshot) drawOpening({ ...ev.snapshot, state: ev.state });
+      if (ev.snapshot) drawOpening({ ...ev.snapshot, state: ev.state, boot: ev.boot });
       else if (greeted && !ev.resumed) {             // older servers cannot replace an expired snapshot in place
         guard(openSession)(id);
         return;

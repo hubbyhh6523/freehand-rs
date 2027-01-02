@@ -391,6 +391,17 @@ fn copy_trace_fields(from: &Map<String, Value>, to: &mut Map<String, Value>, fie
 
 // Tool names share the legacy `kind` namespace with timeline events. Mark
 // colliding names without changing legacy tool shapes or losing the name.
+// Validate a journal snapshot before exposing it to history or state. Counts are
+// always derived here; journal input cannot supply them.
+pub(crate) fn plan_entry(ev: &Map<String, Value>) -> Option<Map<String, Value>> {
+    crate::agent::plan_journal_entry(ev)
+}
+
+// Share the authoritative visible-journal fold with tool commits and controller.
+pub(crate) fn current_plan(d: &Path) -> std::io::Result<Map<String, Value>> {
+    crate::agent::plan_projection(&d.join("log/journal.jsonl"))
+}
+
 fn mark_tool_source(tool: &mut Map<String, Value>) {
     if matches!(
         tool.get("kind").and_then(Value::as_str),
@@ -411,6 +422,7 @@ fn mark_tool_source(tool: &mut Map<String, Value>) {
                 | "judge_decision"
                 | "compaction"
                 | "compaction_failed"
+                | "plan"
         )
     ) {
         tool.insert("tool_source".into(), Value::Bool(true));
@@ -474,6 +486,15 @@ fn timeline_raw(events: Vec<Value>, known: &mut LazyKnown) -> Vec<Value> {
             }
         }
         match kind {
+            "plan_updated" => {
+                if let Some(plan) = plan_entry(&ev) {
+                    if let Some(p) = pending.take() {
+                        pending_index = Some(out.len());
+                        push_tool(&mut out, &mut by_id, p);
+                    }
+                    out.push(Value::Object(plan));
+                }
+            }
             "judge_decision" => {
                 // A test-log verdict can arrive before its tool result. Keep the
                 // call ahead of the verdict while leaving it available for pairing.
@@ -1108,7 +1129,9 @@ pub fn export_html(d: &Path) -> String {
             .unwrap_or_default();
         match if e.get("tool_source") == Some(&Value::Bool(true)) { "__marked_tool" } else { k } {
             "__marked_tool" => {
-                let body = e.get("output").and_then(Value::as_str).unwrap_or("");
+                let body = e.get("output").and_then(Value::as_str)
+                    .or_else(|| result.and_then(|r| r.get("output")).and_then(Value::as_str))
+                    .unwrap_or("");
                 out.push(format!("<div class=\"entry\">{}</div>",
                     tool("bad", k, "", "", &format!("<pre class=\"out\">{}</pre>", html_escape(body)), false)));
             }
@@ -1127,6 +1150,16 @@ pub fn export_html(d: &Path) -> String {
                     "<div class=\"entry\"><div class=\"label\">{label}</div><div class=\"you\">{}</div>{pics}</div>",
                     html_escape(e.get("text").and_then(Value::as_str).unwrap_or_default())
                 ));
+            }
+            "plan" => {
+                let content = match e.get("plan").and_then(Value::as_object) {
+                    None => "计划已清除".to_string(),
+                    Some(plan) => {
+                        let items = plan.get("steps").and_then(Value::as_array).map(|steps| steps.iter().map(|step| format!("<li>{} — {}</li>", html_escape(step.get("title").and_then(Value::as_str).unwrap_or_default()), html_escape(step.get("status").and_then(Value::as_str).unwrap_or_default()))).collect::<String>()).unwrap_or_default();
+                        format!("<ol>{items}</ol>")
+                    }
+                };
+                out.push(format!("<div class=\"entry\"><div class=\"label\">Plan</div>{content}</div>"));
             }
             "shared" => out.push(format!(
                 "<div class=\"entry\"><div class=\"label\">You · shared output</div><pre class=\"out\">{}</pre></div>",
@@ -3381,6 +3414,191 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn plan_journal_projection_rejects_malformed_snapshots_without_partial_counts() {
+        let good = json!({"kind":"plan_updated","plan_id":"plan-0123456789abcdef0123456789abcdef",
+            "plan_revision":1,"turn_id":"boot-t1","updated_at_ms":7,"steps":[
+                {"id":"a","title":"检查","status":"pending"},
+                {"id":"b","title":"Work","status":"in_progress"},
+                {"id":"c","title":"More work","status":"in_progress"},
+                {"id":"d","title":"Done","status":"completed"}]});
+        let projected = plan_entry(good.as_object().unwrap()).unwrap();
+        assert_eq!(
+            projected["counts"],
+            json!({"pending":1,"in_progress":2,"completed":1,"total":4})
+        );
+        assert_eq!(projected["plan"]["steps"], good["steps"]);
+        assert_eq!(projected["plan"]["counts"], projected["counts"]);
+        let mut cases = Vec::new();
+        for field in ["steps", "plan_id", "plan_revision", "updated_at_ms"] {
+            let mut bad = good.clone();
+            bad.as_object_mut().unwrap().shift_remove(field);
+            cases.push((format!("missing {field}"), bad));
+        }
+        for (name, path, value) in [
+            ("zero revision", "/plan_revision", json!(0)),
+            ("negative revision", "/plan_revision", json!(-1)),
+            ("revision overflow", "/plan_revision", json!(u64::MAX)),
+            ("fractional revision", "/plan_revision", json!(1.5)),
+            ("bad timestamp", "/updated_at_ms", json!("7")),
+            ("bad turn", "/turn_id", json!(7)),
+            ("bad plan id", "/plan_id", json!("plan-bad")),
+            (
+                "uppercase plan id",
+                "/plan_id",
+                json!("plan-ABCDEF0123456789abcdef0123456789"),
+            ),
+            ("null id nonempty", "/plan_id", Value::Null),
+            ("empty id", "/steps/0/id", json!("")),
+            ("unicode id", "/steps/0/id", json!("步骤")),
+            ("bad first character", "/steps/0/id", json!(".a")),
+            ("long id", "/steps/0/id", json!("a".repeat(65))),
+            ("duplicate id", "/steps/1/id", json!("a")),
+            ("blank title", "/steps/0/title", json!("")),
+            ("whitespace title", "/steps/0/title", json!(" ")),
+            ("untrimmed title", "/steps/0/title", json!(" 检查 ")),
+            (
+                "long unicode title",
+                "/steps/0/title",
+                json!("检".repeat(201)),
+            ),
+            ("unknown status", "/steps/0/status", json!("failed")),
+            ("nonobject step", "/steps/0", Value::Null),
+            ("nonarray steps", "/steps", json!({})),
+            (
+                "too many steps",
+                "/steps",
+                json!(vec![good["steps"][0].clone(); 51]),
+            ),
+            ("empty steps nonnull id", "/steps", json!([])),
+        ] {
+            let mut bad = good.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            cases.push((name.to_string(), bad));
+        }
+        for field in ["id", "title", "status"] {
+            let mut bad = good.clone();
+            bad["steps"][0].as_object_mut().unwrap().shift_remove(field);
+            cases.push((format!("missing step {field}"), bad));
+        }
+        let mut extra = good.clone();
+        extra["steps"][0]["counts"] = json!(999);
+        cases.push(("unknown step field".into(), extra));
+        for (name, bad) in cases {
+            assert!(
+                plan_entry(bad.as_object().unwrap()).is_none(),
+                "accepted {name}: {bad}"
+            );
+        }
+        let mut boundary = good.clone();
+        boundary["steps"][0]["title"] = json!("检".repeat(200));
+        boundary["steps"][0]["id"] = json!("a".repeat(64));
+        boundary["steps"][1]["id"] = json!("A");
+        boundary["counts"] = json!({"total":999});
+        let projected = plan_entry(boundary.as_object().unwrap()).unwrap();
+        assert_eq!(projected["counts"]["total"], 4);
+        for turn in [Value::Null, json!("")] {
+            boundary["turn_id"] = turn;
+            assert!(plan_entry(boundary.as_object().unwrap()).unwrap()["turn_id"].is_null());
+        }
+    }
+
+    #[test]
+    fn plan_fold_ignores_stale_invalid_and_conflicting_lines_after_clear() {
+        let dir = tempdir("plan-stale-after-clear");
+        std::fs::create_dir_all(dir.join("log")).unwrap();
+        let update = |revision, title| json!({"kind":"plan_updated","plan_id":"plan-0123456789abcdef0123456789abcdef","plan_revision":revision,"updated_at_ms":1,"steps":[{"id":"a","title":title,"status":"pending"}]});
+        let records = [
+            json!({"kind":"user","text":"question"}),
+            update(1, "first"),
+            json!({"kind":"plan_updated","plan_id":null,"plan_revision":5,"updated_at_ms":2,"steps":[]}),
+            update(4, "stale"),
+            update(5, "conflict"),
+            json!({"kind":"plan_updated","plan_revision":99,"plan_id":null,"updated_at_ms":3}),
+            update(0, "zero"),
+        ];
+        let mut raw = records.iter().map(|r| format!("{r}\n")).collect::<String>();
+        raw.push_str("{not-json}\n");
+        raw.push_str(&update(100, "valid JSON but unterminated").to_string());
+        std::fs::write(dir.join("log/journal.jsonl"), raw).unwrap();
+        assert_eq!(
+            current_plan(&dir).unwrap(),
+            json!({"plan":null,"plan_revision":5,"plan_touched":true})
+                .as_object()
+                .unwrap()
+                .clone()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plan_legacy_tool_name_is_not_rendered_as_structured_plan_or_current_state() {
+        let dir = tempdir("plan-tool-collision-html");
+        std::fs::create_dir_all(dir.join("log")).unwrap();
+        let records = [
+            json!({"kind":"user","text":"legacy question"}),
+            json!({"kind":"tool_call","tool":"plan","args":"{}","call_id":"legacy-plan"}),
+            json!({"kind":"tool_result","tool":"plan","call_id":"legacy-plan","output":"legacy <output>"}),
+        ];
+        std::fs::write(
+            dir.join("log/journal.jsonl"),
+            records.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
+        assert!(current_plan(&dir).unwrap().is_empty());
+        let rows = timeline(&dir);
+        let legacy = rows.iter().find(|r| r["kind"] == "plan").unwrap();
+        assert_eq!(legacy["tool_source"], true);
+        let html = export_html(&dir);
+        assert!(!html.contains("计划已清除"));
+        assert!(html.contains("legacy &lt;output&gt;"), "{html}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plan_projection_rewinds_and_ignores_bad_and_incomplete_records() {
+        use serde_json::json;
+        let dir = tempdir("plan-fold");
+        std::fs::create_dir_all(dir.join("log")).unwrap();
+        let plan = |revision, title| json!({"kind":"plan_updated","plan_id":"plan-0123456789abcdef0123456789abcdef","plan_revision":revision,"turn_id":null,"updated_at_ms":1,"steps":[{"id":"a","title":title,"status":"in_progress"}]});
+        let records = [
+            json!({"kind":"user","text":"one"}),
+            plan(1, "<unsafe>"),
+            plan(1, "conflict"),
+            json!({"kind":"user","text":"two"}),
+            plan(3, "later"),
+            json!({"kind":"rewind","users":1}),
+            json!({"kind":"plan_updated","plan_revision":9,"steps":[]}),
+        ];
+        let mut raw = records.iter().map(|r| format!("{r}\n")).collect::<String>();
+        raw.push_str(&plan(10, "incomplete").to_string());
+        std::fs::write(dir.join("log/journal.jsonl"), raw).unwrap();
+        let state = current_plan(&dir).unwrap();
+        assert_eq!(state["plan_revision"], 1);
+        assert_eq!(state["plan"]["steps"][0]["title"], "<unsafe>");
+        assert_eq!(state["plan"]["counts"]["in_progress"], 1);
+        let html = export_html(&dir);
+        assert!(html.contains("&lt;unsafe&gt;"));
+        assert!(!html.contains("<unsafe>"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plan_clear_and_tool_collision_keep_distinct_history_shapes() {
+        use serde_json::json;
+        let dir = tempdir("plan-clear");
+        let records = vec![
+            json!({"kind":"tool_call","tool":"plan","args":"{}","call_id":"x"}),
+            json!({"kind":"plan_updated","plan_id":null,"plan_revision":2,"turn_id":null,"updated_at_ms":5,"steps":[]}),
+        ];
+        let rows = timeline_events(records, &mut LazyKnown::new(&dir), 0);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["tool_source"], true);
+        assert_eq!(rows[1]["kind"], "plan");
+        assert!(rows[1]["plan"].is_null());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     const PNG: &[u8] =

@@ -15,17 +15,19 @@ const css = fs.readFileSync(path.join(root, "src/web/app.css"), "utf8");
 const i18n = fs.readFileSync(path.join(root, "src/web/i18n.js"), "utf8");
 const indexHtml = fs.readFileSync(path.join(root, "src/web/index.html"), "utf8");
 const traceView = fs.readFileSync(path.join(root, "src/web/trace-view.js"), "utf8");
+const sessionLifecycle = fs.readFileSync(path.join(root, "src/web/session-lifecycle.js"), "utf8");
 const traceDisclosure = fs.readFileSync(path.join(root, "src/web/trace-disclosure.js"), "utf8");
 function extract(name) {
   // These top-level declarations end with a closing brace in column one.
-  const match = source.match(new RegExp(`^function ${name}\\([^\\n]*\\) \\{[^\\n]*\\}[ \\t]*$`, "m"))
-    || source.match(new RegExp(`^function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?^\\}`, "m"));
+  const match = source.match(new RegExp(`^(?:async )?function ${name}\\([^\\n]*\\) \\{[^\\n]*\\}[ \\t]*$`, "m"))
+    || source.match(new RegExp(`^(?:async )?function ${name}\\([^\\n]*\\) \\{[\\s\\S]*?^\\}`, "m"));
   if (!match) throw new Error(`Missing function ${name} in src/web/app.js`);
   return match[0];
 }
-const names = ["add", "closeBlocks", "group", "traceId", "traceTime", "traceMetadata", "traceThought", "traceJudge", "bindTurnIdentity", "flushPendingJudges", "traceEndThought", "traceTool", "traceUpdate",
+const names = ["planCounts", "normalizePlan", "canonicalPlan", "samePlan", "planProgress", "planCardNode", "renderPlanCard", "requestPlanSnapshot", "resetPlanState", "applyPlanSnapshot", "stopListening", "openSession", "add", "closeBlocks", "group", "traceId", "traceTime", "traceMetadata", "traceThought", "traceJudge", "bindTurnIdentity", "flushPendingJudges", "traceEndThought", "traceTool", "traceUpdate",
   "closeMenus", "sameMenu", "toggleMenuClosed", "leaveMenu", "watchMenu", "growFrom", "popMenu", "sessionMenu", "endGroup", "step", "toolDescription", "addTool", "endTool", "activeTool", "rollbackCall", "show", "showEvent", "replay", "olderFragment", "drawHistory", "drawOpening", "streamBootChanged", "drawUsage", "drawSessionElapsed", "applyTheme", "showMatch"];
-const app = names.map(extract).join("\n\n");
+const planConstants = source.match(/^const PLAN_STATUSES = .*;$/m)[0] + "\n" + source.match(/^const PLAN_ID = .*;$/m)[0];
+const app = planConstants + "\n" + names.map(extract).join("\n\n");
 const moreHandler = source.match(/\$\("more"\)\.addEventListener\("click", \(\) => \{[\s\S]*?^\}\);/m)?.[0];
 if (!moreHandler) throw new Error("Missing session menu click handler");
 const indexFixture = `const actualIndex = ${JSON.stringify(indexHtml)};`;
@@ -39,8 +41,30 @@ const $ = id => document.getElementById(id);
 globalThis.traceDisclosure = TraceDisclosure.create(log);
 let view;
 const finder = { ranges: [], at: -1 };
+const lifecycle = FreehandSessionLifecycle.create();
+let changedTimer;
+const dialog = document.createElement('dialog');
+const notice = () => {}, scheduleAssetTicket = () => {}, closeDrawer = () => {}, keepDraft = () => {}, bringDraft = () => {};
+const markSeen = () => {}, keep = () => {}, loadCommands = () => {}, drawSessions = () => {}, refreshChanged = () => {};
+const loadOverview = async () => {};
+const guard = fn => (...args) => Promise.resolve(fn(...args)).catch(error => recordDiag('error', error.message));
+const authURL = url => url;
+// srcdoc has an opaque origin; navigation chrome is not under test here.
+const history = { pushState() {} };
+let apiHandler;
+const api = url => apiHandler ? apiHandler(url) : Promise.reject(new Error('Unexpected fixture API request: ' + url));
+class EventSource {
+  static CLOSED = 2;
+  static instances = [];
+  constructor(url) { this.url = url; this.closed = 0; this.readyState = 1; EventSource.instances.push(this); }
+  close() { this.closed++; this.readyState = EventSource.CLOSED; }
+  emit(event) { this.onmessage?.({data: JSON.stringify(event)}); }
+}
+const announcements = [], diagnostics = [];
+
 const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
 const duration = TraceView.duration;
+const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
 const icon = () => document.createElementNS("http://www.w3.org/2000/svg", "svg");
 const nearBottom = () => true, toBottom = () => {}, syncLatest = () => {};
 const unreadRow = () => false;
@@ -56,16 +80,19 @@ const feed = (p, text) => { p.raw += text; p.node.dataset.raw = p.raw; p.draw(p.
 const closePaced = p => { p.node.dataset.raw = p.raw; p.end(); };
 const retryState = ev => { view.retry = ev; };
 const setState = state => { view.state = state; };
-const removeWaiting = () => {}, setChanges = () => {}, syncOutbox = () => {}, announce = () => {}, ended = () => {};
+const removeWaiting = () => {}, setChanges = () => {}, syncOutbox = () => {}, announce = text => announcements.push(text), ended = () => {}, recordDiag = (...args) => diagnostics.push(args);
 const settle = f => f(), userNode = ev => el("div", "you", ev.text), clipTitle = text => text;
 const backlog = { at: -1 };
 const setWorking = () => {}, findAgain = () => {}, welcome = () => el("div", "welcome");
 function reset() {
+  lifecycle.invalidate(); lifecycle.disconnect();
+  apiHandler = null; announcements.length = diagnostics.length = EventSource.instances.length = 0;
   document.querySelectorAll(".pop").forEach(p => { p._cleanup?.(); p.remove(); });
   log.replaceChildren();
   globalThis.traceDisclosure?.reset();
   view = { replaying: false, replayRoot: null, group: null, text: null, tool: null,
     traceThoughtOpen: false, traceWhitespace: "", callNodes: new Set(), paced: new Set(),
+    plan: null, planTouched: false, planRevision: 0, planBoot: null, planHealAt: 0,
     lastSeq: null, userMessages: new Set(), sent: [], waiting: [], state: null, retry: null, clock: 0 };
 }
 function check(value, message) { if (!value) throw new Error(message); }
@@ -1165,6 +1192,219 @@ test('density mode resets when changing session history', async () => {
   check(next.open && next2.open, 'old session mode does not affect new cards');
 });
 
+test('plan card renders complete snapshots before traces and derives accessible progress', async () => {
+  view.session = 'session-a';
+  const id = 'plan-0123456789abcdef0123456789abcdef';
+  const plan = {plan_id:id, turn_id:'boot-t1', revision:1, updated_at_ms:10,
+    steps:[{id:'done',title:'<unsafe>',status:'completed'},{id:'work',title:'Working',status:'in_progress'},
+      {id:'later',title:'Later',status:'pending'}], counts:{pending:99,in_progress:99,completed:99,total:99}};
+  showEvent({type:'plan_updated',session:'session-a',boot:'boot',plan_touched:true,plan_revision:1,plan});
+  const card = log.querySelector('#plan-card');
+  check(card && log.firstElementChild === card, 'plan card is first');
+  eq(card.querySelectorAll('.plan-step').length, 3, 'all plan steps');
+  eq(card.querySelector('.plan-step-title').textContent, '<unsafe>', 'title is text');
+  eq(card.querySelectorAll('.plan-card-count')[0].textContent, '1/3', 'derived count');
+  eq(card.querySelector('.plan-progress').getAttribute('aria-valuenow'), '1', 'accessible completed count');
+  eq(card.querySelector('.plan-progress-fill').style.width, '33%', 'floored progress');
+  start('echo trace'); end();
+  check(log.firstElementChild === card, 'traces do not displace plan card');
+});
+
+test('plan revision ordering, clear, duplicate and malformed snapshots are safe', () => {
+  view.session = 'session-a';
+  const id = 'plan-0123456789abcdef0123456789abcdef';
+  const plan = revision => ({plan_id:id,turn_id:null,revision,updated_at_ms:1,steps:[{id:'a',title:'A',status:'pending'}]});
+  showEvent({type:'plan_updated',session:'session-a',boot:'b',plan_touched:true,plan_revision:4,plan:plan(4)});
+  showEvent({type:'plan_updated',session:'session-a',boot:'b',plan_touched:true,plan_revision:3,plan:plan(3)});
+  eq(view.planRevision, 4, 'stale revision ignored');
+  showEvent({type:'plan_updated',session:'session-a',boot:'b',plan_touched:true,plan_revision:4,plan:plan(4)});
+  eq(log.querySelectorAll('#plan-card').length, 1, 'duplicate does not duplicate card');
+  showEvent({type:'plan_updated',session:'session-a',boot:'b',plan_touched:true,plan_revision:5,plan:null});
+  check(log.querySelector('#plan-card').classList.contains('plan-empty'), 'clear is empty state');
+  showEvent({type:'plan_updated',session:'other',boot:'b',plan_touched:true,plan_revision:6,plan:plan(6)});
+  eq(view.planRevision, 5, 'other session ignored');
+  showEvent({type:'plan_updated',session:'session-a',boot:'new-boot',plan_touched:true,plan_revision:6,plan:plan(6)});
+  eq(view.planRevision, 5, 'boot change ignored by current stream');
+  showEvent({type:'plan_updated',session:'session-a',boot:'b',plan_touched:true,plan_revision:6,plan:plan(6)});
+  eq(view.planRevision, 6, 'same boot accepts newer revision');
+  showEvent({type:'plan_updated',session:'session-a',boot:'b',plan_touched:true,plan_revision:7,plan:{steps:[{id:'a',title:'A',status:'bad'}]}});
+  eq(view.planRevision, 6, 'malformed snapshot ignored');
+});
+
+test('plan chrome translates while step titles remain model text', async () => {
+  view.session = 'session-a';
+  const id = 'plan-0123456789abcdef0123456789abcdef';
+  showEvent({type:'plan_updated',session:'session-a',boot:'b',plan_touched:true,plan_revision:1,
+    plan:{plan_id:id,turn_id:null,revision:1,updated_at_ms:1,steps:[{id:'a',title:'Completed',status:'completed'}]}});
+  freehandLanguage('zh'); await translationSettled();
+  const card = log.querySelector('#plan-card');
+  eq(card.querySelector('h2').textContent, '计划', 'plan heading translated');
+  eq(card.querySelector('.plan-step-status').textContent, '已完成', 'status translated');
+  eq(card.querySelector('.plan-step-title').textContent, 'Completed', 'step title not translated');
+  eq(card.querySelector('.plan-progress-label').textContent, '已完成 1/1', 'progress text translated');
+  eq(card.querySelector('.plan-card-count').getAttribute('aria-label'), '已完成 1/1 个步骤', 'count accessible text translated');
+  eq(card.querySelector('.plan-progress').getAttribute('aria-valuetext'), '已完成 1/1 个步骤', 'progress accessible text translated');
+  freehandLanguage('en'); await translationSettled();
+  eq(card.querySelector('.plan-progress-label').textContent, '1/1 completed', 'progress restored');
+  eq(card.querySelector('.plan-progress').getAttribute('aria-valuetext'), '1 of 1 steps completed', 'accessible progress restored');
+});
+
+
+function planFixture(revision = 1, title = 'Current plan', boot = 'boot') {
+  return { boot, plan_touched: true, plan_revision: revision,
+    plan: { plan_id:'plan-0123456789abcdef0123456789abcdef',turn_id:'boot-t1',revision,updated_at_ms:revision,
+      steps:[{id:'a',title,status:'in_progress'},{id:'b',title:'Second',status:'in_progress'},{id:'c',title:'Done',status:'completed'}] } };
+}
+function openingFixture(revision = 1, title, boot = 'boot') {
+  return { ...planFixture(revision, title, boot), history:[], state:{cwd:'project'}, seq:1, asset_ticket:'fixture-ticket' };
+}
+async function flushFixture() { await new Promise(resolve => setTimeout(resolve, 0)); }
+
+test('opening, hello replay, replacement, old pages and clears keep one current card', () => {
+  view.session = 'session-a';
+  drawOpening(openingFixture(5));
+  const card = log.querySelector('#plan-card'), title = card.querySelector('.plan-step-title');
+  show({type:'hello', boot:'boot', state:{...planFixture(4),busy:false}});
+  eq(view.planRevision, 5, 'hello cannot roll back');
+  show({type:'hello', boot:'boot', state:{plan_touched:false,plan_revision:0,plan:null}});
+  eq(view.planRevision, 5, 'untouched hello cannot roll back');
+  show({type:'plan_updated',session:'session-a',...planFixture(5)});
+  eq(card.querySelector('.plan-step-title'), title, 'duplicate retains node identity');
+  eq(announcements.length, 0, 'opening and duplicate replay do not announce');
+  drawOpening({...openingFixture(4), history:[{type:'plan',plan_revision:99,plan:null}]});
+  eq(view.planRevision, 5, 'replacement opening cannot roll back');
+  eq(log.firstElementChild, card, 'replacement keeps card first');
+  const fragment = olderFragment([{type:'plan',...planFixture(1,'Old')},{type:'plan_updated',...planFixture(99,'Must not replay')}]);
+  log.append(fragment);
+  eq(view.planRevision, 5, 'old pages cannot overwrite current plan');
+  eq(card.querySelector('.plan-step-title'), title, 'pagination keeps current nodes');
+  count(log, '#plan-card', 1);
+  show({type:'plan_updated',session:'session-a',...planFixture(6)});
+  show({type:'plan_updated',session:'session-a',...planFixture(7),plan:null});
+  eq(announcements.join('|'), 'Plan updated|Plan cleared', 'one announcement per accepted update');
+  check(card.classList.contains('plan-empty'), 'explicit clear stays visible');
+  count(card, '[role="progressbar"]', 0); count(card, '.plan-card-count', 0);
+});
+
+test('plan-only events never close edits, advance trace clocks or invent chat progress', () => {
+  view.session = 'session-a';
+  start('echo active');
+  const tool = view.tool, group = view.group;
+  const editing = document.createElement('div'); log.append(editing); view.editing = editing; view.clock = 123;
+  show({type:'plan_updated',session:'other',...planFixture(1)});
+  eq(view.editing, editing, 'wrong session cannot close edit');
+  show({type:'plan_updated',session:'session-a',...planFixture(1)});
+  eq(view.clock, 123, 'plan event does not advance trace clock');
+  eq(view.editing, editing, 'plan event cannot close edit');
+  eq(view.tool, tool, 'active tool retained'); eq(view.group, group, 'group retained');
+  showEvent({type:'plan',...planFixture(99)});
+  eq(view.editing, editing, 'history plan event is independent');
+  view.editing = null;
+  end({ok:false,status:'failed'});
+  eq(view.planRevision, 1, 'tool failure cannot mark or clear plan');
+  eq(view.plan.counts.in_progress, 2, 'multiple in progress retained');
+  show({type:'retry',attempt:1});
+  eq(view.planRevision, 1, 'rollback does not reset plan');
+});
+
+test('malformed snapshots heal once without replacing first revision or disturbing traces', async () => {
+  view.session = 'session-a'; drawOpening(openingFixture(2));
+  let resolve, requests = 0;
+  apiHandler = () => { requests++; return new Promise(r => { resolve = r; }); };
+  const card = log.querySelector('#plan-card'), title = card.querySelector('.plan-step-title');
+  show({type:'plan_updated',session:'session-a',...planFixture(2,'Conflicting')});
+  show({type:'plan_updated',session:'session-a',...planFixture(3),plan:{steps:[]}});
+  eq(requests, 1, 'recovery request throttled');
+  eq(card.querySelector('.plan-step-title'), title, 'malformed update leaves DOM intact');
+  eq(view.planRevision, 2, 'conflict keeps first payload');
+  resolve(openingFixture(4,'Healed')); await flushFixture();
+  eq(view.planRevision, 4, 'new authoritative snapshot accepted');
+  eq(log.firstElementChild, card, 'healing keeps card identity');
+  eq(card.querySelector('.plan-step-title').textContent, 'Healed', 'healed text');
+});
+
+test('real session lifecycle drops late streams and recovery, restores new boot snapshots', async () => {
+  let deferred;
+  apiHandler = url => {
+    if (url.includes('session-b')) return Promise.resolve(openingFixture(1,'B','boot-b'));
+    return Promise.resolve(openingFixture(8,'A','boot-a'));
+  };
+  let openError;
+  const first = openSession('session-a').catch(error => { openError = error; }); await flushFixture();
+  if (openError) throw openError;
+  const streamA = EventSource.instances.at(-1);
+  check(streamA, 'A stream created');
+  streamA.emit({type:'hello',boot:'boot-a',resumed:true,state:{...planFixture(8,'A','boot-a')}});
+  await first;
+  eq(view.planRevision, 8, 'A opening restored');
+  apiHandler = () => new Promise(resolve => { deferred = resolve; });
+  requestPlanSnapshot();
+  apiHandler = () => Promise.resolve(openingFixture(1,'B','boot-b'));
+  const second = openSession('session-b'); await flushFixture();
+  const streamB = EventSource.instances.at(-1);
+  streamB.emit({type:'hello',boot:'boot-b',resumed:true,state:{...planFixture(1,'B','boot-b')}});
+  await second;
+  const card = log.querySelector('#plan-card');
+  streamA.emit({type:'plan_updated',session:'session-a',...planFixture(99,'Late A','boot-a')});
+  deferred(openingFixture(99,'Late recovery','boot-a')); await flushFixture();
+  eq(view.planRevision, 1, 'late old stream and recovery ignored');
+  eq(card.querySelector('.plan-step-title').textContent, 'B', 'B isolated');
+  streamB.emit({type:'hello',boot:'boot-b',snapshot:openingFixture(2,'B resumed','boot-b'),state:{cwd:'project',...planFixture(2,'B resumed','boot-b')}});
+  eq(view.planRevision, 2, 'expired cursor replacement accepted');
+  apiHandler = () => Promise.resolve(openingFixture(1,'Restarted','new-boot'));
+  streamB.emit({type:'plan_updated',session:'session-b',...planFixture(10,'Wrong boot','new-boot')});
+  await flushFixture();
+  const restarted = EventSource.instances.at(-1);
+  check(restarted !== streamB, 'new boot reopens session');
+  restarted.emit({type:'hello',boot:'new-boot',resumed:true,state:{cwd:'project',...planFixture(1,'Restarted','new-boot')}});
+  await flushFixture();
+  eq(view.planRevision, 1, 'new boot opening establishes authoritative revision');
+  eq(log.querySelector('.plan-step-title').textContent, 'Restarted', 'restart snapshot restored');
+  stopListening();
+  eq(view.planRevision, 0, 'stopping clears local revision'); count(log, '#plan-card', 0);
+  drawOpening({history:[],state:{}});
+  count(log, '#plan-card', 0); check(!log.textContent.includes('0/0'), 'old session never invents progress');
+});
+
+for (const width of [320,375,480,760,1280]) {
+  test('plan and expanded trace fit '+width+'px in both languages and themes', async () => {
+    parent.document.querySelector('iframe').style.width = width+'px';
+    try {
+      view.session = 'session-a';
+      const snapshot = planFixture(1);
+      snapshot.plan.steps = Array.from({length:50}, (_,i) => ({id:'s'+i,title: i === 0 ? '<img src=x onerror=alert(1)>' : 'X'.repeat(200),status:i%3===0?'completed':i%3===1?'in_progress':'pending'}));
+      applyPlanSnapshot(snapshot, {boot:'boot'});
+      show({type:'reasoning',delta:'Layout thinking'}); start('LONG_COMMAND_'.repeat(80)); end({output:'LONG_OUTPUT_'.repeat(80)});
+      log.querySelectorAll('details').forEach(n => { n.open = true; });
+      for (const language of ['en','zh']) for (const theme of ['light','dark']) {
+        freehandLanguage(language); applyTheme(theme); await translationSettled();
+        eq(innerWidth, width, 'actual iframe viewport');
+        const card = log.querySelector('#plan-card'), frame = document.documentElement.getBoundingClientRect();
+        eq(log.firstElementChild, card, 'plan leads traces');
+        eq(card.querySelectorAll('.plan-step').length, 50, '50 steps');
+        count(card, 'img', 0); count(card, 'script', 0);
+        check(document.documentElement.scrollWidth <= width+1, 'document overflow at '+width);
+        check(log.scrollWidth <= log.clientWidth+1, 'log overflow at '+width);
+        check(card.getBoundingClientRect().width <= 761, '760px reading width cap');
+        for (const node of card.querySelectorAll('.plan-step,.plan-step-title,.plan-step-status,.plan-progress,.plan-progress-label')) {
+          const box = node.getBoundingClientRect();
+          check(box.left >= frame.left-1 && box.right <= frame.right+1, node.className+' overflow at '+width);
+          check(node.scrollWidth <= node.clientWidth+1, node.className+' clipped at '+width);
+        }
+        const progress = card.querySelector('[role="progressbar"]');
+        eq(progress.getAttribute('aria-valuemax'),'50','accessible total');
+        eq(progress.getAttribute('aria-valuenow'),'17','accessible completed count');
+        check(card.querySelector('h2').id === card.getAttribute('aria-labelledby'), 'heading labels region');
+        if (matchMedia('(prefers-reduced-motion: reduce)').matches)
+          eq(getComputedStyle(card.querySelector('.plan-progress-fill')).transitionDuration,'0s','reduced motion disables progress transition');
+      }
+      const before = log.scrollTop = 200;
+      show({type:'plan_updated',session:'session-a',...snapshot,plan_revision:2,plan:{...snapshot.plan,revision:2,steps:snapshot.plan.steps.map(step => ({...step,status:'completed'}))}});
+      eq(log.scrollTop,before,'plan update does not force scrolling');
+    } finally { parent.document.querySelector('iframe').style.width = '320px'; await translationSettled(); }
+  });
+}
+
 test('density actions are in the top-right session menu, not the main page', async () => {
   const actual = new DOMParser().parseFromString(actualIndex, 'text/html');
   const pageButtons = [...actual.querySelectorAll('main button')];
@@ -1289,7 +1529,7 @@ async function main() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "freehand-trace-browser-"));
   try {
     const fixture = path.join(dir, "trace.html");
-    const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css.replace(/<\/style/gi, "<\\/style")}</style></head><body><header id="head"><button id="menu"></button><div class="head-context"><span id="crumb"></span><div class="title-capsule"><h1 id="title" tabindex="0">Conversation</h1><span id="session-elapsed" hidden></span></div></div><div class="head-tools"><button id="more"></button></div></header><main>${densityMarkup}<div id="log"></div></main><input id="findtext"><span id="findcount"></span><pre id="results">NOT_RUN</pre><script>${(traceView + "\n" + traceDisclosure + "\n" + harness + "\n" + indexFixture + "\n" + app + "\n" + moreHandler + "\n" + i18n + "\n" + tests).replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
+    const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css.replace(/<\/style/gi, "<\\/style")}</style></head><body><header id="head"><button id="menu"></button><div class="head-context"><span id="crumb"></span><div class="title-capsule"><h1 id="title" tabindex="0">Conversation</h1><span id="session-elapsed" hidden></span></div></div><div class="head-tools"><button id="more"></button></div></header><main>${densityMarkup}<div id="log"></div></main><input id="input"><input id="findtext"><span id="findcount"></span><pre id="results">NOT_RUN</pre><script>${(sessionLifecycle + "\n" + traceView + "\n" + traceDisclosure + "\n" + harness + "\n" + indexFixture + "\n" + app + "\n" + moreHandler + "\n" + i18n + "\n" + tests).replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
     // Chrome has a minimum outer window width, so use a real 320px iframe viewport.
     const escaped = html.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
     fs.writeFileSync(fixture, `<!doctype html><html><body><pre id="results">NOT_RUN</pre><iframe style="border:0;width:320px;height:800px" srcdoc="${escaped}"></iframe></body></html>`);
@@ -1317,7 +1557,8 @@ async function main() {
       console.log(result.error);
     }
     const failures = report.results.filter(r => !r.ok).length + reducedReport.results.filter(r => !r.ok).length;
-    console.log(`\n${report.results.length + reducedReport.results.length - failures}/${report.results.length + reducedReport.results.length} passed (Chromium viewport ${report.viewport}px; normal and reduced motion)`);
+    console.log(`Modes: normal ${report.results.filter(r => r.ok).length}/${report.results.length}; reduced ${reducedReport.results.filter(r => r.ok).length}/${reducedReport.results.length}`);
+    console.log(`\n${report.results.length + reducedReport.results.length - failures}/${report.results.length + reducedReport.results.length} passed (base viewport ${report.viewport}px; plan widths 320/375/480/760/1280px; normal and reduced motion)`);
     if (failures) process.exitCode = 1;
   } finally { fs.rmSync(dir, {recursive: true, force: true}); }
 }
