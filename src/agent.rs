@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -503,7 +504,361 @@ pub fn tool_specs_for(user: &str, subagents: bool, interactive: bool) -> Vec<Val
             "additionalProperties": false
         }
     }));
+    specs.push(json!({
+        "type":"function", "name":"plan", "description":PLAN_DESCRIPTION,
+        "parameters":{
+            "type":"object", "properties": {"steps": {
+                "type":"array", "description":"The complete ordered replacement for the current plan. Use [] to clear the plan.", "maxItems":50,
+                "items": {"type":"object", "properties": {
+                    "id":{"type":"string", "minLength":1, "maxLength":64, "pattern":"^[A-Za-z0-9][A-Za-z0-9._-]*$", "description":"A stable unique identifier for this step within the plan."},
+                    "title":{"type":"string", "minLength":1, "maxLength":200, "description":"A concise user-facing title for this step."},
+                    "status":{"type":"string", "enum":["pending","in_progress","completed"]}
+                }, "required":["id","title","status"], "additionalProperties":false}
+            }}, "required":["steps"], "additionalProperties":false
+        }
+    }));
     specs
+}
+
+// A plan is a complete, ordered session snapshot, not a tool trace.
+const PLAN_DESCRIPTION: &str = "Maintain the current structured plan for this session. The `steps` array is the complete replacement for the current plan: include every step that should remain, and send an empty array to clear the plan. Use stable step IDs and update step statuses as work progresses. A step status must be `pending`, `in_progress`, or `completed`; multiple steps may be `in_progress`. This is a user-facing progress plan, not a log of completed tool calls or a list of `spawn_subagent` tasks. Do not call this tool for a simple task when a plan would not help.";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PlanStepStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanStep {
+    id: String,
+    title: String,
+    status: PlanStepStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Plan {
+    plan_id: String,
+    turn_id: Option<String>,
+    revision: u64,
+    steps: Vec<PlanStep>,
+    updated_at_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+struct PlanCounts {
+    pending: usize,
+    in_progress: usize,
+    completed: usize,
+    total: usize,
+}
+
+impl PlanCounts {
+    fn from_steps(steps: &[PlanStep]) -> Self {
+        let mut counts = Self {
+            total: steps.len(),
+            ..Self::default()
+        };
+        for step in steps {
+            match step.status {
+                PlanStepStatus::Pending => counts.pending += 1,
+                PlanStepStatus::InProgress => counts.in_progress += 1,
+                PlanStepStatus::Completed => counts.completed += 1,
+            }
+        }
+        counts
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PlanState {
+    current: Option<Plan>,
+    revision: u64,
+    touched: bool,
+}
+
+#[derive(Debug)]
+struct PlanError {
+    code: &'static str,
+    message: String,
+    path: Option<String>,
+}
+impl PlanError {
+    fn new(code: &'static str, message: impl Into<String>, path: Option<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            path,
+        }
+    }
+    fn result(&self, revision: u64) -> String {
+        let mut error = json!({"code": self.code, "message": self.message});
+        if let Some(path) = &self.path {
+            error["path"] = json!(path);
+        }
+        json!({"ok": false, "error": error, "current_revision": revision}).to_string()
+    }
+}
+
+fn validate_plan(args: &Value) -> Result<Vec<PlanStep>, PlanError> {
+    let invalid =
+        |message: &str, path: Option<String>| PlanError::new("invalid_arguments", message, path);
+    let object = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object", None))?;
+    if object.len() != 1 || !object.contains_key("steps") {
+        return Err(invalid("arguments must contain only steps", None));
+    }
+    let values = object["steps"]
+        .as_array()
+        .ok_or_else(|| invalid("steps must be an array", Some("steps".into())))?;
+    if values.len() > 50 {
+        return Err(PlanError::new(
+            "too_many_steps",
+            "steps must contain at most 50 items",
+            Some("steps".into()),
+        ));
+    }
+    let mut ids = HashSet::new();
+    let mut steps = Vec::with_capacity(values.len());
+    for (i, value) in values.iter().enumerate() {
+        let path = format!("steps[{i}]");
+        let bad = |message: &str, field: &str| {
+            PlanError::new("invalid_step", message, Some(format!("{path}.{field}")))
+        };
+        let step = value.as_object().ok_or_else(|| {
+            PlanError::new("invalid_step", "step must be an object", Some(path.clone()))
+        })?;
+        if step.len() != 3
+            || !["id", "title", "status"]
+                .iter()
+                .all(|k| step.contains_key(*k))
+        {
+            return Err(PlanError::new(
+                "invalid_step",
+                "step must contain only id, title and status",
+                Some(path),
+            ));
+        }
+        let id = step["id"]
+            .as_str()
+            .ok_or_else(|| bad("id must be a string", "id"))?;
+        let bytes = id.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > 64
+            || !bytes[0].is_ascii_alphanumeric()
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(bad("id has an invalid format or length", "id"));
+        }
+        if !ids.insert(id) {
+            return Err(PlanError::new(
+                "duplicate_step_id",
+                format!("steps contains duplicate id {id:?}"),
+                Some(format!("{path}.id")),
+            ));
+        }
+        let raw_title = step["title"]
+            .as_str()
+            .ok_or_else(|| bad("title must be a string", "title"))?;
+        let title = raw_title.trim();
+        if title.is_empty() || raw_title.chars().count() > 200 {
+            return Err(bad(
+                "title must contain 1 to 200 characters after trimming",
+                "title",
+            ));
+        }
+        let status = match step["status"].as_str() {
+            Some("pending") => PlanStepStatus::Pending,
+            Some("in_progress") => PlanStepStatus::InProgress,
+            Some("completed") => PlanStepStatus::Completed,
+            _ => {
+                return Err(PlanError::new(
+                    "invalid_status",
+                    "status must be pending, in_progress, or completed",
+                    Some(format!("{path}.status")),
+                ))
+            }
+        };
+        steps.push(PlanStep {
+            id: id.into(),
+            title: title.into(),
+            status,
+        });
+    }
+    Ok(steps)
+}
+
+// Fold complete, visible JSONL snapshots using the same absolute user-turn
+// boundary as export::timeline_events. A rewind past the visible end is a no-op.
+fn scan_plan(path: &Path) -> std::io::Result<PlanState> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PlanState::default())
+        }
+        Err(error) => return Err(error),
+    };
+    let mut visible = Vec::<Value>::new();
+    for line in raw.split_inclusive(|b| *b == b'\n') {
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        let Ok(event) = serde_json::from_slice::<Value>(line) else {
+            eprintln!("Ignoring malformed journal line while recovering plan");
+            continue;
+        };
+        if event.get("kind").and_then(Value::as_str) == Some("rewind") {
+            let starts: Vec<_> = visible
+                .iter()
+                .enumerate()
+                .filter_map(|(i, value)| {
+                    (value.get("kind").and_then(Value::as_str) == Some("user")
+                        && !truthy(value.get("queued"))
+                        && !truthy(value.get("context_only")))
+                    .then_some(i)
+                })
+                .collect();
+            let n = py_int(event.get("users"), 0).max(0) as usize;
+            if let Some(cut) = starts.get(n) {
+                visible.truncate(*cut);
+            }
+        } else {
+            visible.push(event);
+        }
+    }
+    let mut state = PlanState::default();
+    for event in visible {
+        if event.get("kind").and_then(Value::as_str) != Some("plan_updated") {
+            continue;
+        }
+        let Some(entry) = event.as_object().and_then(plan_journal_entry) else {
+            eprintln!("Ignoring invalid plan journal snapshot");
+            continue;
+        };
+        let revision = entry["plan_revision"].as_u64().unwrap_or(0);
+        let current = if entry["plan"].is_null() {
+            None
+        } else {
+            Some(
+                serde_json::from_value::<Plan>(entry["plan"].clone())
+                    .map_err(std::io::Error::other)?,
+            )
+        };
+        if revision <= state.revision {
+            if revision == state.revision && current != state.current {
+                eprintln!("Conflicting plan revision {revision}; keeping first accepted snapshot");
+            }
+            continue;
+        }
+        if revision != state.revision + 1 {
+            eprintln!("Plan revision gap: {} to {revision}", state.revision);
+        }
+        state = PlanState {
+            current,
+            revision,
+            touched: true,
+        };
+    }
+    Ok(state)
+}
+
+/// The authoritative journal projection shared by tool recovery and control.
+pub(crate) fn plan_projection(path: &Path) -> std::io::Result<Map<String, Value>> {
+    let state = scan_plan(path)?;
+    if !state.touched {
+        return Ok(Map::new());
+    }
+    let plan = state.current.as_ref().map(|plan| {
+        let mut value = serde_json::to_value(plan).unwrap_or(Value::Null);
+        value["counts"] = json!(PlanCounts::from_steps(&plan.steps));
+        value
+    });
+    Ok(obj(
+        json!({"plan":plan,"plan_revision":state.revision,"plan_touched":true}),
+    ))
+}
+
+pub(crate) fn plan_journal_entry(ev: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let revision = ev.get("plan_revision")?.as_u64()?;
+    if revision == 0 || revision > i64::MAX as u64 {
+        return None;
+    }
+    let steps = ev.get("steps")?.as_array()?;
+    if steps.len() > 50 {
+        return None;
+    }
+    let updated = ev.get("updated_at_ms")?.as_i64()?;
+    let turn = match ev.get("turn_id") {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::String(s)) if s.is_empty() => Value::Null,
+        Some(Value::String(s)) => Value::String(s.clone()),
+        _ => return None,
+    };
+    let mut ids = std::collections::HashSet::new();
+    let (mut pending, mut in_progress, mut completed) = (0, 0, 0);
+    for step in steps {
+        let step = step.as_object()?;
+        if step.len() != 3 {
+            return None;
+        }
+        let id = step.get("id")?.as_str()?;
+        let title = step.get("title")?.as_str()?;
+        if id.is_empty()
+            || id.len() > 64
+            || !id.as_bytes()[0].is_ascii_alphanumeric()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            || !ids.insert(id)
+            || title.is_empty()
+            || title.trim() != title
+            || title.chars().count() > 200
+        {
+            return None;
+        }
+        match step.get("status")?.as_str()? {
+            "pending" => pending += 1,
+            "in_progress" => in_progress += 1,
+            "completed" => completed += 1,
+            _ => return None,
+        }
+    }
+    let plan_id = ev.get("plan_id")?;
+    if steps.is_empty() {
+        if !plan_id.is_null() {
+            return None;
+        }
+    } else {
+        let id = plan_id.as_str()?;
+        if id.len() != 37
+            || !id.starts_with("plan-")
+            || !id[5..]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+    }
+    let counts = serde_json::json!({"pending":pending,"in_progress":in_progress,"completed":completed,"total":steps.len()});
+    let plan = if steps.is_empty() {
+        Value::Null
+    } else {
+        serde_json::json!({"plan_id":plan_id,"turn_id":turn,"revision":revision,"updated_at_ms":updated,"steps":steps,"counts":counts})
+    };
+    Some(serde_json::json!({"kind":"plan", "plan_id":plan_id, "plan_revision":revision,"turn_id":turn,"updated_at_ms":updated,"plan":plan,"counts":counts}).as_object()?.clone())
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum PlanWriteFailure {
+    Partial,
+    Sync,
 }
 
 // ---- Python-value helpers --------------------------------------------------------------------------------------- //
@@ -1197,6 +1552,9 @@ fn normalize_tool_arguments(name: Option<&str>, args: &mut Value) {
 
 pub fn invalid_arguments(name: Option<&str>, args: &Value) -> Option<String> {
     let name = name.unwrap_or("None");
+    if name == "plan" {
+        return validate_plan(args).err().map(|error| error.result(0));
+    }
     let Some(args) = args.as_object() else {
         return Some(format!(
             "{name}: arguments must be a JSON object; nothing was run"
@@ -2147,6 +2505,9 @@ pub struct Shared {
     /// The active tool boundary. It is shared so tool implementations can retain
     /// the same trace identity in their compatibility journal record.
     tool_trace: Mutex<Option<ToolTrace>>,
+    plan: Mutex<PlanState>,
+    #[cfg(test)]
+    plan_write_failure: Mutex<Option<PlanWriteFailure>>,
 }
 
 impl Shared {
@@ -2170,6 +2531,9 @@ impl Shared {
             eseq: Arc::new(AtomicI64::new(0)),
             current_turn: AtomicI64::new(0),
             tool_trace: Mutex::new(None),
+            plan: Mutex::new(PlanState::default()),
+            #[cfg(test)]
+            plan_write_failure: Mutex::new(None),
         }
     }
 
@@ -3816,6 +4180,10 @@ impl Agent {
         for d in [&agent.log_dir, &agent.state_dir, &agent.out_dir] {
             let _ = std::fs::create_dir_all(d);
         }
+        // Recover before the first tool call, including validation failures.
+        if let Ok(state) = scan_plan(&agent.log_dir.join("journal.jsonl")) {
+            *agent.shared.plan.lock().unwrap() = state;
+        }
         let mut trace = Trace::new(&trace_dir(&agent.h));
         trace.set_envelope(
             agent.shared.boot.clone(),
@@ -3908,6 +4276,13 @@ impl Agent {
     }
 
     fn try_journal(&self, kind: &str, fields: Map<String, Value>) -> bool {
+        // Plan commits and ordinary journal records must not race on the same
+        // append file: a plan write may need to validate the trailing newline
+        // and recover its authoritative fold after sync failure.
+        let path = self.log_dir.join("journal.jsonl");
+        let Ok(_journal_lock) = JournalLock::acquire(&path) else {
+            return false;
+        };
         let mut rec = Map::new();
         rec.insert("ts".into(), json!((now() * 1000.0).round() / 1000.0));
         rec.insert("turn".into(), json!(self.meta_i64("turn")));
@@ -3917,9 +4292,181 @@ impl Agent {
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.log_dir.join("journal.jsonl"))
+            .open(path)
             .and_then(|mut f| writeln!(f, "{}", json_dumps_py(&Value::Object(rec), false)))
             .is_ok()
+    }
+
+    // Publish a complete authoritative snapshot for controller projection.
+    fn observe_plan(&self, state: &PlanState) {
+        self.observe(
+            "plan_updated",
+            json!({"plan_revision": state.revision,
+            "plan_touched": state.touched, "plan": state.current.as_ref().map(|plan| {
+                let mut value = serde_json::to_value(plan).unwrap_or(Value::Null);
+                value["counts"] = json!(PlanCounts::from_steps(&plan.steps));
+                value
+            })}),
+        );
+    }
+
+    fn plan_error(&self, error: PlanError) -> String {
+        let state = self.shared.plan.lock().unwrap();
+        error.result(state.revision)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plan_commit_for_test(&self, args: &Value, fail_sync: bool) -> Value {
+        if fail_sync {
+            *self.shared.plan_write_failure.lock().unwrap() = Some(PlanWriteFailure::Sync);
+        }
+        serde_json::from_str(&self.tool_plan(args)).unwrap()
+    }
+
+    fn tool_plan(&self, args: &Value) -> String {
+        let steps = match validate_plan(args) {
+            Ok(steps) => steps,
+            Err(error) => return self.plan_error(error),
+        };
+        let path = self.log_dir.join("journal.jsonl");
+        let _journal_lock = match JournalLock::acquire(&path) {
+            Ok(lock) => lock,
+            Err(_) => {
+                let state = self.shared.plan.lock().unwrap();
+                return PlanError::new(
+                    "journal_write_failed",
+                    "The plan was not changed because it could not be persisted.",
+                    None,
+                )
+                .result(state.revision);
+            }
+        };
+        let mut state = self.shared.plan.lock().unwrap();
+        let scanned = match scan_plan(&path) {
+            Ok(state) => state,
+            Err(_) => {
+                return PlanError::new(
+                    "journal_write_failed",
+                    "The plan could not be persisted; its outcome is unknown.",
+                    None,
+                )
+                .result(state.revision)
+            }
+        };
+        if *state != scanned {
+            *state = scanned;
+            self.observe_plan(&state);
+        }
+        if state.revision >= i64::MAX as u64 {
+            return PlanError::new(
+                "revision_exhausted",
+                "The plan revision is exhausted.",
+                None,
+            )
+            .result(state.revision);
+        }
+        let revision = state.revision + 1;
+        let turn_id = self.ui_turn.as_ref().map(|turn| turn.id.clone());
+        let updated_at_ms = now_ms();
+        let plan_id = if steps.is_empty() {
+            None
+        } else if let Some(plan) = &state.current {
+            Some(plan.plan_id.clone())
+        } else {
+            use ring::rand::SecureRandom;
+            let mut bytes = [0u8; 16];
+            if ring::rand::SystemRandom::new().fill(&mut bytes).is_err() {
+                return PlanError::new(
+                    "id_generation_failed",
+                    "Could not generate a plan ID.",
+                    None,
+                )
+                .result(state.revision);
+            }
+            Some(format!("plan-{}", crate::osutil::hex_lower(&bytes)))
+        };
+        let mut record = Map::new();
+        record.insert("ts".into(), json!((now() * 1000.0).round() / 1000.0));
+        record.insert("turn".into(), json!(self.meta_i64("turn")));
+        self.stamp_envelope(&mut record);
+        record.extend(obj(json!({"kind":"plan_updated", "plan_id":plan_id,
+            "plan_revision":revision, "turn_id":turn_id, "updated_at_ms":updated_at_ms, "steps":steps})));
+        let mut line = Value::Object(record).to_string().into_bytes();
+        line.push(b'\n');
+        #[cfg(test)]
+        let failure = self.shared.plan_write_failure.lock().unwrap().take();
+        let mut complete_line = false;
+        let result = (|| -> std::io::Result<()> {
+            use std::io::{Seek, SeekFrom};
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&path)?;
+            let original_len = file.metadata()?.len();
+            if original_len > 0 {
+                file.seek(SeekFrom::End(-1))?;
+                let mut last = [0];
+                file.read_exact(&mut last)?;
+                if last[0] != b'\n' {
+                    return Err(std::io::Error::other(
+                        "journal has an incomplete trailing record",
+                    ));
+                }
+            }
+            #[cfg(test)]
+            if matches!(failure, Some(PlanWriteFailure::Partial)) {
+                file.write_all(&line[..line.len() / 2])?;
+                file.set_len(original_len)?;
+                return Err(std::io::Error::other("injected partial write"));
+            }
+            if let Err(error) = file.write_all(&line) {
+                // Best effort removal of our incomplete suffix; never treat it as committed.
+                let _ = file.set_len(original_len);
+                return Err(error);
+            }
+            complete_line = true;
+            #[cfg(test)]
+            if matches!(failure, Some(PlanWriteFailure::Sync)) {
+                return Err(std::io::Error::other("injected sync failure"));
+            }
+            file.sync_data()
+        })();
+        if result.is_err() {
+            // A complete line followed by a failed sync has an unknown durability
+            // outcome. Fold what can actually be read, rather than reusing its revision.
+            let message = if complete_line {
+                if let Ok(scanned) = scan_plan(&path) {
+                    if *state != scanned {
+                        *state = scanned;
+                        self.observe_plan(&state);
+                    }
+                    "The plan update may have taken effect; sync failed. The current revision reflects the journal state read back."
+                } else {
+                    "The plan update may have taken effect; sync failed and the journal could not be reread. The current revision may be stale."
+                }
+            } else {
+                "The plan was not changed because it could not be persisted."
+            };
+            return PlanError::new("journal_write_failed", message, None).result(state.revision);
+        }
+        let counts = PlanCounts::from_steps(&steps);
+        state.current = plan_id.as_ref().map(|id| Plan {
+            plan_id: id.clone(),
+            turn_id: turn_id.clone(),
+            revision,
+            steps: steps.clone(),
+            updated_at_ms,
+        });
+        state.revision = revision;
+        state.touched = true;
+        self.observe_plan(&state);
+        if let Some(id) = plan_id {
+            json!({"ok":true,"plan_id":id,"turn_id":turn_id,"revision":revision,"steps":steps,"counts":counts}).to_string()
+        } else {
+            json!({"ok":true,"plan":null,"plan_id":null,"turn_id":turn_id,"revision":revision,"counts":counts}).to_string()
+        }
     }
 
     /// Append a judge decision to `<session>/log/judge.jsonl` (freehand addition).
@@ -13349,6 +13896,8 @@ impl Agent {
                         }
                     }
                     Some(Value::Object(_)) => (call["arguments"].clone(), None),
+                    Some(other) if name.as_deref() == Some("plan") => (other.clone(), None),
+                    None if name.as_deref() == Some("plan") => (Value::Null, None),
                     _ => (json!({}), None),
                 };
                 let mut alias_observation =
@@ -13359,7 +13908,20 @@ impl Agent {
                         .get("invalid")
                         .and_then(Value::as_str)
                         .map(str::to_string)
-                        .or_else(|| invalid_arguments(name.as_deref(), &args));
+                        .or_else(|| {
+                            if name.as_deref() == Some("plan") {
+                                None
+                            } else {
+                                invalid_arguments(name.as_deref(), &args)
+                            }
+                        });
+                }
+                if name.as_deref() == Some("plan") && result.is_some() {
+                    result = Some(self.plan_error(PlanError::new(
+                        "invalid_arguments",
+                        "arguments must be valid JSON",
+                        None,
+                    )));
                 }
                 if result.is_some() {
                     if let Some(observation) = alias_observation.as_mut() {
@@ -13390,6 +13952,20 @@ impl Agent {
                 let mut result_produced = false;
                 let result = match result {
                     Some(result) => result,
+                    None if name.as_deref() == Some("plan") => {
+                        let result = self.tool_plan(&args);
+                        result_produced = true;
+                        tool_state = if serde_json::from_str::<Value>(&result)
+                            .ok()
+                            .and_then(|v| v.get("ok").and_then(Value::as_bool))
+                            == Some(true)
+                        {
+                            ToolState::Success
+                        } else {
+                            ToolState::Failed
+                        };
+                        result
+                    }
                     None => {
                         if matches!(
                             name.as_deref(),
@@ -13967,6 +14543,42 @@ fn signal_of(status: &std::process::ExitStatus) -> i32 {
     }
 }
 
+/// Short-lived cross-process lock for all journal appends. The in-memory
+/// plan mutex only serializes one Agent; this lock closes the scan/append gap
+/// between independent Agents sharing a session directory.
+pub(crate) struct JournalLock {
+    #[allow(dead_code)]
+    file: std::fs::File,
+}
+
+impl JournalLock {
+    pub(crate) fn acquire(path: &Path) -> std::io::Result<Self> {
+        let name = path
+            .file_name()
+            .map(|name| format!("{}.plan.lock", name.to_string_lossy()))
+            .unwrap_or_else(|| "journal.plan.lock".to_string());
+        let lock_path = path.with_file_name(name);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)?;
+        if crate::osutil::can_lock() {
+            crate::osutil::lock_file(&file, true, true)?;
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for JournalLock {
+    fn drop(&mut self) {
+        if crate::osutil::can_lock() {
+            crate::osutil::unlock_file(&self.file);
+        }
+    }
+}
+
 /// Advisory lock per session directory (agent.py `_session_lock`).
 struct SessionLock {
     #[allow(dead_code)]
@@ -14118,6 +14730,470 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn plan_step(id: &str, title: &str, status: &str) -> Value {
+        json!({"id":id,"title":title,"status":status})
+    }
+
+    #[test]
+    fn plan_validation_is_strict_and_counts_are_derived() {
+        let step = plan_step("abc", " title ", "in_progress");
+        assert_eq!(validate_plan(&json!({"steps":[]})).unwrap(), vec![]);
+        let args = json!({"steps":[step.clone(),plan_step("ABC","two","in_progress"),plan_step("z","three","completed"),plan_step("w","four","pending")]});
+        let steps = validate_plan(&args).unwrap();
+        assert_eq!(steps[0].title, "title");
+        assert_eq!(
+            serde_json::to_value(PlanCounts::from_steps(&steps)).unwrap(),
+            json!({"pending":1,"in_progress":2,"completed":1,"total":4})
+        );
+        let fifty: Vec<_> = (0..50)
+            .map(|n| plan_step(&format!("id{n}"), &"界".repeat(200), "pending"))
+            .collect();
+        assert_eq!(validate_plan(&json!({"steps":fifty})).unwrap().len(), 50);
+        let fifty_one: Vec<_> = (0..51)
+            .map(|n| plan_step(&format!("id{n}"), "x", "pending"))
+            .collect();
+        let invalid = vec![
+            (json!(null), "invalid_arguments"),
+            (json!([]), "invalid_arguments"),
+            (json!({}), "invalid_arguments"),
+            (json!({"steps":null}), "invalid_arguments"),
+            (json!({"steps":[],"counts":{}}), "invalid_arguments"),
+            (json!({"steps":fifty_one}), "too_many_steps"),
+            (json!({"steps":[null]}), "invalid_step"),
+            (json!({"steps":[{"id":"x", "title":"x"}]}), "invalid_step"),
+            (
+                json!({"steps":[{"id":"x", "title":"x", "status":"pending", "other":0}]}),
+                "invalid_step",
+            ),
+            (
+                json!({"steps":[plan_step("", "x", "pending")]}),
+                "invalid_step",
+            ),
+            (
+                json!({"steps":[plan_step("_bad", "x", "pending")]}),
+                "invalid_step",
+            ),
+            (
+                json!({"steps":[plan_step("a!", "x", "pending")]}),
+                "invalid_step",
+            ),
+            (
+                json!({"steps":[plan_step("中", "x", "pending")]}),
+                "invalid_step",
+            ),
+            (
+                json!({"steps":[plan_step(&"a".repeat(65), "x", "pending")]}),
+                "invalid_step",
+            ),
+            (
+                json!({"steps":[plan_step("a", " ", "pending")]}),
+                "invalid_step",
+            ),
+            (
+                json!({"steps":[plan_step("a", &"界".repeat(201), "pending")]}),
+                "invalid_step",
+            ),
+            (
+                json!({"steps":[plan_step("a", "x", "done")]}),
+                "invalid_status",
+            ),
+            (json!({"steps":[step.clone(), step]}), "duplicate_step_id"),
+        ];
+        for (args, code) in invalid {
+            assert_eq!(validate_plan(&args).unwrap_err().code, code, "{args}");
+        }
+        assert!(
+            validate_plan(&json!({"steps":[plan_step(&"a".repeat(64),"x","completed")]})).is_ok()
+        );
+    }
+
+    #[test]
+    fn plan_contract_is_identical_for_modes_and_provider_conversions() {
+        let expected_description = "Maintain the current structured plan for this session. The `steps` array is the complete replacement for the current plan: include every step that should remain, and send an empty array to clear the plan. Use stable step IDs and update step statuses as work progresses. A step status must be `pending`, `in_progress`, or `completed`; multiple steps may be `in_progress`. This is a user-facing progress plan, not a log of completed tool calls or a list of `spawn_subagent` tasks. Do not call this tool for a simple task when a plan would not help.";
+        let schema = json!({"type":"object","properties":{"steps":{"type":"array","description":"The complete ordered replacement for the current plan. Use [] to clear the plan.","maxItems":50,"items":{"type":"object","properties":{"id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9._-]*$","description":"A stable unique identifier for this step within the plan."},"title":{"type":"string","minLength":1,"maxLength":200,"description":"A concise user-facing title for this step."},"status":{"type":"string","enum":["pending","in_progress","completed"]}},"required":["id","title","status"],"additionalProperties":false}}},"required":["steps"],"additionalProperties":false});
+        for interactive in [false, true] {
+            for subagents in [false, true] {
+                let specs = tool_specs_for("test", subagents, interactive);
+                let plan = specs.iter().find(|v| v["name"] == "plan").unwrap();
+                assert_eq!(plan["description"], expected_description);
+                assert_eq!(plan["parameters"], schema);
+                for converted in [Chat::tools(&specs), Copilot::tools(&specs)] {
+                    let tool = converted
+                        .iter()
+                        .find(|v| v["function"]["name"] == "plan")
+                        .unwrap();
+                    assert_eq!(tool["function"]["parameters"], schema);
+                    assert_eq!(tool["function"]["description"], expected_description);
+                }
+                let converted = Anthropic::tools(&specs);
+                let tool = converted.iter().find(|v| v["name"] == "plan").unwrap();
+                assert_eq!(tool["input_schema"], schema);
+                assert_eq!(tool["description"], expected_description);
+                let agent = Agent {
+                    tools: specs,
+                    ..Agent::default()
+                };
+                for body in [
+                    Responses::body(&agent, false),
+                    Copilot::request_body(&agent),
+                ] {
+                    let tool = body["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|v| v["name"] == "plan")
+                        .unwrap();
+                    assert_eq!(tool["parameters"], schema);
+                    assert_eq!(tool["description"], expected_description);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plan_commit_replaces_clears_recovers_and_rejects_atomically() {
+        let root = temp_dir("plan-commit");
+        let agent = agent_at(&root);
+        let observed = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = observed.clone();
+        agent.set_observer(Some(Box::new(move |kind, data| {
+            if kind == "plan_updated" {
+                sink.lock().unwrap().push(data.clone());
+            }
+        })));
+        let one =
+            json!({"steps":[plan_step("x"," X ","pending"),plan_step("y","Y","in_progress")]});
+        let parse = |args: &Value| serde_json::from_str::<Value>(&agent.tool_plan(args)).unwrap();
+        let first = parse(&one);
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["revision"], 1);
+        assert_eq!(first["turn_id"], Value::Null);
+        assert_eq!(first["steps"][0]["title"], "X");
+        assert_eq!(
+            first["counts"],
+            json!({"pending":1,"in_progress":1,"completed":0,"total":2})
+        );
+        let original = std::fs::read(root.join("log/journal.jsonl")).unwrap();
+        let failure =
+            parse(&json!({"steps":[plan_step("x","a","pending"),plan_step("x","b","completed")]}));
+        assert_eq!(
+            failure,
+            json!({"ok":false,"error":{"code":"duplicate_step_id","message":"steps contains duplicate id \"x\"","path":"steps[1].id"},"current_revision":1})
+        );
+        assert_eq!(
+            std::fs::read(root.join("log/journal.jsonl")).unwrap(),
+            original
+        );
+        assert_eq!(observed.lock().unwrap().len(), 1);
+        let second = parse(&json!({"steps":[plan_step("y","Y2","completed")]}));
+        assert_eq!(second["revision"], 2);
+        assert_eq!(second["plan_id"], first["plan_id"]);
+        let clear = parse(&json!({"steps":[]}));
+        assert_eq!(
+            clear,
+            json!({"ok":true,"plan":null,"plan_id":null,"turn_id":null,"revision":3,"counts":{"pending":0,"in_progress":0,"completed":0,"total":0}})
+        );
+        let next = parse(&one);
+        assert_eq!(next["revision"], 4);
+        assert_ne!(next["plan_id"], first["plan_id"]);
+        let new_agent = agent_at(&root);
+        let rejected: Value = serde_json::from_str(&new_agent.tool_plan(&json!({}))).unwrap();
+        assert_eq!(rejected["current_revision"], 4);
+        let resumed: Value = serde_json::from_str(&new_agent.tool_plan(&one)).unwrap();
+        assert_eq!(resumed["revision"], 5);
+        assert_eq!(resumed["plan_id"], next["plan_id"]);
+        let records = crate::export::journal(&root);
+        assert_eq!(records.len(), 5);
+        for (i, record) in records.iter().enumerate() {
+            assert_eq!(record["kind"], "plan_updated");
+            assert_eq!(record["plan_revision"], i + 1);
+            assert!(record["ts"].is_number());
+            assert!(record["turn"].is_number());
+            assert!(record["eseq"].is_number());
+            assert!(record["boot"].is_string());
+            assert_eq!(
+                record["session"],
+                root.file_name().unwrap().to_str().unwrap()
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plan_write_failure_reconciles_complete_line_but_not_partial_line() {
+        let root = temp_dir("plan-write");
+        let agent = agent_at(&root);
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = events.clone();
+        agent.set_observer(Some(Box::new(move |kind, data| {
+            if kind == "plan_updated" {
+                sink.lock().unwrap().push(data.clone());
+            }
+        })));
+        let one = json!({"steps":[plan_step("a","A","pending")]});
+        let two = json!({"steps":[plan_step("b","B","completed")]});
+        let parse = |args: &Value| serde_json::from_str::<Value>(&agent.tool_plan(args)).unwrap();
+        assert_eq!(parse(&one)["revision"], 1);
+        *agent.shared.plan_write_failure.lock().unwrap() = Some(PlanWriteFailure::Partial);
+        let partial = parse(&two);
+        assert_eq!(partial["error"]["code"], "journal_write_failed");
+        assert_eq!(partial["current_revision"], 1);
+        assert_eq!(events.lock().unwrap().len(), 1);
+        assert_eq!(
+            scan_plan(&root.join("log/journal.jsonl"))
+                .unwrap()
+                .current
+                .unwrap()
+                .steps[0]
+                .id,
+            "a"
+        );
+        *agent.shared.plan_write_failure.lock().unwrap() = Some(PlanWriteFailure::Sync);
+        let uncertain = parse(&two);
+        assert_eq!(uncertain["ok"], false);
+        assert_eq!(uncertain["error"]["code"], "journal_write_failed");
+        assert!(uncertain["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("may have taken effect"));
+        assert_eq!(uncertain["current_revision"], 2);
+        assert_eq!(events.lock().unwrap().len(), 2);
+        assert_eq!(events.lock().unwrap()[1]["plan"]["steps"][0]["id"], "b");
+        assert_eq!(
+            agent
+                .shared
+                .plan
+                .lock()
+                .unwrap()
+                .current
+                .as_ref()
+                .unwrap()
+                .steps[0]
+                .id,
+            "b"
+        );
+        let restarted = agent_at(&root);
+        assert_eq!(
+            *restarted.shared.plan.lock().unwrap(),
+            *agent.shared.plan.lock().unwrap()
+        );
+        let next = parse(&one);
+        assert_eq!(next["revision"], 3);
+        assert_eq!(crate::export::journal(&root).len(), 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plan_rewind_and_incomplete_tail_fold_only_visible_records() {
+        let root = temp_dir("plan-rewind");
+        let agent = agent_at(&root);
+        agent.journal("user", obj(json!({"text":"first"})));
+        let one = json!({"steps":[plan_step("a","A","pending")]});
+        let two = json!({"steps":[plan_step("b","B","completed")]});
+        agent.tool_plan(&one);
+        agent.journal("user", obj(json!({"text":"second"})));
+        agent.tool_plan(&two);
+        agent.journal("rewind", obj(json!({"users":1})));
+        let state = scan_plan(&root.join("log/journal.jsonl")).unwrap();
+        assert_eq!(state.revision, 1);
+        assert_eq!(state.current.unwrap().steps[0].id, "a");
+        agent.journal("rewind", obj(json!({"users":2})));
+        assert_eq!(
+            scan_plan(&root.join("log/journal.jsonl")).unwrap().revision,
+            1,
+            "rewinding beyond the visible end must not remove retained turns"
+        );
+        let next: Value = serde_json::from_str(&agent.tool_plan(&one)).unwrap();
+        assert_eq!(next["revision"], 2);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("log/journal.jsonl"))
+            .unwrap();
+        file.write_all(b"{\"kind\":\"plan_updated\"").unwrap();
+        let failure: Value = serde_json::from_str(&agent.tool_plan(&two)).unwrap();
+        assert_eq!(failure["error"]["code"], "journal_write_failed");
+        assert_eq!(failure["current_revision"], 2);
+        assert_eq!(
+            scan_plan(&root.join("log/journal.jsonl")).unwrap().revision,
+            2
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plan_independent_agents_share_one_monotonic_revision_stream() {
+        let root = temp_dir("plan-cross-agent");
+        let first = Arc::new(agent_at(&root));
+        let second = Arc::new(agent_at(&root));
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let mut threads = Vec::new();
+        for (agent, id) in [(first, "a"), (second, "b")] {
+            let barrier = barrier.clone();
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                serde_json::from_str::<Value>(
+                    &agent.tool_plan(&json!({"steps":[plan_step(id, id, "pending")]})),
+                )
+                .unwrap()
+            }));
+        }
+        barrier.wait();
+        let mut revisions: Vec<_> = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap()["revision"].as_u64().unwrap())
+            .collect();
+        revisions.sort();
+        assert_eq!(revisions, [1, 2]);
+        let records = crate::export::journal(&root);
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record["plan_revision"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        let recovered = scan_plan(&root.join("log/journal.jsonl")).unwrap();
+        assert_eq!(recovered.revision, 2);
+        assert_eq!(
+            recovered.current.unwrap().steps[0].id,
+            records[1]["steps"][0]["id"]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plan_shared_concurrent_commits_are_serialized_and_cancellation_keeps_commit() {
+        let root = temp_dir("plan-concurrent");
+        let agent = Arc::new(agent_at(&root));
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let mut threads = Vec::new();
+        for id in ["a", "b"] {
+            let agent = agent.clone();
+            let barrier = barrier.clone();
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                serde_json::from_str::<Value>(
+                    &agent.tool_plan(&json!({"steps":[plan_step(id,id,"in_progress")]})),
+                )
+                .unwrap()
+            }));
+        }
+        barrier.wait();
+        let mut revisions: Vec<_> = threads
+            .into_iter()
+            .map(|t| t.join().unwrap()["revision"].as_u64().unwrap())
+            .collect();
+        revisions.sort();
+        assert_eq!(revisions, [1, 2]);
+        let records = crate::export::journal(&root);
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| r["plan_revision"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(
+            agent
+                .shared
+                .plan
+                .lock()
+                .unwrap()
+                .current
+                .as_ref()
+                .unwrap()
+                .steps[0]
+                .id,
+            records[1]["steps"][0]["id"].as_str().unwrap()
+        );
+        agent.cancel();
+        assert!(matches!(agent.check_cancel(), Err(AgentError::Cancelled)));
+        assert_eq!(
+            scan_plan(&root.join("log/journal.jsonl")).unwrap().revision,
+            2
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn plan_submit_records_active_turn_and_cancel_before_tool_is_unchanged() {
+        let (h, _) = session("plan-turn", json!({}));
+        let mut agent = agent_at(&h);
+        let output = json!({"status":"completed","model":"fake","usage":usage(),"output":[
+            {"type":"function_call","id":"f1","call_id":"c1","name":"plan","arguments":json!({"steps":[plan_step("a","A","pending")]}).to_string()}
+        ]});
+        scripted(&mut agent, vec![Ok(output), Ok(say("done"))]);
+        agent.start().unwrap();
+        assert_eq!(
+            agent.submit("work", vec![], true, true).await.unwrap().0,
+            "replied"
+        );
+        let records = crate::export::journal(&h);
+        let user = records.iter().find(|r| r["kind"] == "user").unwrap();
+        let plan = records
+            .iter()
+            .find(|r| r["kind"] == "plan_updated")
+            .unwrap();
+        assert_eq!(plan["turn_id"], user["turn_id"]);
+        assert!(plan["turn_id"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{}-t", agent.shared.boot())));
+        let before = scan_plan(&h.join("log/journal.jsonl")).unwrap();
+        agent.cancel();
+        assert!(matches!(
+            agent.submit("cancelled", vec![], false, true).await,
+            Err(AgentError::Cancelled)
+        ));
+        assert_eq!(scan_plan(&h.join("log/journal.jsonl")).unwrap(), before);
+        assert_eq!(
+            crate::export::journal(&h)
+                .iter()
+                .filter(|r| r["kind"] == "plan_updated")
+                .count(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(h.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn plan_model_dispatch_orders_calls_and_records_tool_boundaries() {
+        let (h, _) = session("plan-loop", json!({}));
+        let mut agent = agent_at(&h);
+        let output = json!({"status":"completed","model":"fake","usage":usage(),"output":[
+            {"type":"function_call","id":"f1","call_id":"c1","name":"plan","arguments":json!({"steps":[plan_step("a","A","pending")]}).to_string()},
+            {"type":"function_call","id":"f2","call_id":"c2","name":"plan","arguments":"{broken"},
+            {"type":"function_call","id":"f3","call_id":"c3","name":"plan","arguments":json!({"steps":[]}).to_string()}
+        ]});
+        scripted(&mut agent, vec![Ok(output), Ok(say("done"))]);
+        agent.start().unwrap();
+        assert_eq!(agent.run_turn(false).await.unwrap().0, "done");
+        let records = crate::export::journal(&h);
+        let plans: Vec<_> = records
+            .iter()
+            .filter(|r| r["kind"] == "plan_updated")
+            .collect();
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0]["plan_revision"], 1);
+        assert_eq!(plans[1]["plan_revision"], 2);
+        let ends: Vec<_> = records
+            .iter()
+            .filter(|r| r["kind"] == "trace_tool_end" && r["tool"] == "plan")
+            .collect();
+        assert_eq!(ends.len(), 3);
+        assert_eq!(
+            ends.iter()
+                .map(|v| v["tool_state"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["success", "failed", "success"]
+        );
+        let error: Value = serde_json::from_str(ends[1]["output"].as_str().unwrap()).unwrap();
+        assert_eq!(error["error"]["code"], "invalid_arguments");
+        assert_eq!(error["current_revision"], 1);
+        let _ = std::fs::remove_dir_all(h.parent().unwrap());
     }
 
     fn archive_report(archive: &str) -> Value {
@@ -20757,8 +21833,11 @@ wait"#;
                 .map(|t| t["name"].as_str().unwrap().to_string())
                 .collect()
         };
-        assert_eq!(names(0), ["bash", "spawn_subagent", "read_output_snapshot"]);
-        assert_eq!(names(1), ["bash", "read_output_snapshot"]);
+        assert_eq!(
+            names(0),
+            ["bash", "spawn_subagent", "read_output_snapshot", "plan"]
+        );
+        assert_eq!(names(1), ["bash", "read_output_snapshot", "plan"]);
     }
 
     #[tokio::test]
@@ -20768,7 +21847,7 @@ wait"#;
         agent.start().unwrap();
         agent.subagent_depth = 1;
         agent.refresh_tools();
-        assert_eq!(agent.tools.len(), 2);
+        assert_eq!(agent.tools.len(), 3);
         let out = agent
             .tool_spawn_subagent(&obj(json!({"task": "again"})))
             .await
@@ -20778,7 +21857,7 @@ wait"#;
         let (h, _work) = session("suboff", json!({"subagents_enabled": false}));
         let mut agent = agent_at(&h);
         agent.start().unwrap();
-        assert_eq!(agent.tools.len(), 2);
+        assert_eq!(agent.tools.len(), 3);
         let out = agent
             .tool_spawn_subagent(&obj(json!({"task": "work"})))
             .await

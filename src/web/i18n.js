@@ -241,6 +241,11 @@
     "(no title)": "（无标题）",
   };
   // strings with a number or a name in them
+  Object.assign(zh, {
+    "Plan": "计划", "No current plan": "暂无当前计划",
+    "Pending": "待处理", "In progress": "进行中", "Completed": "已完成",
+    "Plan updated": "计划已更新", "Plan cleared": "计划已清除",
+  });
   const patterns = [
     [new RegExp("^(?:The files could not be restored: )?Cannot restore files: nested Git repository at "
       + "([\\s\\S]+)\\. The checkpoint does not contain its files or history\\. "
@@ -396,6 +401,8 @@
       "工作树已创建，在这里新建的会话会使用独立的工作文件夹。",
   });
   patterns.push(
+    [/^(\d+)\/(\d+) completed$/, "已完成 $1/$2"],
+    [/^(\d+) of (\d+) steps completed$/, "已完成 $1/$2 个步骤"],
     [/^(\d+) files? restored$/, "已恢复 $1 个文件"], [/^Reverted (\d+) files?$/, "已还原 $1 个文件"],
     [/^Model: (.+), for this new session$/, "模型：$1，用于这个新会话"],
     [/^Model: (.+), from your next message$/, "模型：$1，从下一条消息起生效"],
@@ -610,6 +617,12 @@
         return "耗时根据服务器墙钟时间戳估算；时钟变化可能影响结果。";
       return null;
     }
+    if (element.closest("#plan-card")) {
+      const progress = text.match(/^(\d+)\/(\d+) completed$/);
+      if (progress) return `已完成 ${progress[1]}/${progress[2]}`;
+      const aria = text.match(/^(\d+) of (\d+) steps completed$/);
+      if (aria) return `已完成 ${aria[1]}/${aria[2]} 个步骤`;
+    }
     if (element.closest("#log .turn-usage")) {
       if (text === "partial") return "部分";
       const cache = text.match(/^Cache (\d+)%$/);
@@ -629,13 +642,13 @@
   const originals = new WeakMap();
   let language = "en", scheduled = false;
   // Conversation content and tool-provided text remain untouched, even under another chrome root.
-  const excluded = "#log .say,#log .you,.cmd,.raw-command,.tool-output,code,pre,.math,textarea,.file-name,.commit-row,"
+  const excluded = "#log .say,#log .you,.plan-step-title,.cmd,.raw-command,.tool-output,code,pre,.math,textarea,.file-name,.commit-row,"
     + ".palette-option,#title,.terminal-screen,.d-body,.diagnostic,.model-status,#next-question-text,.raw";
   const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
     + "#log details.work > summary,#log .turn > summary,#log .trace-card > summary,#log .trace-thought,"
     + "#log .step > summary > .status,#log .step > summary > .trace-view,"
     + "#log .turn-usage,#session-elapsed,#log .retry-status,#log .transport-warning,"
-    + "#log .foot,#log .ctx,#log .tag,#log .chip,#latest";
+    + "#log .foot,#log .ctx,#log .tag,#log .chip,#log > #plan-card,#latest";
   const allowed = element => !element.closest(excluded) && (!element.closest("#log .step")
     || element.closest("#log .step > summary > .status,#log .step > summary > .trace-view"));
   function update() {
@@ -654,9 +667,9 @@
         if (node.nodeValue !== value) node.nodeValue = value;
       }
       // querySelectorAll excludes the root itself, which may carry a title or aria-label.
-      for (const node of [root, ...root.querySelectorAll("[placeholder],[aria-label],[title]")]) {
+      for (const node of [root, ...root.querySelectorAll("[placeholder],[aria-label],[aria-valuetext],[title]")]) {
         if (!allowed(node)) continue;
-        for (const key of ["placeholder", "aria-label", "title"]) {
+        for (const key of ["placeholder", "aria-label", "aria-valuetext", "title"]) {
           const originalKey = "data-i18n-" + key;
           const now = node.getAttribute(key);
           if (now === null) { if (node.hasAttribute(originalKey)) node.removeAttribute(originalKey); continue; }
@@ -676,7 +689,7 @@
     if (!scheduled) { scheduled = true; requestAnimationFrame(update); }
   });
   observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true,
-    attributeFilter: ["placeholder", "aria-label", "title"] });
+    attributeFilter: ["placeholder", "aria-label", "aria-valuetext", "title"] });
   window.freehandLanguage = (value) => {
     language = value;
     document.documentElement.lang = value === "zh" ? "zh-CN" : "en";

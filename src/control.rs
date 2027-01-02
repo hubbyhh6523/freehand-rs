@@ -402,6 +402,12 @@ fn history_each_records(
                 }
                 push!(entry);
             }
+            "plan" => {
+                let mut entry = e.clone();
+                entry.shift_remove("kind");
+                entry.insert("type".into(), json!("plan"));
+                push!(entry);
+            }
             "judge_decision" => {
                 let mut entry = e.clone();
                 entry.shift_remove("kind");
@@ -1218,6 +1224,7 @@ struct State {
     // Offset and message number of a live user echo awaiting its journal ID.
     pending_turn_identity: Option<(u64, i64)>,
     transport_notice: Option<Map<String, Value>>,
+    plan: Map<String, Value>,
     seq: i64,
     /// Event envelope: the last model-call turn seen, stamped onto events
     /// that carry no turn of their own (text/tool/turn_end/...).
@@ -1259,6 +1266,7 @@ struct OpeningSnapshot {
     seq: i64,
     thoughts: Vec<Map<String, Value>>,
     pending_user: Option<Map<String, Value>>,
+    plan: Map<String, Value>,
 }
 
 struct Inner {
@@ -1279,6 +1287,13 @@ struct Inner {
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
+type Subscription = (
+    u64,
+    Option<Vec<Map<String, Value>>>,
+    i64,
+    Map<String, Value>,
+);
+
 pub struct Controller {
     inner: Arc<Inner>,
 }
@@ -1288,7 +1303,11 @@ impl Inner {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn emit(&self, mut event: Map<String, Value>) {
+    fn emit(&self, event: Map<String, Value>) {
+        self.emit_with_plan_authority(event, false);
+    }
+
+    fn emit_with_plan_authority(&self, mut event: Map<String, Value>, reconcile: bool) {
         let pending_identity = if event.get("type").and_then(Value::as_str) == Some("user")
             && !truthy(event.get("queued"))
         {
@@ -1338,6 +1357,34 @@ impl Inner {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
+            if kind == "plan_updated" {
+                let incoming = event
+                    .get("plan_revision")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let current = state
+                    .plan
+                    .get("plan_revision")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let force = reconcile;
+                if !force && incoming <= current {
+                    if incoming == current && event.get("plan") != state.plan.get("plan") {
+                        eprintln!("Conflicting plan revision {incoming}; retaining first accepted snapshot");
+                    }
+                    return;
+                }
+                state.plan.clear();
+                if force && event.get("plan_touched") == Some(&Value::Bool(false)) {
+                    // Untouched is represented by absent fields in state/opening.
+                } else {
+                    for key in ["plan", "plan_revision", "plan_touched"] {
+                        if let Some(value) = event.get(key) {
+                            state.plan.insert(key.into(), value.clone());
+                        }
+                    }
+                }
+            }
             if kind == "user" && !truthy(event.get("queued")) {
                 state.pending_turn_summary = None;
                 state.pending_turn_identity = pending_identity;
@@ -1558,7 +1605,7 @@ impl Inner {
     /// history was read: a reply that moved from the live buffer into the
     /// journal during the read is in the history, not repeated in `said`.
     fn opening_said(&self, size: u64) -> Option<OpeningSnapshot> {
-        let (mut said, start, seq, thoughts, pending_user) = {
+        let (mut said, start, seq, thoughts, pending_user, plan) = {
             let state = self.state();
             let pending_user = state.pending_turn_identity.and_then(|(offset, n)| {
                 state
@@ -1579,6 +1626,7 @@ impl Inner {
                 state.seq,
                 state.thought_traces.clone(),
                 pending_user,
+                state.plan.clone(),
             )
         };
         if !said.is_empty() && self.reply_written(start, size) {
@@ -1594,6 +1642,7 @@ impl Inner {
             seq,
             thoughts,
             pending_user,
+            plan,
         })
     }
 
@@ -1718,12 +1767,40 @@ impl Inner {
         self.emit(obj(json!({"type": "turn_identity", "n": n, "turn_id": id})));
     }
 
+    fn reconcile_plan(&self) {
+        let path = self.dir.join("log").join("journal.jsonl");
+        // Serialize the scan and publish with journal commits. Otherwise a watcher
+        // can read N, race a local N+1 commit and force the stale N snapshot back.
+        let Ok(_journal_lock) = agent::JournalLock::acquire(&path) else {
+            return;
+        };
+        match agent::plan_projection(&path) {
+            Ok(plan) if plan != self.state().plan => {
+                let mut event = plan;
+                event.insert("type".into(), json!("plan_updated"));
+                if !event.contains_key("plan_touched") {
+                    event.insert("plan".into(), Value::Null);
+                    event.insert("plan_revision".into(), json!(0));
+                    event.insert("plan_touched".into(), json!(false));
+                }
+                self.emit_with_plan_authority(event, true);
+            }
+            Err(error) => eprintln!("Could not reconcile plan journal: {error}"),
+            _ => {}
+        }
+    }
+
     fn observe(&self, kind: &str, data: &Value) {
         if matches!(kind, "judge_decision" | "model_call" | "turn_summary") {
             self.publish_turn_identity();
         }
         let data = data.as_object().cloned().unwrap_or_default();
         match kind {
+            "plan_updated" => {
+                let mut event = data;
+                event.insert("type".into(), json!("plan_updated"));
+                self.emit(event);
+            }
             "judge_decision" => {
                 let mut event = data;
                 event.insert("type".into(), json!("judge_decision"));
@@ -2230,6 +2307,8 @@ impl Controller {
                 pending_turn_summary: None,
                 pending_turn_identity: None,
                 transport_notice: None,
+                plan: agent::plan_projection(&session_dir.join("log").join("journal.jsonl"))
+                    .map_err(|e| format!("Cannot read plan journal: {e}"))?,
                 seq: 0,
                 last_turn: None,
                 buffer: VecDeque::new(),
@@ -2819,6 +2898,7 @@ impl Inner {
             suggestion_turn,
             pending,
             lifecycle,
+            plan,
         ) = {
             let state = self.state();
             (
@@ -2834,6 +2914,7 @@ impl Inner {
                 state.suggestion_turn.clone(),
                 state.pending.clone(),
                 state.lifecycle,
+                state.plan.clone(),
             )
         };
         let provider = {
@@ -2845,7 +2926,7 @@ impl Inner {
             }
         };
         let handoff = self.handoff_view(&cfg);
-        obj(json!({
+        let mut result = obj(json!({
             "id": self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             "title": info.get("title").cloned().filter(|v| truthy(Some(v))).unwrap_or(json!("")),
             "cwd": self.cwd.to_string_lossy(),
@@ -2895,7 +2976,9 @@ impl Inner {
             "queued": queued,
             "queued_messages": waiting,
             "pending": pending,
-        }))
+        }));
+        result.extend(plan);
+        result
     }
 
     fn steerable(&self, cfg: &Map<String, Value>) -> bool {
@@ -3365,6 +3448,7 @@ impl Controller {
                         rows.push(Value::Object(user));
                     }
                 }
+                page.extend(snapshot.plan);
                 page.insert("said".into(), json!(snapshot.said));
                 page.insert("seq".into(), json!(snapshot.seq));
                 page.insert("boot".into(), json!(self.inner.shared.boot()));
@@ -3381,12 +3465,15 @@ impl Controller {
     /// `opening_history` for the streamed full-history reply: *write* renders
     /// the history (into the caller's buffer, which it truncates first on a
     /// retry) and the (said, seq) to append comes back.
-    pub fn opening_streamed(&self, write: &mut dyn FnMut(&Path)) -> Option<(String, i64)> {
+    pub fn opening_streamed(
+        &self,
+        write: &mut dyn FnMut(&Path),
+    ) -> Option<(String, i64, Map<String, Value>)> {
         for _ in 0..3 {
             let size = self.inner.journal_size();
             write(&self.inner.dir);
             if let Some(snapshot) = self.inner.opening_said(size) {
-                return Some((snapshot.said, snapshot.seq));
+                return Some((snapshot.said, snapshot.seq, snapshot.plan));
             }
         }
         None
@@ -3423,11 +3510,7 @@ impl Controller {
     /// Subscribe and replay atomically (upstream 4eab151): the missed events
     /// after *after*, the listener id, and the seq at subscription, with no
     /// event able to slip between the replay and the subscription.
-    pub fn subscribe(
-        &self,
-        after: Option<i64>,
-        listener: Listener,
-    ) -> (u64, Option<Vec<Map<String, Value>>>, i64) {
+    pub fn subscribe(&self, after: Option<i64>, listener: Listener) -> Subscription {
         let state = self.inner.state();
         let missed = after.and_then(|after| Self::replay_locked(&state, after));
         let seq = state.seq;
@@ -3443,7 +3526,7 @@ impl Controller {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((id, Arc::new(listener)));
-        (id, missed, seq)
+        (id, missed, seq, state.plan.clone())
     }
 
     pub(crate) fn boot(&self) -> &str {
@@ -3999,6 +4082,7 @@ impl Controller {
                     agent.journal("rewind", fields);
                     agent.save_meta();
                 }
+                inner.reconcile_plan();
                 inner.mine();
                 let keep = (n as i64 - offset).max(0) as usize;
                 inner.save_messages(&records[..keep.min(records.len())]);
@@ -4299,6 +4383,7 @@ fn watch(weak: Weak<Inner>) {
                 continue;
             }
         }
+        inner.reconcile_plan();
         let shown = history(&inner.dir);
         inner.invalidate_suggestion(false);
         {
@@ -4968,6 +5053,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn plan_snapshot_and_subscription_share_event_cursor() {
+        let root = temp_root("plan-snapshot");
+        let ctl = open_controller(&root);
+        assert!(!ctl.state().contains_key("plan_touched"));
+        let plan = json!({"plan_id":"plan-0123456789abcdef0123456789abcdef", "revision":1,
+            "turn_id":null,"updated_at_ms":5,"steps":[{"id":"a","title":"A","status":"pending"}],
+            "counts":{"pending":1,"in_progress":0,"completed":0,"total":1}});
+        ctl.inner.observe(
+            "plan_updated",
+            &json!({"plan_revision":1,"plan_touched":true,"plan":plan}),
+        );
+        let opening = ctl.opening_history(true).unwrap();
+        assert_eq!(opening["plan_revision"], 1);
+        let (id, missed, seq, state_plan) = ctl.subscribe(Some(0), Box::new(|_| {}));
+        assert_eq!(seq, opening["seq"].as_i64().unwrap());
+        assert_eq!(state_plan["plan"], opening["plan"]);
+        assert_eq!(missed.unwrap()[0]["type"], "plan_updated");
+        ctl.inner.observe(
+            "plan_updated",
+            &json!({"plan_revision":1,"plan_touched":true,"plan":null}),
+        );
+        assert_eq!(ctl.state()["plan"], opening["plan"]);
+        let before_conflict = ctl.state();
+        ctl.inner.observe(
+            "plan_updated",
+            &json!({"plan_revision":1,"plan_touched":true,"plan":null}),
+        );
+        assert_eq!(ctl.state(), before_conflict);
+        ctl.inner.observe(
+            "plan_updated",
+            &json!({"plan_revision":2,"plan_touched":true,"plan":null}),
+        );
+        assert!(ctl.state()["plan"].is_null());
+        ctl.remove_listener(id);
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
