@@ -4400,8 +4400,9 @@ impl Agent {
             use std::io::{Seek, SeekFrom};
             let mut file = std::fs::OpenOptions::new()
                 .create(true)
-                .append(true)
+                .truncate(false)
                 .read(true)
+                .write(true)
                 .open(&path)?;
             let original_len = file.metadata()?.len();
             if original_len > 0 {
